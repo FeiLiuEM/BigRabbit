@@ -51,6 +51,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v8
         with:
           name: bigrabbit-linux-x86_64
@@ -60,4 +61,4 @@ jobs:
         run: |
           tar -xzf bigrabbit-linux-x86_64.tar.gz
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes install.sh dist/*.whl bigrabbit-linux-x86_64.tar.gz
+            --verify-tag --notes-file "docs/releases/${GITHUB_REF_NAME#v}.md" install.sh dist/*.whl bigrabbit-linux-x86_64.tar.gz
