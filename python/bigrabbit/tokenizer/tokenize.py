@@ -113,7 +113,7 @@ class TokenizeManager:
         return UserMsg(msg.uid, input_ids, msg.sampling_params, cache_group=msg.cache_group,
                        mm_input=media, tool_spans=spans, rejected_calls=rejected,
                        tools=msg.parser_tools or msg.tools, prompt_roles=roles,
-                       score_token_ids=msg.score_token_ids)
+                       score_token_ids=getattr(msg, "score_token_ids", None))
 
     @cached_property
     def _chat_headers(self):
