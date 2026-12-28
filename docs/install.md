@@ -2,6 +2,9 @@
 
 **English** | [简体中文](zh-CN/install.md)
 
+On Windows 11, start with the [PowerShell setup for Ubuntu on WSL2](windows.md).
+Run the Linux commands below inside Ubuntu.
+
 | Installation | When compilation happens |
 | --- | --- |
 | [Install from a release](#install-with-installsh) | The installer fetches the runtime and prebuilt CUDA kernels. GPU-specific selection runs on first use. |

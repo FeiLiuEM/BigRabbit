@@ -116,7 +116,9 @@ Linux x86-64 · NVIDIA Ampere 及更新架构 · CUDA 13 · [内存与显存需�
 > 在 DSH Web 里发一条测试消息。收到回复后，保持服务运行，把登录链接发给我。
 > ```
 
-**一键安装** · Linux x86-64 · NVIDIA GPU · Bash / Zsh · [环境要求](docs/zh-CN/install.md#环境要求)
+**Windows 11** · [在 PowerShell 中一键安装，使用 WSL2 运行](docs/zh-CN/windows.md)
+
+**Linux 一键安装** · x86-64 · NVIDIA GPU · Bash / Zsh · [环境要求](docs/zh-CN/install.md#环境要求)
 
 ```bash
 source <(curl -fsSL https://github.com/ProjectDMX/BigRabbit/releases/latest/download/install.sh) --yes

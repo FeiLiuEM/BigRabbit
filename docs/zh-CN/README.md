@@ -7,6 +7,7 @@
 | 我想做什么 | 指南 |
 | --- | --- |
 | 安装命令行工具或从源码构建 | [安装指南](install.md) |
+| 在 Windows 11 上使用 NVIDIA 显卡 | [PowerShell 一键安装与 WSL2](windows.md) |
 | 启动服务并发送第一个请求 | [快速开始](quickstart.md) |
 | 选择模型、估算内存和显存需求，或处理图片 | [支持的模型](models.md) · [GGUF 硬件需求](gguf-memory.md) |
 | 在本地生成视频 | [样片、性能与运行命令](video.md) |

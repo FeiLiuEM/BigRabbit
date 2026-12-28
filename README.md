@@ -115,7 +115,9 @@ Built on [NoWag-VQ](https://arxiv.org/abs/2504.14569), BigRabbit quantization us
 > Once you get a reply, leave it running and give me the login link.
 > ```
 
-**Install** · Linux x86-64 · NVIDIA GPU · Bash / Zsh · [Requirements](docs/install.md#requirements)
+**Windows 11** · [Set up BigRabbit in WSL2 from PowerShell](docs/windows.md)
+
+**Linux** · x86-64 · NVIDIA GPU · Bash / Zsh · [Requirements](docs/install.md#requirements)
 
 ```bash
 source <(curl -fsSL https://github.com/ProjectDMX/BigRabbit/releases/latest/download/install.sh) --yes
