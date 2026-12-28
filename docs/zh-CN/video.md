@@ -47,6 +47,8 @@
 
 每次生成一段 5.17 秒的立体声 WebM，832 × 480，124 帧，24 fps，49 次去噪更新。常驻服务预热后取三次请求的耗时中位数，条形越短越快。
 
+原版 SGLang 启用编译后，在 RTX 3060 和 RTX 5070 上均在 VAE 解码阶段失败。表中 SGLang 的 **编译 DiT** 一项使用了自定义基准测试钩子，只编译 DiT，VAE 解码保持 eager 模式。与此配置相比，原版 SGLang 全程使用 eager 模式时在两张卡上都更慢。
+
 <table>
   <tr><th align="left" width="290">推理引擎</th><th align="right" width="270">RTX 3060</th><th align="right" width="270">RTX 5070</th></tr>
   <tr>
@@ -90,7 +92,6 @@
 
 - 每台机器使用一张 12 GB 显卡、一块 WD Black SN850X NVMe 固态硬盘，可用主机内存为 29.92 GiB。
 - BigRabbit 从磁盘分层读取权重，使用 8 GiB 锁页缓存、动态 DiT 编译和 BF16 解码。
-- SGLang 全量编译在 VAE 阶段失败。表中的编译配置只编译 DiT，解码仍用 eager。
 - vLLM-Omni 的文件映射卸载采用 eager 模式。另测的逐层卸载配置在两台机器上都因主机内存不足而未进入编译。
 
 [下载三次请求耗时与内存数据（CSV）](../../assets/video/minimax-h3-benchmarks.csv)

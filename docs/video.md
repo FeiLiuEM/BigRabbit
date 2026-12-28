@@ -47,6 +47,8 @@ On the RTX 5070, BigRabbit finished a clip **52.46 s sooner** and used **2.31 Gi
 
 Each request produced a 5.17 s stereo WebM at 832 × 480, with 124 frames at 24 fps and 49 denoising updates. Times are medians of three requests per warm worker. Shorter bars mean less time.
 
+Stock SGLang with compilation enabled failed during VAE decoding on both the RTX 3060 and RTX 5070. For the **compiled DiT** results, we used a custom benchmark hook to compile only the DiT and keep VAE decoding in eager mode. Stock SGLang in eager mode was slower on both GPUs.
+
 <table>
   <tr><th align="left" width="290">Engine</th><th align="right" width="270">RTX 3060</th><th align="right" width="270">RTX 5070</th></tr>
   <tr>
@@ -90,7 +92,6 @@ Each cell shows VRAM / host memory. Measurements were sampled every 250 ms. Host
 
 - Each machine had one 12 GB GPU, a WD Black SN850X NVMe drive and 29.92 GiB of available host memory.
 - BigRabbit streamed weights from disk with an 8 GiB pinned cache, dynamic DiT compilation and BF16 decoding.
-- Full compilation failed in the SGLang VAE. The compiled configuration used a compiled DiT and eager decoding.
 - vLLM-Omni used eager execution for file-backed offload. Its separate layerwise configuration ran out of host RAM before compilation on both machines.
 
 [Download per-request times and memory figures (CSV)](../assets/video/minimax-h3-benchmarks.csv)
