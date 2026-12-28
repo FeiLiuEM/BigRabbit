@@ -112,7 +112,8 @@ class TokenizeManager:
                 rejected.setdefault(call["name"], []).append(json.loads(args) if isinstance(args, str) else args)
         return UserMsg(msg.uid, input_ids, msg.sampling_params, cache_group=msg.cache_group,
                        mm_input=media, tool_spans=spans, rejected_calls=rejected,
-                       tools=msg.parser_tools or msg.tools, prompt_roles=roles)
+                       tools=msg.parser_tools or msg.tools, prompt_roles=roles,
+                       score_token_ids=msg.score_token_ids)
 
     @cached_property
     def _chat_headers(self):

@@ -137,6 +137,24 @@ class CompletionRequest(BaseModel):
         return self
 
 
+class ScoreRequest(BaseModel):
+    """``POST /v1/score``: read log p(token | prompt) for the given ids at each prompt's
+    last position. No token is generated for the client; the latency profile is one
+    prefill per prompt."""
+
+    model_config = ConfigDict(extra="allow")
+
+    # Optional and unvalidated, like the other endpoints' model field (the server never
+    # validates a request's model against the served name).
+    model: str | None = None
+    # Text prompts only. The token-id spellings are accepted by the union so the handler
+    # can reject them with the same 400 /v1/completions uses for token-id prompts.
+    prompt: str | list[str] | list[int] | list[list[int]]
+    # One id list per prompt (flat list only for a single prompt); the handler enforces
+    # the 1..256-per-prompt and vocabulary-range rules with explicit 400s.
+    token_ids: list[int] | list[list[int]]
+
+
 class ModelCard(BaseModel):
     id: str
     object: str = "model"

@@ -92,6 +92,11 @@ class Req:
     draft_until: int | None = None  # commit this prefix before deciding the next token
     forced_ids: tuple[int, ...] = ()
     forced_taken: int = 0
+    # /v1/score: the token ids whose last-position log-softmax the request reads. Set only
+    # on the terminal prefill Req of a score request (never a ChunkedReq — an intermediate
+    # chunk's last row is not the prompt end); None on every ordinary request. The engine's
+    # score readout (engine/score.py) gathers from it; see the /v1/score endpoint.
+    score_token_ids: list[int] | None = None
 
     def __post_init__(self) -> None:
         assert self.input_ids.is_cpu

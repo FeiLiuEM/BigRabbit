@@ -60,6 +60,9 @@ class DetokenizeMsg(BaseTokenizerMsg):
     prefill_tokens: int | None = None
     assessment: dict | None = None
     engine_record: dict | None = None  # on the terminal message: the request's engine record
+    # /v1/score: the requested ids' last-position log-softmax values (in the request's
+    # id order) on the request's terminal message; None on every ordinary reply.
+    score_logprobs: list[float] | None = None
 
 
 @dataclass
@@ -89,6 +92,9 @@ class TokenizeMsg(BaseTokenizerMsg):
     replay: dict | None = None
     parser_tools: List[Dict[str, Any]] | None = None
     context_messages: list[int] | None = None
+    # /v1/score: the token ids whose last-position log-softmax the request reads (one
+    # flat list per request); None on every ordinary request. Passthrough to UserMsg.
+    score_token_ids: list[int] | None = None
 
 
 @dataclass

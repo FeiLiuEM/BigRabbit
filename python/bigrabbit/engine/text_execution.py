@@ -25,6 +25,7 @@ from bigrabbit.engine.resident_execution import (
 from bigrabbit.engine.results import Results
 from bigrabbit.engine.status import TextStatus
 from bigrabbit.engine.table import TableManager
+from bigrabbit.engine.score import split_score_readout
 from bigrabbit.engine.observations import build as build_observer
 from bigrabbit.kvcache.prefix_store import host_budget_bytes
 from bigrabbit.utils import init_logger, load_tokenizer
@@ -253,13 +254,18 @@ class TextExecution:
         decode_input = request_output_view(batch.decode_reqs, decode_size=batch.decode_size)
         prefill_input = request_output_view(batch.prefill_reqs)
         keep_prefill_log(prefill_input.batch, batch)
+        # A split view's rows are re-indexed, so the score readout's row entries follow
+        # their requests into the matching half. split_score_readout(None, ...) is None:
+        # ordinary (non-score) mixed batches are unaffected.
         decode_output = output._replace(
             next_tokens_gpu=output.next_tokens_gpu[: batch.decode_size],
             next_tokens_cpu=output.next_tokens_cpu[: batch.decode_size],
+            score_readout=split_score_readout(output.score_readout, 0, batch.decode_size),
         )
         prefill_output = output._replace(
             next_tokens_gpu=output.next_tokens_gpu[batch.decode_size :],
             next_tokens_cpu=output.next_tokens_cpu[batch.decode_size :],
+            score_readout=split_score_readout(output.score_readout, batch.decode_size, batch.size),
         )
         return [
             (decode_input, decode_output),

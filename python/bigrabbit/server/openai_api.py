@@ -21,6 +21,7 @@ from .api_models import (
     CompletionRequest,
     ModelCard,
     ModelList,
+    ScoreRequest,
 )
 from .request_logger import log_request
 from .request_ring import correlate
@@ -161,6 +162,14 @@ def register_openai_routes(
         if (gate := _maintenance_gate(state)) is not None:
             return gate
         return await handle_completion(req, request, state, get_model_sampling())
+
+    @app.post("/v1/score")
+    async def v1_score(req: ScoreRequest, request: Request):
+        log_request("/v1/score", req, request)
+        state = get_state()
+        if (gate := _maintenance_gate(state)) is not None:
+            return gate
+        return await handle_score(req, request, state)
 
     @app.get("/v1/models")
     async def v1_models():
@@ -482,6 +491,150 @@ async def handle_completion(
         "model": req.model,
         "choices": choices,
         "usage": _usage(prompt_tokens, completion_tokens, _reported_cached(state, cached_tokens)),
+    }
+
+
+# /v1/score request caps (the task contract): a bounded batch of prompts, each with a
+# bounded list of token ids to read. Kept small on purpose: score traffic is Jev-style
+# readout (prefill-only), not bulk generation.
+SCORE_MAX_PROMPTS = 64
+SCORE_MAX_TOKEN_IDS = 256
+
+
+def _score_vocab_size(state: Any) -> int | None:
+    """The engine's logit width — the same vocabulary bound the sampler is built with
+    (``Engine.__init__`` uses ``config.model_config.vocab_size``) — or None when this
+    process cannot read the model config. The scheduler re-checks every id at admission
+    (``Scheduler._enqueue``), so an unreadable config degrades the API-side upper bound
+    to the scheduler's 400, never to an out-of-range gather."""
+    try:
+        return int(state.config.model_config.vocab_size)
+    except Exception:  # noqa: BLE001 — best-effort validation; the scheduler guard is authoritative
+        return None
+
+
+def _score_normalize(
+    req: ScoreRequest,
+) -> tuple[list[str], list[list[int]]] | JSONResponse:
+    """(prompts, token-id rows) of a valid /v1/score request, or its 400. Pairing: a
+    flat ``token_ids`` list applies to a single prompt only; otherwise one list per
+    prompt, in order. Token-id prompts are rejected with the same message
+    /v1/completions uses. Structural type errors (non-integer ids, wrong shapes) are
+    already 422 at the pydantic boundary."""
+    if _is_token_prompt(req.prompt):
+        return create_error_response(
+            "OpenAI token-id prompt inputs are not supported; pass text prompt strings instead",
+            param="prompt",
+        )
+    prompts = [req.prompt] if isinstance(req.prompt, str) else list(req.prompt)
+    if not prompts or any(not isinstance(prompt, str) or not prompt for prompt in prompts):
+        return create_error_response("prompt must not be empty", param="prompt")
+    if len(prompts) > SCORE_MAX_PROMPTS:
+        return create_error_response(
+            f"at most {SCORE_MAX_PROMPTS} prompts per request, got {len(prompts)}",
+            param="prompt",
+        )
+    token_ids = req.token_ids
+    if (isinstance(token_ids, list) and token_ids
+            and all(isinstance(tid, int) and not isinstance(tid, bool) for tid in token_ids)):
+        if len(prompts) != 1:
+            return create_error_response(
+                "a flat token_ids list applies to a single prompt; send one list per prompt",
+                param="token_ids",
+            )
+        rows: list[list[int]] = [token_ids]
+    else:
+        if not isinstance(token_ids, list) or not all(isinstance(row, list) for row in token_ids):
+            return create_error_response(
+                "token_ids must be a flat list of token ids (single prompt) or one list "
+                "of token ids per prompt",
+                param="token_ids",
+            )
+        rows = [list(row) for row in token_ids]
+        if len(rows) != len(prompts):
+            return create_error_response(
+                f"prompt and token_ids counts differ: {len(prompts)} prompts vs "
+                f"{len(rows)} token-id lists",
+                param="token_ids",
+            )
+    for row in rows:
+        if not 1 <= len(row) <= SCORE_MAX_TOKEN_IDS:
+            return create_error_response(
+                f"each prompt needs between 1 and {SCORE_MAX_TOKEN_IDS} token ids, got "
+                f"{len(row)}",
+                param="token_ids",
+            )
+    return prompts, rows
+
+
+async def handle_score(req: ScoreRequest, request: Request | None, state: Any):
+    """``POST /v1/score``: log p(token | prompt) for the requested ids at each prompt's
+    last position — the full-vocabulary log-softmax of the PRE-sampling logits there.
+    No token is generated for the client: each prompt rides the ordinary prefill
+    pipeline as a ``max_tokens=1`` request whose one sampled token is discarded, and
+    the engine's readout of the prompt-end logits rows rides the terminal reply
+    (``UserReply.score_logprobs``). Latency is therefore ~one prefill per prompt."""
+    normalized = _score_normalize(req)
+    if isinstance(normalized, JSONResponse):
+        return normalized
+    prompts, rows = normalized
+    vocab_size = _score_vocab_size(state)
+    if vocab_size is not None:
+        for row in rows:
+            for token_id in row:
+                if not 0 <= token_id < vocab_size:
+                    return create_error_response(
+                        f"token_id {token_id} is outside the vocabulary [0, {vocab_size})",
+                        param="token_ids",
+                    )
+    elif any(token_id < 0 for row in rows for token_id in row):
+        # Vocabulary unreadable in this process: still reject negatives here; the
+        # scheduler's admission guard rejects any other out-of-range id as a 400.
+        return create_error_response("token_ids must be non-negative", param="token_ids")
+
+    results: list[dict[str, Any]] = []
+    prompt_tokens_total = 0
+    for index, (prompt, token_ids) in enumerate(zip(prompts, rows)):
+        uid = state.new_user()
+        # max_tokens=1: the engine finishes right after the prefill forward that produced
+        # the prompt-end logits; its one sampled token is discarded (this response carries
+        # only the readout). Greedy (temperature 0) keeps that internal sample on the
+        # cheapest sampler path (argmax). A fresh instance per prompt, as completions does.
+        await state.send_one(TokenizeMsg(
+            uid=uid, text=prompt, sampling_params=SamplingParams(max_tokens=1),
+            score_token_ids=token_ids))
+        logprobs: list[float] | None = None
+        prompt_tokens = 0
+        async with state.abort_on_disconnect(request, uid):
+            async for ack in state.wait_for_ack(uid):
+                if getattr(ack, "error", None):
+                    return create_error_response(ack.error, code=getattr(ack, "error_code", None))
+                prompt_tokens += ack.prompt_tokens_delta
+                if getattr(ack, "score_logprobs", None) is not None:
+                    logprobs = ack.score_logprobs
+                if ack.finished:
+                    break
+        if logprobs is None:
+            # A score request's terminal reply always carries the readout; its absence
+            # is a server-side invariant violation, not a client error.
+            return create_error_response(
+                "engine returned no score readout for this request", status_code=500)
+        if len(logprobs) != len(token_ids):
+            # The gather count is fixed by the request's own id list; a mismatch would
+            # mean the readout crossed requests — fail loudly instead of mispairing.
+            return create_error_response(
+                f"engine returned {len(logprobs)} logprobs for {len(token_ids)} token ids",
+                status_code=500)
+        results.append({
+            "index": index,
+            "logprobs": [{"token_id": token_id, "logprob": logprob}
+                         for token_id, logprob in zip(token_ids, logprobs)],
+        })
+        prompt_tokens_total += prompt_tokens
+    return {
+        "model": _served_model_name(state),
+        "results": results,
+        "usage": {"prompt_tokens": prompt_tokens_total, "total_tokens": prompt_tokens_total},
     }
 
 

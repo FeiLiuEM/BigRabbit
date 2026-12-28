@@ -53,7 +53,7 @@ class PrefillManager:
         self.pending_list.append(
             PendingReq(req.uid, req.input_ids, req.sampling_params,
                        mm_input=getattr(req, "mm_input", None), cache_group=req.cache_group,
-                       arrival=self.arrivals)
+                       arrival=self.arrivals, score_token_ids=req.score_token_ids)
         )
 
     def requeue(self, pending: PendingReq) -> None:

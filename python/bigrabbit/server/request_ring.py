@@ -274,7 +274,8 @@ def _speed(tokens: int, spans: list[float | None]) -> tuple[float | None, float 
 
 
 current_request: ContextVar[RequestProgress | None] = ContextVar("generation_request", default=None)
-_GENERATION_PATHS = {"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/generate"}
+_GENERATION_PATHS = {"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses",
+                     "/generate", "/v1/score"}
 
 
 class RequestMetricsMiddleware:

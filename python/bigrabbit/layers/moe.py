@@ -456,7 +456,19 @@ class OffloadMoELayer(MoELayer):
             resident = True
         split = None
         # An executor without submit_rows keeps the GPU prefill path.
-        if (not resident and self.expert_method.prefill_skips_empty_routes
+        # A batch carrying a /v1/score request skips the CPU split: prefill_cpu_split picks
+        # the CPU's experts from transient GPU-cache residency (slot_for_id), and the two
+        # kernels differ by a few ULPs (documented, tests/moe/test_hybrid_prefill_cpu.py),
+        # so under concurrent cache churn the score's logits could drift between identical
+        # probes. Copy-all (split stays None) runs the single GPU kernel regardless of
+        # residency -- bitwise deterministic. Batch-level: any score request forces copy-all
+        # for the whole prefill (a mixed prefill batch's other rows lose the split's overlap
+        # for this one pass -- a latency effect only; their outputs stay valid, and the
+        # common case is a short score prompt riding a decode batch). Ordinary traffic (no
+        # request carries score_token_ids) keeps the split untouched.
+        score_batch = any(getattr(r, "score_token_ids", None) for r in batch.reqs)
+        if (not resident and not score_batch
+                and self.expert_method.prefill_skips_empty_routes
                 and hasattr(cache.cpu_executor, "submit_rows")):
             split = cache.prefill_cpu_split(self.layer_id, topk_ids)
         if split is not None:

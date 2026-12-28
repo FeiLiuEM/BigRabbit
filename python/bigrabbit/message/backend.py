@@ -42,6 +42,9 @@ class UserMsg(BaseBackendMsg):
     tool_spans: list[tuple[int, int]] | None = None
     rejected_calls: dict | None = None
     tools: list[dict] | None = None
+    # /v1/score: the token ids whose last-position log-softmax the request reads; None
+    # on every ordinary request. Carried from TokenizeMsg by the tokenizer worker.
+    score_token_ids: list[int] | None = None
 
 
 @dataclass

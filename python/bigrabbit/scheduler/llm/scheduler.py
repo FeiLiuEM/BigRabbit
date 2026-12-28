@@ -433,6 +433,11 @@ class Scheduler(SchedulerIOMixin):
                 self.thinking.start(req)
             for j, token in enumerate(tokens):
                 message = self._accept(req, token, sampled_at_s)
+                # A score request's readout rides its terminal reply (the prefill forward
+                # that produced the prompt-end logits). None on every ordinary request.
+                scored = result.score_logprob(i)
+                if scored is not None:
+                    message.score_logprobs = scored
                 reply.append(message)
                 if message.finished:
                     new_finished_reqs.add(req)
@@ -705,6 +710,16 @@ class Scheduler(SchedulerIOMixin):
             self._fail_request(msg.uid, f"an image needs {rows} rows in one prefill, "
                                f"but the physical capacity is {self.image_prefill_limit}", None)
             return
+        if msg.score_token_ids:
+            # Defense in depth for /v1/score: the API route validates ids against the
+            # same vocabulary the sampler is built with (Engine.__init__), but an id
+            # that slipped through must end as an error reply here, never reach the
+            # readout's gather as an out-of-range index. Ordinary requests skip this.
+            vocab_size = self.config.model_config.vocab_size
+            if any(not 0 <= token_id < vocab_size for token_id in msg.score_token_ids):
+                self._fail_request(msg.uid, "token_ids contains an id outside the "
+                                   f"vocabulary [0, {vocab_size})", None, code=None)
+                return
         self.prefill_manager.add_one_req(msg)
 
     def _abort(self, uid: int) -> None:

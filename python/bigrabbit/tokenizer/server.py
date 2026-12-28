@@ -260,6 +260,7 @@ def tokenize_worker(
                         sampled_at_s=msg.sampled_at_s,
                         prefill_tokens=msg.prefill_tokens,
                         engine_record=msg.engine_record,
+                        score_logprobs=msg.score_logprobs,
                     )
                     for msg, (reply, controls) in zip(detokenize_msg, replies, strict=True)
                 ]

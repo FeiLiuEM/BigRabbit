@@ -66,6 +66,10 @@ class UserReply(BaseFrontendMsg):
     control_tokens: list[tuple[int, int]] | None = None
     assessment: dict | None = None
     engine_record: dict | None = None
+    # /v1/score: the requested ids' last-position log-softmax values (in the request's
+    # id order) on the request's terminal reply; None on every ordinary reply. Carried
+    # from the scheduler's DetokenizeMsg by the tokenizer/detokenizer worker.
+    score_logprobs: list[float] | None = None
 
 
 @dataclass

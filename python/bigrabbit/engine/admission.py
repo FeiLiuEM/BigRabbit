@@ -63,6 +63,9 @@ class PendingReq:
     paused_since: float | None = None
     # Highest already-computed position lost on a pause; later prompt tokens are new work.
     recompute_until: int = 0
+    # /v1/score: ids this request reads at its prompt's last position; None on ordinary
+    # requests. Carried to the terminal Req only (an intermediate ChunkedReq never scores).
+    score_token_ids: list[int] | None = None
 
     @property
     def input_len(self) -> int:
@@ -352,6 +355,9 @@ class PrefillAdder:
             mamba_restore_src=restore_src,
             swa_evicted_seqlen=swa_evicted_seqlen,
             state_captures=state_captures,
+            # Only the terminal chunk's last row is the prompt end the score reads; an
+            # intermediate chunk keeps None (its last row would be a mid-prompt position).
+            score_token_ids=pending_req.score_token_ids if cls is Req else None,
         )
         # A mid-prefill restore can replace the KV handle before the first sample.
         if pending_req.chunked_req is not None:

@@ -39,6 +39,7 @@ from .resolve import disable_dflash, layered_cache_shortfall, resolve_config
 from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory, graph_bytes
 from .sample import BatchSamplingArgs, Sampler
 from .model_forward import forward_model
+from .score import gather_score_readout
 from .table import RequestTables
 from bigrabbit.kvcache import create_kv_pool, resolve_kv_placement, resolve_pool_class
 from bigrabbit.kvcache.base import CacheRebuildRejected
@@ -136,6 +137,11 @@ class ForwardOutput(NamedTuple):
     speculative_accepted_cpu: torch.Tensor | None = None
     speculative_lengths_cpu: torch.Tensor | None = None
     speculative_cursor: object | None = None
+    # /v1/score readout: (flat fp32 CPU tensor, [(row, offset, count), ...]) or None.
+    # None on every ordinary forward (no request carried score_token_ids); see
+    # engine/score.py. The copy is issued before copy_done_event is recorded, so the
+    # existing event synchronization covers it.
+    score_readout: tuple | None = None
 
 
 class Engine:
@@ -1987,11 +1993,17 @@ class Engine:
             self.mtp.history_rows += batch.size
 
         batch_logits = logits[: batch.size]
+        # Score readout off the same materialized last-position rows the sampler below
+        # consumes: None unless a request in this batch carries score_token_ids, so an
+        # ordinary forward is unchanged. Read-only observation; the D2H copy joins the
+        # copy_done_event discipline below.
+        score_readout = gather_score_readout(batch.reqs, batch_logits)
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event,
+                             score_readout=score_readout)
 
     def prepare_execution_metadata(
         self,
@@ -2249,11 +2261,16 @@ class Engine:
             replay.counts["ar_tokens"] += sum(id(req) in decode for req in selected_reqs)
         if self.cpu_moe_executor is not None:
             self.cpu_moe_executor.raise_if_unhealthy()
+        # Score readout off the same selected last-position rows the sampler below
+        # consumes (rows correspond to selected_reqs, the view this output's rows are
+        # delivered against). None unless a selected request carries score_token_ids.
+        score_readout = gather_score_readout(selected_reqs, logits)
         next_tokens_gpu = self.sampler.sample(logits, selected_args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(torch.cuda.current_stream(self.device))
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event,
+                             score_readout=score_readout)
 
     @torch.inference_mode()
     def _warmup_prefill(self) -> None:

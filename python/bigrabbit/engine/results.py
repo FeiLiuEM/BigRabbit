@@ -55,6 +55,20 @@ class Completion:
             tokens = tokens[tokens >= 0]
         return tokens
 
+    def score_logprob(self, i: int) -> list[float] | None:
+        """Row ``i``'s /v1/score readout — the requested ids' full-vocabulary log-softmax
+        values at the prompt's last position, in the request's id order — or None when
+        this forward carried no score readout (every ordinary forward). The copy-done
+        event was synchronized in ``__init__``, so the CPU tensor is complete."""
+        readout = self.output.score_readout
+        if readout is None:
+            return None
+        flat, entries = readout
+        for row, offset, count in entries:
+            if row == i:
+                return flat[offset:offset + count].tolist()
+        return None
+
 
 def _record() -> dict:
     return dict(output_tokens=0, first_token_at_s=None, computed_tokens=0, draft_tokens=0,
