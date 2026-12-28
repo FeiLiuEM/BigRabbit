@@ -161,6 +161,7 @@ def test_disk_rebind_and_read_failure(tmp_path, monkeypatch):
 
 class _CacheStack(nn.Module):
     _keep_in_fp32_modules = []
+    _keep_in_fp32_modules_strict = []
 
     def __init__(self, device):
         super().__init__()
@@ -184,29 +185,32 @@ def _cache_checkpoint(folder, prefix=""):
     return ref.to("cuda", torch.bfloat16)
 
 
-def _load_cache_stack(folder, prefix=""):
+def _load_cache_stack(folder, prefix="", text_encoder=False):
     from bigrabbit.video.weights import load
 
     model = _CacheStack("meta")
-    stream = load(model, "blocks", folder, torch.device("cuda"), prefix, mode="streamed-disk")
+    stream = load(
+        model, "blocks", folder, torch.device("cuda"), prefix, mode="streamed-disk", text_encoder=text_encoder,
+    )
     return model, stream
 
 
-@pytest.mark.parametrize("budget,prefix,cached", [
-    (0, "", 0), (1, "", 1), (2, "", 2), (4, "", 4), (12, "", 12), (16, "", 12), (16, "text.", 0),
+@pytest.mark.parametrize("budget,prefix,text_encoder,cached", [
+    (0, "", False, 0), (1, "", False, 1), (2, "", False, 2), (4, "", False, 4),
+    (12, "", False, 12), (16, "", False, 12), (16, "text.", True, 0),
 ])
 @torch.inference_mode()
-def test_video_cache_budget(tmp_path, monkeypatch, budget, prefix, cached):
+def test_video_cache_budget(tmp_path, monkeypatch, budget, prefix, text_encoder, cached):
     from bigrabbit.video.weights import bind_slots
 
     mib = 1024**2
     ref = _cache_checkpoint(tmp_path, prefix)
     monkeypatch.delenv("BR_VIDEO_CACHE_MIB", raising=False)
-    base, baseline = _load_cache_stack(tmp_path, prefix)
+    base, baseline = _load_cache_stack(tmp_path, prefix, text_encoder)
     base(torch.zeros(1, 1024, device="cuda", dtype=torch.bfloat16))
 
     monkeypatch.setenv("BR_VIDEO_CACHE_MIB", str(budget))
-    model, stream = _load_cache_stack(tmp_path, prefix)
+    model, stream = _load_cache_stack(tmp_path, prefix, text_encoder)
     for batch in (1, 5, 2):
         x = torch.randn(batch, 1024, device="cuda", dtype=torch.bfloat16)
         assert torch.equal(model(x), ref(x))

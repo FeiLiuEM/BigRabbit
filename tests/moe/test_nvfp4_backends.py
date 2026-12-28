@@ -1,9 +1,10 @@
 """Numerical tests for the NVFP4 MoE backends (Triton inline-dequant / Marlin / b12x).
 
 Each verifies the full chain ``native banks -> (in-place repack) -> offload cache slot
-gather -> fused forward`` against a pure-torch dequant reference, for both regimes (decode
-routes slot ids into the full cache; full-layer prefill routes raw expert ids into the
-materialized ``[:E]`` view or the overlap double-buffer views).
+gather -> fused forward`` against a pure-torch dequant reference. Decode uses cache slot
+IDs. Full-layer prefill uses logical expert IDs to index the materialized ``[:E]`` view.
+During overlapped prefill, Triton maps these IDs to shared cache slots, while Marlin
+indexes its double-buffer views directly.
 
 Coverage by hardware:
   - Triton (any CUDA GPU): prefill + the production fast decode GEMV, plus a fast-vs-
@@ -262,8 +263,7 @@ def test_marlin_overlap_prefill_matches_dequant_reference():
 
 @cuda
 def test_triton_overlap_prefill_matches_dequant_reference():
-    """The 6-bank native layout through the same generic double buffer, consumed by
-    the Triton inline-dequant grouped GEMM with unmapped routing ids (n = E)."""
+    """Triton maps logical expert IDs to shared cache slots using the current layer's map."""
     from bigrabbit.moe.fused_nvfp4 import fused_experts_nvfp4
     from bigrabbit.moe.offload_cache import OffloadMoeCache
 
@@ -296,6 +296,7 @@ def test_triton_overlap_prefill_matches_dequant_reference():
         out = fused_experts_nvfp4(
             hidden, gu_p, gu_s, gu_g, dn_p, dn_s, dn_g,
             topk_weights, topk_ids, E, "silu", False,
+            expert_map=cache.slot_for_id[layer_id],
         )
         _assert_close(out, ref)
         cache.release_prefill_layer(layer_id)
