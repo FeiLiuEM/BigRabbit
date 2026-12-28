@@ -115,7 +115,14 @@ Built on [NoWag-VQ](https://arxiv.org/abs/2504.14569), BigRabbit quantization us
 > Once you get a reply, leave it running and give me the login link.
 > ```
 
-**Windows 11** · [Set up BigRabbit in WSL2 from PowerShell](docs/windows.md)
+**Windows 11** · NVIDIA GPU · PowerShell · [WSL2 setup guide](docs/windows.md)
+
+```powershell
+Invoke-RestMethod https://raw.githubusercontent.com/ProjectDMX/BigRabbit/main/install-wsl.ps1 | Invoke-Expression
+```
+
+If WSL is new, finish Ubuntu setup and rerun the same command. Pick a model and open the full sign-in link in your Windows browser.
+If the script is unavailable, use [manual setup](docs/windows.md#manual-setup).
 
 **Linux** · x86-64 · NVIDIA GPU · Bash / Zsh · [Requirements](docs/install.md#requirements)
 

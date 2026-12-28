@@ -2,6 +2,20 @@
 
 [English](../quickstart.md) | **简体中文** · [文档目录](README.md)
 
+## Windows 11 与 WSL2
+
+在配有 NVIDIA 显卡的电脑上，打开 **PowerShell**，运行以下命令。
+
+```powershell
+Invoke-RestMethod https://raw.githubusercontent.com/ProjectDMX/BigRabbit/main/install-wsl.ps1 | Invoke-Expression
+```
+
+如果提示重启，请重启 Windows，完成 Ubuntu 设置，再运行同一条命令。
+选好模型后，把完整登录链接复制到 Windows 浏览器打开。
+如需[手动安装](windows.md#手动安装)或排查问题，请看 [WSL2 教程](windows.md)。
+
+## Linux 或已有的 Ubuntu 终端
+
 [安装大白兔](install.md#使用-installsh-安装)后，运行 [`br start`](cli.md#br-start) 选择模型并打开 DSH Web。
 只需后台 API 服务时用 `br start --no-dsh`，停止服务用 `br daemon stop`。下文介绍如何在前台直接启动服务器。
 

@@ -116,7 +116,14 @@ Linux x86-64 · NVIDIA Ampere 及更新架构 · CUDA 13 · [内存与显存需�
 > 在 DSH Web 里发一条测试消息。收到回复后，保持服务运行，把登录链接发给我。
 > ```
 
-**Windows 11** · [在 PowerShell 中一键安装，使用 WSL2 运行](docs/zh-CN/windows.md)
+**Windows 11 一键安装** · NVIDIA 显卡 · PowerShell · [WSL2 教程](docs/zh-CN/windows.md)
+
+```powershell
+Invoke-RestMethod https://raw.githubusercontent.com/ProjectDMX/BigRabbit/main/install-wsl.ps1 | Invoke-Expression
+```
+
+首次安装 WSL 时，按提示完成 Ubuntu 设置，再运行同一条命令。选好模型后，把完整登录链接复制到 Windows 浏览器打开。
+若脚本暂不可用，请按[手动安装步骤](docs/zh-CN/windows.md#手动安装)操作。
 
 **Linux 一键安装** · x86-64 · NVIDIA GPU · Bash / Zsh · [环境要求](docs/zh-CN/install.md#环境要求)
 

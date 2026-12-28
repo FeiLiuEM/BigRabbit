@@ -2,6 +2,20 @@
 
 **English** | [简体中文](zh-CN/quickstart.md)
 
+## Windows 11 with WSL2
+
+On a PC with an NVIDIA GPU, run this command in **PowerShell**.
+
+```powershell
+Invoke-RestMethod https://raw.githubusercontent.com/ProjectDMX/BigRabbit/main/install-wsl.ps1 | Invoke-Expression
+```
+
+If prompted, restart Windows, finish setting up Ubuntu and rerun the command.
+Choose a model and open the full sign-in link in your Windows browser.
+See the [WSL2 guide](windows.md) for [manual setup](windows.md#manual-setup) and troubleshooting.
+
+## Linux or an existing Ubuntu terminal
+
 After [installation](install.md#install-with-installsh), run [`br start`](cli.md#br-start)
 to choose a model and open DSH Web. Use `br start --no-dsh` for a background API
 server or `br daemon stop` to release the model. The commands below show how to
