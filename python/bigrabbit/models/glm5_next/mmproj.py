@@ -2,6 +2,7 @@
 
 from bigrabbit.models.gguf.mmproj import PATCH_WEIGHTS, patch_projector_weights
 from bigrabbit.models.gguf.reader import gguf_tensor_index, load_gguf_metadata
+from bigrabbit.models.image_source import check_projector_name
 
 _TOP = {
     "v.patch_embd.bias": "patch_embed.proj.bias",
@@ -25,6 +26,7 @@ _BLOCK = {
 
 def gguf_mm_config(shim, path):
     md, index = load_gguf_metadata(path), gguf_tensor_index(path)
+    check_projector_name(shim.metadata, md)
     if (md.get("clip.vision.projector_type") or md.get("clip.projector_type")) != "glm5v":
         raise ValueError("expected a glm5v projector")
     if not md.get("clip.use_silu") or PATCH_WEIGHTS[1] not in index:

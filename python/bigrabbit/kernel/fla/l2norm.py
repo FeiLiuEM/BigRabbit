@@ -8,8 +8,11 @@ import torch
 import torch.nn as nn
 import triton
 import triton.language as tl
+from triton.experimental import gluon
+import triton.experimental.gluon.language as gl
 
 from bigrabbit.kernel.fla.utils import input_guard
+from bigrabbit.utils.arch import is_arch_supported
 
 BT_LIST = [8, 16, 32, 64, 128]
 
@@ -117,6 +120,42 @@ def l2norm_fwd(
         )
 
     return y.view(x_shape_og)
+
+
+@gluon.jit
+def _norm_from_conv(q, k, qo, ko, eps, T, H: gl.constexpr):
+    # Read along tokens, then use the same eight adjacent channels per lane
+    # and 16-lane reduction as l2norm_fwd_kernel on contiguous BF16 heads.
+    src: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [1, 8], [0, 1])
+    dst: gl.constexpr = gl.BlockedLayout([1, 8], [2, 16], [8, 1], [1, 0])
+    h = gl.program_id(1)
+    x = gl.where(h < H, q, k)
+    y = gl.where(h < H, qo, ko)
+    first = gl.program_id(0) * 32
+    t = first + gl.arange(0, 32, layout=gl.SliceLayout(1, src))
+    d = h % H * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, src))
+    data = gl.load(x + d[None, :].to(gl.int64) * T + t[:, None], t[:, None] < T, 0.)
+    data = gl.convert_layout(data, dst).to(gl.float32)
+    result = data / gl.sqrt(gl.sum(data * data, axis=1) + eps)[:, None]
+    t = first + gl.arange(0, 32, layout=gl.SliceLayout(1, dst))
+    d = h % H * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, dst))
+    gl.store(y + t[:, None].to(gl.int64) * H * 128 + d[None, :], result, t[:, None] < T)
+
+
+def is_conv_layout(x: torch.Tensor) -> bool:
+    """The convolution packs [head, channel, token] behind a [1, T, H, 128] view."""
+    return (x.stride(1) == 1 and x.shape[1] > 1 and x.shape[0] == 1 and x.shape[-1] == 128
+            and x.dtype == torch.bfloat16 and x.is_cuda and is_arch_supported(8)
+            and x.permute(0, 2, 3, 1).is_contiguous())
+
+
+def l2norm_qk(q: torch.Tensor, k: torch.Tensor):
+    if is_conv_layout(q) and k.shape == q.shape and k.stride() == q.stride() and k.dtype == q.dtype:
+        t, h = q.shape[1:3]
+        qo, ko = q.new_empty(q.shape), k.new_empty(k.shape)
+        _norm_from_conv[(triton.cdiv(t, 32), 2 * h)](q, k, qo, ko, 1e-6, t, h, num_warps=8)
+        return qo, ko
+    return l2norm_fwd(q.contiguous()), l2norm_fwd(k.contiguous())
 
 
 class L2NormFunction(torch.autograd.Function):

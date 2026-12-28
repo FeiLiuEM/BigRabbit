@@ -7,59 +7,41 @@ import torch
 from bigrabbit.core import Batch, get_global_ctx
 
 from .base import AttentionSpec, BaseAttnBackend, BaseAttnMetadata
-from .utils import BaseCaptureData
 
 if TYPE_CHECKING:
     from bigrabbit.models import ModelConfig
 
 
-@dataclass
-class TritonCaptureData(BaseCaptureData):
-    q_to_req: torch.Tensor
-    table_idx: torch.Tensor
-    attn_logits: torch.Tensor
-    attn_lse: torch.Tensor
-    num_kv_splits: torch.Tensor
-    swa_page_table: torch.Tensor | None = None
+def _kv_splits(rows: int, window: int | None) -> int:
+    """Pieces a decode row's history is cut into, each a program of its own. One row needs many
+    pieces to fill the GPU, many rows fill it with few, and small pieces cost more to merge than
+    they save."""
+    most = 64 if window is None else min(64, window // 128)
+    return max(8, min(most, 128 // rows))
 
-    @classmethod
-    def create(
-        cls,
-        max_bs: int,
-        max_seq_len: int,
-        device: torch.device,
-        *,
-        num_q_heads: int,
-        max_head_dim: int,
-        max_kv_splits: int,
-        **kwargs,
-    ):
-        return cls(
-            seq_lens=torch.ones((max_bs,), dtype=torch.int32, device=device),
-            positions=torch.zeros((max_bs,), dtype=torch.int32, device=device),
-            cu_seqlens_k=torch.arange(0, max_bs + 1, dtype=torch.int32, device=device),
-            cu_seqlens_q=torch.arange(0, max_bs + 1, dtype=torch.int32, device=device),
-            page_table=torch.zeros((max_bs, max_seq_len), dtype=torch.int32, device=device),
-            q_to_req=torch.arange(max_bs, dtype=torch.int32, device=device),
-            table_idx=torch.zeros(max_bs, dtype=torch.int32, device=device),
-            attn_logits=torch.empty(
-                (max_bs, num_q_heads, max_kv_splits, max_head_dim),
-                dtype=torch.float32,
-                device=device,
-            ),
-            attn_lse=torch.empty(
-                (max_bs, num_q_heads, max_kv_splits),
-                dtype=torch.float32,
-                device=device,
-            ),
-            num_kv_splits=torch.full(
-                (max_bs,),
-                max_kv_splits,
-                dtype=torch.int32,
-                device=device,
-            ),
-            **kwargs,
-        )
+
+def _scratch_pieces(rows: int) -> int:
+    """Room for the pieces of any batch of up to ``rows`` rows."""
+    return max(min(64 * rows, 128), 8 * rows)
+
+
+def int8_prefill_bytes(model, tokens: int, context: int) -> int:
+    """The peak of a ``tokens`` long prompt piece in ``_extend_int8``: its projections and one
+    layer's restored history. PyTorch keeps more, in whole segments."""
+    return 8 * model.hidden_size * tokens + 4 * model.num_kv_heads * model.head_dim * context + (108 << 20)
+
+
+class TritonCaptureData:
+    """Only the row number and position change per request on graph replay."""
+
+    def __init__(self, max_bs: int, device: torch.device, heads: int, head_dim: int):
+        self.offsets = torch.arange(max_bs + 1, dtype=torch.int32, device=device)
+        self.positions = torch.zeros(max_bs, dtype=torch.int32, device=device)
+        self.table_idx = torch.zeros(max_bs, dtype=torch.int64, device=device)
+        shape = (_scratch_pieces(max_bs), heads)
+        self.attn_logits = torch.empty((*shape, head_dim), dtype=torch.float32, device=device)
+        self.attn_lse = torch.empty(shape, dtype=torch.float32, device=device)
+
 
 @dataclass
 class TritonMetadata(BaseAttnMetadata):
@@ -73,11 +55,10 @@ class TritonMetadata(BaseAttnMetadata):
     max_q_len: int
     attn_logits: torch.Tensor | None = None
     attn_lse: torch.Tensor | None = None
-    num_kv_splits: torch.Tensor | None = None
     swa_indices: torch.Tensor | None = None
-    # Direct addressing avoids flattened page-history copies when table rows
-    # remain stable (resident prefill) or are staged in capture storage (decode).
-    # SWA layers additionally translate full-pool slots through this mapping.
+    kv_lens: List[int] | None = None  # indptr on the host, as lengths; int8 prefill splits by them
+    # Decode and resident prefill read the live table. Window layers translate
+    # its full-pool slots as they read them, including during graph replay.
     direct_page_table: torch.Tensor | None = None
     direct_table_idx: torch.Tensor | None = None
     direct_slot_mapping: torch.Tensor | None = None
@@ -88,14 +69,14 @@ class TritonMetadata(BaseAttnMetadata):
 
 
 class TritonAttentionBackend(BaseAttnBackend):
+    verify_graphs_by_rows = True
+
     def __init__(self, config: ModelConfig):
         self.config = config
         self.kvcache = get_global_ctx().kv_cache
         self.device = self.kvcache.device
         self.capture: TritonCaptureData | None = None
         self.capture_bs: List[int] = []
-        self.max_graph_bs = 0
-        self.max_kv_splits = 8
         self.prefill_tile_min_q = 128
         self.num_q_heads = int(getattr(config, "num_qo_heads", 1))
         kv_groups = getattr(config, "kv_cache_group_specs", lambda: ())()
@@ -115,27 +96,20 @@ class TritonAttentionBackend(BaseAttnBackend):
         if (
             metadata.attn_logits is not None
             and metadata.attn_lse is not None
-            and metadata.num_kv_splits is not None
-            and metadata.attn_logits.shape[0] >= bs
+            and metadata.attn_logits.shape[0] >= _scratch_pieces(bs)
             and metadata.attn_logits.shape[1] >= num_q_heads
-            and metadata.attn_logits.shape[3] >= head_dim
+            and metadata.attn_logits.shape[2] >= head_dim
         ):
             return
         scratch_head_dim = max(self.max_head_dim, head_dim)
         metadata.attn_logits = torch.empty(
-            (bs, num_q_heads, self.max_kv_splits, scratch_head_dim),
+            (_scratch_pieces(bs), num_q_heads, scratch_head_dim),
             dtype=torch.float32,
             device=self.device,
         )
         metadata.attn_lse = torch.empty(
-            (bs, num_q_heads, self.max_kv_splits),
+            (_scratch_pieces(bs), num_q_heads),
             dtype=torch.float32,
-            device=self.device,
-        )
-        metadata.num_kv_splits = torch.full(
-            (bs,),
-            self.max_kv_splits,
-            dtype=torch.int32,
             device=self.device,
         )
 
@@ -175,12 +149,20 @@ class TritonAttentionBackend(BaseAttnBackend):
             else None
         )
         scale = spec.sm_scale if spec.sm_scale is not None else q.shape[-1] ** -0.5
-        if metadata.is_decode and q.dtype in (torch.float16, torch.bfloat16):
+        k_scale, v_scale = self.kvcache.k_scale(layer_id), self.kvcache.v_scale(layer_id)
+        int8 = k_scale is not None
+        if int8:
+            k_scale, v_scale = k_scale.flatten(0, 1), v_scale.flatten(0, 1)
+        if metadata.is_decode and (int8 or q.dtype in (torch.float16, torch.bfloat16)):
             bs = metadata.indptr.numel() - 1
             self._ensure_decode_scratch(metadata, bs, q.shape[1], q.shape[-1])
             assert metadata.attn_logits is not None
             assert metadata.attn_lse is not None
-            assert metadata.num_kv_splits is not None
+            splits = _kv_splits(bs, spec.sliding_window)
+            attn_logits, attn_lse = (
+                scratch[: bs * splits].unflatten(0, (bs, splits)).transpose(1, 2)
+                for scratch in (metadata.attn_logits, metadata.attn_lse)
+            )
             return decode_paged_attention(
                 q=q,
                 k_cache=k_cache,
@@ -188,17 +170,22 @@ class TritonAttentionBackend(BaseAttnBackend):
                 indptr=metadata.indptr,
                 indices=indices,
                 q_positions=metadata.q_positions,
-                attn_logits=metadata.attn_logits[:bs],
-                attn_lse=metadata.attn_lse[:bs],
-                num_kv_splits=metadata.num_kv_splits[:bs],
-                max_kv_splits=self.max_kv_splits,
+                attn_logits=attn_logits,
+                attn_lse=attn_lse,
+                max_kv_splits=splits,
                 sm_scale=scale,
                 sliding_window=spec.sliding_window,
                 sinks=spec.sinks,
                 page_table=metadata.direct_page_table,
                 table_idx=metadata.direct_table_idx,
                 slot_mapping=direct_slot_mapping,
+                k_scale=k_scale,
+                v_scale=v_scale,
             )
+        if int8:
+            return self._extend_int8(
+                q, k.view(-1, kv_heads, head_dim), v.view(-1, kv_heads, head_dim),
+                (k_cache, v_cache, k_scale, v_scale), indices, metadata, scale, spec)
         if (
             (not metadata.is_decode)
             and q.dtype in (torch.float16, torch.bfloat16)
@@ -238,6 +225,47 @@ class TritonAttentionBackend(BaseAttnBackend):
             slot_mapping=direct_slot_mapping,
         )
 
+    def _extend_int8(self, q, k, v, cache, indices, metadata, scale, spec) -> torch.Tensor:
+        """Prefill over int8 KV. Every query head and every block of queries reads the whole
+        history, so it is restored to the compute dtype once per layer, in a buffer of one full
+        context. Requests that fit it together share a pass. The size never varies, so the
+        startup probe of the prefill tile measures what serving takes."""
+        from bigrabbit.kernel.triton.attention import extend_paged_attention
+        from bigrabbit.kernel.triton.kv_int8 import restore_kv_int8
+
+        rows = get_global_ctx().page_table.shape[1]
+        history = q.new_empty((2, rows, *k.shape[1:]))
+        rows_in_order = torch.arange(rows, dtype=torch.int32, device=q.device)
+        out = torch.empty_like(q)
+        first = start = 0
+        while first < len(metadata.kv_lens):
+            last, end = first, start
+            while last < len(metadata.kv_lens) and end + metadata.kv_lens[last] <= start + rows:
+                end += metadata.kv_lens[last]
+                last += 1
+            indptr = metadata.indptr[first : last + 1] - start
+            prefix_lens = metadata.prefix_lens[first:last]
+            restore_kv_int8(*cache, indptr, indices[start:end], prefix_lens,
+                            max(metadata.kv_lens[first:last]), *history, spec.sliding_window)
+            extend_paged_attention(
+                q=q,
+                k_cache=history[0],
+                v_cache=history[1],
+                qo_indptr=metadata.cu_seqlens_q_gpu[first : last + 1],
+                kv_indptr=indptr,
+                kv_indices=rows_in_order,
+                prefix_lens=prefix_lens,
+                max_q_len=metadata.max_q_len,
+                sm_scale=scale,
+                sliding_window=spec.sliding_window,
+                sinks=spec.sinks,
+                out=out,
+                k_extend=k,
+                v_extend=v,
+            )
+            first, start = last, end
+        return out
+
     def _layered_direct_metadata(self, batch: Batch) -> TritonMetadata:
         """Build compact resident metadata without flattening KV history."""
         reqs = batch.padded_reqs
@@ -266,11 +294,6 @@ class TritonAttentionBackend(BaseAttnBackend):
         table_idx = torch.tensor(
             [req.table_idx for req in reqs], dtype=torch.int64, device=device
         )
-        swa_mapping = (
-            self.kvcache.full_to_swa_index_mapping
-            if getattr(self.kvcache, "swa_paged", False)
-            else None
-        )
         return TritonMetadata(
             cu_seqlens_q_gpu=cu_seqlens_q_gpu,
             indptr=indptr,
@@ -284,7 +307,45 @@ class TritonAttentionBackend(BaseAttnBackend):
             max_q_len=max(seqlens_q),
             direct_page_table=page_table,
             direct_table_idx=table_idx,
-            direct_slot_mapping=swa_mapping,
+            direct_slot_mapping=self._slot_mapping(),
+        )
+
+    def _slot_mapping(self) -> torch.Tensor | None:
+        return (self.kvcache.full_to_swa_index_mapping
+                if getattr(self.kvcache, "swa_paged", False) else None)
+
+    def _decode_metadata(self, positions: torch.Tensor, table_idx: torch.Tensor,
+                         capture: TritonCaptureData | None = None, *, query_indptr: torch.Tensor | None = None) -> TritonMetadata:
+        # One causal query per row. The kernel derives history length from the position.
+        rows = positions.numel()
+        offsets = (capture.offsets[:rows + 1] if capture else
+                   torch.arange(rows + 1, dtype=torch.int32, device=self.device))
+        return TritonMetadata(
+            cu_seqlens_q_gpu=offsets if query_indptr is None else query_indptr,
+            indptr=offsets,
+            indices=self._empty_indices,
+            q_to_req=offsets[:-1],
+            q_positions=positions,
+            is_decode=True,
+            prefix_lens=positions,
+            max_q_len=1,
+            attn_logits=capture.attn_logits if capture else None,
+            attn_lse=capture.attn_lse if capture else None,
+            direct_page_table=get_global_ctx().page_table,
+            direct_table_idx=table_idx,
+            direct_slot_mapping=self._slot_mapping(),
+            capture_staged=capture is not None,
+        )
+
+    def _device_query_metadata(self, batch: Batch) -> TritonMetadata:
+        """One decode row per speculative query, placed by its device position: while the previous
+        round is in flight the host lengths also count the drafts it may reject. The decode
+        kernel splits a long history over many programs; the extend kernel scans it in one."""
+        table_idx = torch.tensor(
+            [req.table_idx for req in batch.reqs], dtype=torch.int64, pin_memory=True
+        ).to(self.device, non_blocking=True)
+        return self._decode_metadata(
+            batch.positions, table_idx[batch.query_requests_device], query_indptr=batch.query_indptr_device
         )
 
     def prepare_layered_prefill_metadata(self, batch: Batch) -> None:
@@ -404,57 +465,33 @@ class TritonAttentionBackend(BaseAttnBackend):
         target.attn_metadata = metadata
 
     def prepare_metadata(self, batch: Batch) -> None:
-        reqs = batch.padded_reqs
-        device = self.device
-        ctx = get_global_ctx()
-        page_table = ctx.page_table
-        padded_size = len(reqs)
-        if (
-            batch.is_decode_only
-            and self.capture is not None
-            and padded_size in self.capture_bs
-            and self._direct_decode_page_table_enabled()
-        ):
-            capture = self.capture
+        if getattr(batch, "query_starts_device", None) is not None:
+            batch.attn_metadata = self._device_query_metadata(batch)
+            return
+        if batch.is_decode_only:
             table_idx = batch.active_table_idx
             if table_idx is None:
                 raise RuntimeError("decode batch is missing its page-table rows")
-            capture.table_idx[:padded_size].copy_(table_idx)
-            q_positions = getattr(batch, "positions", None)
-            if q_positions is None:
-                capture.positions[:padded_size].zero_()
-            else:
-                capture.positions[:padded_size].copy_(q_positions)
-
-            batch.attn_metadata = TritonMetadata(
-                cu_seqlens_q_gpu=capture.cu_seqlens_q[: padded_size + 1],
-                indptr=capture.cu_seqlens_k[: padded_size + 1],
-                indices=capture.page_table.view(-1),
-                q_to_req=capture.q_to_req[:padded_size],
-                q_positions=capture.positions[:padded_size],
-                is_decode=True,
-                prefix_lens=capture.positions[:padded_size],
-                max_q_len=1,
-                attn_logits=capture.attn_logits[:padded_size],
-                attn_lse=capture.attn_lse[:padded_size],
-                num_kv_splits=capture.num_kv_splits[:padded_size],
-                direct_page_table=page_table,
-                direct_table_idx=capture.table_idx[:padded_size],
-                capture_staged=True,
-            )
+            positions = batch.positions
+            bs = batch.padded_size
+            capture = self.capture if bs in self.capture_bs else None
+            if capture is not None:
+                table_idx = capture.table_idx[:bs].copy_(table_idx)
+                positions = capture.positions[:bs].copy_(positions)
+            batch.attn_metadata = self._decode_metadata(positions, table_idx, capture)
             return
 
+        reqs = batch.padded_reqs
+        device = self.device
+        page_table = get_global_ctx().page_table
         seqlens_q = [req.extend_len for req in reqs]
         seqlens_k = [req.device_len for req in reqs]
         cached_lens = [req.cached_len for req in reqs]
         num_query_tokens = sum(seqlens_q)
-        is_decode = batch.is_decode_only
         prefix_lens = torch.tensor(cached_lens, dtype=torch.int32, device=device)
 
         indptr = torch.tensor([0] + seqlens_k, dtype=torch.int32, device=device).cumsum_(0)
-        if is_decode:
-            cu_seqlens_q_gpu = torch.arange(0, padded_size + 1, device=device, dtype=torch.int32)
-        elif all(l == 0 for l in cached_lens):
+        if not any(cached_lens):
             cu_seqlens_q_gpu = indptr
         else:
             cu_seqlens_q_gpu = torch.tensor(
@@ -463,10 +500,7 @@ class TritonAttentionBackend(BaseAttnBackend):
         indices = torch.cat([page_table[req.table_idx, : req.device_len] for req in reqs])
         swa_indices = None
         if getattr(self.kvcache, "swa_paged", False):
-            # Global-paged SWA (naive + radix): the swa-layer gather reads swa-pool slots = full->swa
-            # map of the full page-table slots (live for in-window tokens; out-of-window -> sentinel 0,
-            # masked by the sliding window). Recomputed each step (incl. graph replay via
-            # _point_to_capture) since the page table grows during decode.
+            # INT8 prefill restores history in contiguous chunks, including the window slots.
             swa_indices = self.kvcache.translate_loc_from_full_to_swa(indices)
 
         q_to_req = torch.empty(num_query_tokens, dtype=torch.int32, device=device)
@@ -485,10 +519,11 @@ class TritonAttentionBackend(BaseAttnBackend):
             indices=indices,
             q_to_req=q_to_req,
             q_positions=q_positions,
-            is_decode=is_decode,
+            is_decode=False,
             prefix_lens=prefix_lens,
             max_q_len=max(seqlens_q),
             swa_indices=swa_indices,
+            kv_lens=seqlens_k,
         )
 
     def capture_stable_decode_state(self, batch: Batch) -> object | None:
@@ -508,113 +543,54 @@ class TritonAttentionBackend(BaseAttnBackend):
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:
         assert self.capture is None, "Capture already initialized."
         max_bs = max(bs_list)
-        self.capture = TritonCaptureData.create(
-            max_bs,
-            max_seq_len,
-            self.device,
-            num_q_heads=max(1, self.num_q_heads),
-            max_head_dim=max(1, self.max_head_dim),
-            max_kv_splits=self.max_kv_splits,
-        )
-        if self._swa_capture_enabled():
-            self.capture.swa_page_table = torch.zeros(
-                (max_bs, max_seq_len),
-                dtype=torch.int32,
-                device=self.device,
-            )
+        self.capture = TritonCaptureData(max_bs, self.device, self.num_q_heads, self.max_head_dim)
         self.capture_bs = sorted(bs_list)
-        self.max_graph_bs = max_bs
 
-    def _swa_capture_enabled(self) -> bool:
-        # A persistent swa-index capture buffer is needed for the global-paged SWA mode
-        # (full->swa mapping translate, recomputed each replay).
-        return getattr(self.kvcache, "swa_paged", False)
-
-    def _direct_decode_page_table_enabled(self) -> bool:
-        return (
-            not self._swa_capture_enabled()
-            and self.kvcache.dtype in (torch.float16, torch.bfloat16)
-        )
-
-    def _capture_swa_indices(self) -> torch.Tensor | None:
-        assert self.capture is not None
-        if not self._swa_capture_enabled():
-            return None
-        assert self.capture.swa_page_table is not None
-        return self.capture.swa_page_table.view(-1)
-
-    def _point_to_capture(
-        self,
-        metadata: TritonMetadata,
-        bs: int,
-        table_idx: torch.Tensor | None,
-    ) -> None:
-        assert self.capture is not None
-        if metadata.capture_staged:
-            return
-        if self._direct_decode_page_table_enabled():
-            if table_idx is None:
-                raise RuntimeError("decode batch is missing its page-table rows")
-            self.capture.table_idx[:bs].copy_(table_idx)
-            self.capture.positions[:bs].copy_(metadata.q_positions)
-            return
-        indices = self.capture.page_table.view(-1)
-        self.capture.cu_seqlens_q[: bs + 1].copy_(metadata.cu_seqlens_q_gpu)
-        self.capture.cu_seqlens_k[: bs + 1].copy_(metadata.indptr)
-        total = metadata.indices.numel()
-        indices[:total].copy_(metadata.indices)
-        if metadata.swa_indices is not None:
-            swa_indices = self._capture_swa_indices()
-            assert swa_indices is not None
-            swa_indices[:total].copy_(metadata.swa_indices)
-            metadata.swa_indices = swa_indices
-        else:
-            metadata.swa_indices = None
-        q_tokens = metadata.q_positions.numel()
-        self.capture.positions[:q_tokens].copy_(metadata.q_positions)
-        metadata.cu_seqlens_q_gpu = self.capture.cu_seqlens_q[: bs + 1]
-        metadata.indptr = self.capture.cu_seqlens_k[: bs + 1]
-        metadata.indices = indices
-        metadata.q_to_req = self.capture.q_to_req[: metadata.q_to_req.numel()]
-        metadata.q_positions = self.capture.positions[:q_tokens]
-        metadata.attn_logits = self.capture.attn_logits[:bs]
-        metadata.attn_lse = self.capture.attn_lse[:bs]
-        metadata.num_kv_splits = self.capture.num_kv_splits[:bs]
-
-    def _set_capture_metadata(self, batch: Batch, bs: int) -> None:
-        assert self.capture is not None
-        capture = self.capture
-        direct_page_table = self._direct_decode_page_table_enabled()
-        if direct_page_table:
-            capture.table_idx[:bs].fill_(batch.padded_reqs[0].table_idx)
-        batch.attn_metadata = TritonMetadata(
-            cu_seqlens_q_gpu=capture.cu_seqlens_q[: bs + 1],
-            indptr=capture.cu_seqlens_k[: bs + 1],
-            indices=capture.page_table.view(-1),
-            q_to_req=capture.q_to_req[:bs],
-            q_positions=capture.positions[:bs],
-            is_decode=True,
-            prefix_lens=capture.positions[:bs],
-            max_q_len=1,
-            attn_logits=capture.attn_logits[:bs],
-            attn_lse=capture.attn_lse[:bs],
-            num_kv_splits=capture.num_kv_splits[:bs],
-            swa_indices=self._capture_swa_indices(),
-            direct_page_table=(
-                get_global_ctx().page_table if direct_page_table else None
-            ),
-            direct_table_idx=(
-                capture.table_idx[:bs] if direct_page_table else None
-            ),
-        )
+    def create_speculative_graphs(self, max_seq_len: int, max_batch_size: int):
+        return TritonSpeculativeGraphs(self)
 
     def prepare_for_capture(self, batch: Batch) -> None:
         bs = batch.size
-        assert bs in self.capture_bs
-        self._set_capture_metadata(batch, bs)
+        capture = self.capture
+        assert capture is not None and bs in self.capture_bs
+        table_idx = capture.table_idx[:bs].fill_(batch.padded_reqs[0].table_idx)
+        batch.attn_metadata = self._decode_metadata(capture.positions[:bs], table_idx, capture)
 
     def prepare_for_replay(self, batch: Batch) -> None:
-        metadata, bs = batch.attn_metadata, batch.padded_size
-        assert isinstance(metadata, TritonMetadata)
-        assert self.capture is not None and bs in self.capture_bs
-        self._point_to_capture(metadata, bs, batch.active_table_idx)
+        # The preparation stream already staged positions and row indices.
+        assert isinstance(batch.attn_metadata, TritonMetadata) and batch.attn_metadata.capture_staged
+
+
+class TritonSpeculativeGraphs:
+    """Draft and verify graphs: one decode row per query, whose page-table row and position sit
+    in static buffers. The captured kernels look window slots up as they run, so slots may move
+    between rounds. Captures and padding rows read the dummy request, the page table's last row."""
+
+    def __init__(self, backend: TritonAttentionBackend) -> None:
+        self.backend = backend
+        self.dummy = get_global_ctx().page_table.shape[0] - 1
+        self.table_idx: torch.Tensor | None = None
+
+    def prepare_capture(self, batch: Batch, page_table: torch.Tensor) -> None:
+        batch.attn_metadata = metadata = self.backend._device_query_metadata(batch)
+        rows = batch.positions.numel()
+        if self.table_idx is None:  # the first capture is the largest
+            self.table_idx = torch.full_like(metadata.direct_table_idx, self.dummy)
+            self.backend._ensure_decode_scratch(
+                metadata, rows, self.backend.num_q_heads, self.backend.max_head_dim)
+            self.scratch = metadata.attn_logits, metadata.attn_lse
+        metadata.direct_table_idx = self.table_idx[:rows]
+        metadata.attn_logits, metadata.attn_lse = self.scratch
+
+    def prepare_replay(self, batch: Batch) -> None:
+        if batch.verify_staged:
+            from bigrabbit.kernel.triton.verify_staging import stage_single_table
+
+            capacity = self.table_idx.numel()
+            stage_single_table[((capacity + 127) // 128,)](
+                batch.num_token_non_padded, self.table_idx, batch.reqs[0].table_idx,
+                self.dummy, capacity, 128, num_warps=1)
+            return
+        rows = batch.attn_metadata.direct_table_idx[:batch.positions.numel()]
+        self.table_idx[:rows.numel()].copy_(rows)
+        self.table_idx[rows.numel():].fill_(self.dummy)

@@ -30,16 +30,20 @@ def _target(name: str):
     return TARGETS[name]
 
 
+def _control(config) -> str:
+    return config.concurrency_control or getattr(config.model_config, "default_concurrency_control", "aimd")
+
+
 def wide_admission(config) -> bool:
     """Whether the strategy ``--concurrency-control`` names (or AIMD, which replaces one that
     a run does not support) sets the running count itself and wants every row memory holds."""
-    control = config.concurrency_control
+    control = _control(config)
     return control != "off" and getattr(_target(control), "wide_admission", False)
 
 
 def wants_expert_prices(config) -> bool:
     """Whether the strategy ``--concurrency-control`` names asks for the engine's expert prices."""
-    control = config.concurrency_control
+    control = _control(config)
     return control != "off" and getattr(_target(control), "expert_prices", False)
 
 
@@ -53,7 +57,7 @@ def build(config, runtime: dict) -> ControlPort | None:
     per missed expert and per cached expert read; None unless a strategy asks for them and
     the engine has them)."""
     components, switched = [], []
-    control = config.concurrency_control
+    control = _control(config)
     if control != "off":
         target = _target(control)
         try:

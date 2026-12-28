@@ -41,8 +41,8 @@ jobs:
       - name: Install dependencies
         run: |
           uv venv
-          uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.11,<2.12"
-          python3 -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"]))' > deps.txt
+          uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.11,<2.12" "torchvision>=0.26,<0.27"
+          python3 -c 'import tomllib; p = tomllib.load(open("pyproject.toml", "rb"))["project"]; print("\n".join(p["dependencies"] + p["optional-dependencies"]["video"]))' > deps.txt
           uv pip install -r deps.txt pytest threadpoolctl
       # The two deselected tests resolve the FlashInfer attention backend, which cannot be
       # imported without a CUDA build of torch.

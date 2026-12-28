@@ -1,0 +1,13 @@
+GPU,engine,measurement,median_s,peak_vram_GiB,peak_host_GiB,trial_1_s,trial_2_s,trial_3_s,status
+RTX 3060,BigRabbit,warm WebM - anonymous + shared host memory,1777.50,9.03,16.59,1777.91,1776.01,1777.50,OK
+RTX 3060,SGLang compiled DiT,warm WebM - anonymous + shared host memory,1804.03,11.40,27.77,1808.46,1804.03,1802.40,OK
+RTX 3060,SGLang eager,warm WebM - anonymous + shared host memory,1810.68,11.24,26.87,1815.32,1810.68,1809.50,OK
+RTX 3060,vLLM-Omni file-backed,warm WebM - anonymous + shared host memory,,,,,,,GPU OOM
+RTX 3060,vLLM-Omni layerwise (compile requested),warm WebM,,,,,,,Host OOM before compilation
+RTX 5070,BigRabbit,warm WebM - anonymous + shared host memory,747.27,9.15,16.96,747.10,747.27,747.47,OK
+RTX 5070,SGLang compiled DiT,warm WebM - anonymous + shared host memory,799.73,11.46,28.16,813.89,799.73,795.95,OK
+RTX 5070,SGLang eager,warm WebM - anonymous + shared host memory,808.28,11.54,27.85,808.28,804.24,837.59,OK
+RTX 5070,vLLM-Omni file-backed,warm WebM - anonymous + shared host memory,1559.47,9.49,16.40,1547.47,1559.47,1581.81,OK
+RTX 5070,vLLM-Omni layerwise (compile requested),warm WebM,,,,,,,Host OOM before compilation
+RTX 4090,BigRabbit streamed-cyclic,offline WebM (fresh process) - peak process-tree RSS,433.16,13.04,123.30,,,,OK
+RTX 4090,h3-ncnn-vulkan,offline WebM (fresh process) - peak process-tree RSS,737.07,23.95,93.67,,,,OK

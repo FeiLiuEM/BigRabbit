@@ -69,25 +69,29 @@ class Qwen4ExpDecoderLayer(BaseOP):
         self.mlp_hyper_connection = GatedResidual(config)
         self.ple = PLELayer(config, layer_id) if layer_id in config.qwen4_args.ple_layer_ids else None
 
-    @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
-    def forward(self, R: torch.Tensor) -> torch.Tensor:
-        batch = get_global_ctx().batch
-        if self.ple is not None:
-            R = R + self.ple.forward(R, batch)
-        if self._is_linear:
-            return self.residual(R, self.linear_attn.forward)
-        return self.residual(R, lambda x: self.self_attn.forward(x, batch))
+    def forward(self, R: torch.Tensor, *, mixed=None) -> torch.Tensor:
+        return self.residual(R, None, mixed)
 
-    def residual(self, R: torch.Tensor, attention) -> torch.Tensor:
-        """The attention and MLP blocks around their hyper-connections (the MTP layer's too)."""
-        x, s = self.attn_hyper_connection.mix(R)
+    def residual(self, R: torch.Tensor, attention, mixed=None) -> torch.Tensor:
+        return self.mlp_hyper_connection.combine(*self._blocks(R, mixed, attention))
+
+    @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
+    def _blocks(self, R: torch.Tensor, mixed, attention=None):
+        """Run both sublayers up to the last residual add. MTP supplies its own attention."""
+        if attention is None:
+            batch = get_global_ctx().batch
+            if self.ple is not None:
+                R = R + self.ple.forward(R, batch)
+                mixed = None  # DFlash reads the streams before PLE, attention reads them after it.
+            attention = self.linear_attn.forward if self._is_linear else lambda x: self.self_attn.forward(x, batch)
+        x, s = self.attn_hyper_connection.mix(R) if mixed is None else mixed
         if self.observe_input is not None:
             self.observe_input(x)
         # The attention combine and the MLP hyper-connection's norm are one kernel.
         R, rn = self.attn_hyper_connection.combine_and_norm(
             R, attention(x), s, self.mlp_hyper_connection)
         x, s = self.mlp_hyper_connection.mix_normed(rn)
-        return self.mlp_hyper_connection.combine(R, self.mlp.forward(x), s)
+        return R, self.mlp.forward(x), s
 
 
 class Qwen4ExpModel(BaseOP):
@@ -260,7 +264,42 @@ class Qwen4ExpForCausalLM(QwenVisionMixin, StreamLayerGroupCausalLM):
     def layer_group_state_width(self) -> int:
         return self._config.qwen4_args.stream_width
 
-    def draft_feature(self, streams: torch.Tensor) -> torch.Tensor:
+    def forward(self) -> torch.Tensor:
+        ctx = get_global_ctx()
+        draft = ctx.draft_context
+        if draft is None or not self._config.qwen4_args.draft_reads_attention_input:
+            return super().forward()
+
+        # A full forward keeps adjacent layers together. Layer groups may split or merge rows.
+        state = self.begin_layer_group_prefill(ctx.batch.input_ids)
+        mixed = None
+        layers = self.model.layers.op_list
+        short = ctx.batch.is_speculative_verify and 1 <= len(state.streams) <= 8
+        for i, layer in enumerate(layers):
+            nxt = layers[i + 1] if i + 1 < len(layers) else None
+            if short and nxt is not None and nxt.ple is None and not nxt.attn_hyper_connection.q8_1_out:
+                hc = nxt.attn_hyper_connection
+                state.streams, rn = layer.mlp_hyper_connection.combine_and_norm(
+                    *layer._blocks(state.streams, mixed), hc, grouped=True)
+                mixed = hc.mix_normed(rn)
+            else:
+                state.streams = layer.forward(state.streams, mixed=mixed)
+                mixed = None
+            if i in draft.model.target_layer_ids:
+                if mixed is None:
+                    mixed = self._draft_mix(i, state.streams)
+                draft.record(i, mixed[0], None, state.draft_features)
+        state.next_layer = self.layer_group_num_layers
+        draft.flush(ctx.batch, state.draft_features)
+        state.draft_features = {}
+        return self.finish_layer_group_prefill(state)
+
+    def _draft_mix(self, layer_id: int, streams: torch.Tensor):
+        return self.model.layers.op_list[layer_id + 1].attn_hyper_connection.mix(streams)
+
+    def draft_feature(self, layer_id: int, streams: torch.Tensor) -> torch.Tensor:
+        if self._config.qwen4_args.draft_reads_attention_input:
+            return self._draft_mix(layer_id, streams)[0]
         # The external drafter was trained on the raw completed-layer HC mean, not the final mixer.
         return streams.unflatten(-1, (self.model.hc_count, self._config.hidden_size)).mean(dim=-2)
 

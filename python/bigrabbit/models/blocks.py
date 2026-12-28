@@ -52,6 +52,7 @@ def embed_input_tokens(embedding, input_ids, batch):
     hidden = embedding.forward(input_ids)
     if batch.mm_embeds is not None:
         hidden.index_copy_(0, batch.mm_rows, batch.mm_embeds.to(hidden.dtype))
+        batch.mm_embeds = None  # an image prompt's layers run in a text prompt's memory
     return hidden
 
 
@@ -251,7 +252,8 @@ class StreamLayerGroupCausalLM(DecoderModel):
         for layer_id in range(state.next_layer, end_layer):
             state.streams = self.model.layers.op_list[layer_id].forward(state.streams)
             if context is not None and layer_id in context.model.target_layer_ids:
-                context.record(layer_id, self.draft_feature(state.streams), None, state.draft_features)
+                context.record(layer_id, self.draft_feature(layer_id, state.streams), None,
+                               state.draft_features)
         state.next_layer = end_layer
         if context is not None and end_layer == self.layer_group_num_layers:
             context.flush(get_global_ctx().batch, state.draft_features)

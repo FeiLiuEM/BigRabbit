@@ -136,7 +136,7 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, const ggm
 
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        int64_t ncols_max, bool inactive_ids, int64_t tile_experts) {
+        int64_t ncols_max, bool inactive_ids, int64_t tile_experts, const ggml_tensor * src0_tail) {
     // BigRabbit: bf16 and fp16 activations are quantized directly, except for the native fp4 paths; dst is fp32, bf16 or fp16
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 || src1->type == GGML_TYPE_F16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16 || dst->type  == GGML_TYPE_F16);
@@ -194,6 +194,7 @@ void ggml_cuda_mul_mat_q(
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
 
+    const int64_t reachable = tile_experts > 0 ? std::min(tile_experts, ne02) : ne02;
     int J_best        = 0;
     int nthreads_best = 0;
     {
@@ -202,14 +203,18 @@ void ggml_cuda_mul_mat_q(
             const int64_t n_expert_used = ids->ne[0];
             // a flat grid runs only the tiles that hold tokens, so it sizes them for the average expert;
             // src0 may be a slot pool larger than the experts the routes can reach (tile_experts)
-            const int64_t n_tile = tile_experts > 0 ? std::min(tile_experts, ne02) : ne02;
-            ncols_opt = ncols_max > 0 ? ncols_max : (ne12*n_expert_used + n_tile - 1) / n_tile;
+            ncols_opt = ncols_max > 0 ? ncols_max : (ne12*n_expert_used + reachable - 1) / reachable;
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             // On RDNA3 and RDNA4 it is faster to pick the tile size against this value instead of ne12.
             if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
                 ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
             }
+        } else if (cc == GGML_CUDA_CC_ADA_LOVELACE && ne11 <= 16 && ne00*ne01 >= 5120*5120 &&
+                (src0->type == GGML_TYPE_Q4_K || (src0->type == GGML_TYPE_Q5_K && ne00 > 4096))) {
+            // From this product of the two dimensions on, the 32-column tile is faster than the 16-column one even
+            // when most of it is empty. Q5_K gains only with a wide input. Measured on an RTX 4090.
+            ncols_opt = 32;
         }
 
         int ntiles_J_best = INT_MAX;
@@ -285,7 +290,7 @@ void ggml_cuda_mul_mat_q(
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
-            ne1, J_best};
+            ne1, J_best, nullptr, 0, ggml_cuda_tail(src0, src0_tail)};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -325,7 +330,8 @@ void ggml_cuda_mul_mat_q(
     int ntx_flat = 0;
     if (ncols_max <= 0) {
         const int jt_none = (ne_get_rows + J_best - 1) / J_best;
-        ntx_flat = jt_none + std::min<int64_t>(ne02, ne_get_rows);
+        // A slot pool can span many layers. Only this layer's experts can add a tail tile.
+        ntx_flat = jt_none + std::min<int64_t>(reachable, ne_get_rows);
         tile_map.alloc(ntx_flat);
         ggml_cuda_launch_mm_ids_tile_map(expert_bounds.get(), tile_map.get(), ne02, J_best, ntx_flat, jt_none, stream);
         CUDA_CHECK(cudaGetLastError());

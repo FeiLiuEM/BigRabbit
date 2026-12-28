@@ -150,6 +150,24 @@ def _rename(raw_name: str) -> str | None:
     return name
 
 
+def stream_parts(names, checkpoint_keys):
+    """Resolve decoder matrices using the same fusion order as iter_weights."""
+    raw = {name: key for key in checkpoint_keys if (name := _rename(key)) is not None}
+    parts = {}
+    for name in names:
+        keys = (name,)
+        if name not in raw:
+            for suffix, pieces in _FUSIONS.items():
+                if name.endswith(suffix):
+                    keys = tuple(name.removesuffix(suffix) + piece for piece in pieces)
+                    break
+        try:
+            parts[name] = tuple(raw[key] for key in keys)
+        except KeyError as exc:
+            raise ValueError(f"missing checkpoint matrix {exc} for {name}") from exc
+    return parts
+
+
 def _is_gemma_norm(name: str) -> bool:
     return name == "model.norm.weight" or name.endswith(_GEMMA_NORM_SUFFIXES)
 
@@ -178,6 +196,7 @@ def iter_weights(
     *,
     include_moe_experts: bool,
     include_non_moe: bool,
+    skip_names: frozenset[str] = frozenset(),
 ) -> Iterator[tuple[str, torch.Tensor]]:
     hf_config = cached_load_hf_config(model_path)
     config = parse_config(hf_config)
@@ -232,6 +251,8 @@ def iter_weights(
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
             keyset = set(f.keys())
             for raw_name in f.keys():
+                if raw_name in skip_names:
+                    continue
                 # Per-expert NVFP4 tensors go to the offload cache (load_nvfp4_expert_sources),
                 # not the dense pass. bf16-base stacked experts (experts.gate_up_proj) have no
                 # ``.mlp.experts.<int>.`` so they are unaffected and still hit _PACKED_EXPERT.

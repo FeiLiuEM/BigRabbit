@@ -30,7 +30,9 @@ def rebuild_cache(
     flow.cache.poll()
     flow.cache.drain()
     flow.batches.clear_views()
-    engine.rebuild_runtime_cache(moe_cache_size=moe_cache_size, runtime_cache_gib=runtime_cache_gib)
+    # On the start's stream: PyTorch does not reuse memory freed on another one.
+    with flow.worker.execution_stream():
+        engine.rebuild_runtime_cache(moe_cache_size=moe_cache_size, runtime_cache_gib=runtime_cache_gib)
     if runtime_cache_gib is not None:
         flow.cache.rebuild(engine.num_pages, engine.page_table, page_units=engine.page_units)
         pool = engine.linear_state_pool

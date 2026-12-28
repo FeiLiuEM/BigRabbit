@@ -45,7 +45,7 @@ python benchmarks/serving/bench_dflash2_serving.py \
   --max-tokens 1024 --temperature 0
 ```
 
-Restart the same target model with [DFlash2](../docs/models.md#experimental-dflash2).
+Restart the same target model with [DFlash2](../docs/models.md#dflash2).
 Repeat the command with `--label dflash2 --output dflash2.json`. Keep the prompt
 set, cache budget, GPU and Safety settings fixed. Compare output tokens per
 second and time to first token at each concurrency.

@@ -7,6 +7,19 @@ import torch
 
 from bigrabbit.core import Batch
 from bigrabbit.engine.sample import make_device_tensor
+from bigrabbit.mm import MMItem
+
+
+def image_spans(req):
+    """(image, first of its rows, start, end) of every image span this forward of ``req`` covers."""
+    image = getattr(req, "mm_input", None)
+    for item in image.items if image is not None else ():
+        base = 0
+        for start, end in item.offsets:
+            lo, hi = max(req.cached_len, start), min(req.device_len, end)
+            if lo < hi:
+                yield item, base + lo - start, lo, hi
+            base += end - start
 
 
 def prepare_image_rows(batch: Batch, device: torch.device) -> None:
@@ -22,15 +35,9 @@ def prepare_image_rows(batch: Batch, device: torch.device) -> None:
                 lo, hi = max(start, req.cached_len), min(end, req.device_len)
                 if lo < hi:
                     ends[offset + lo - req.cached_len:offset + hi - req.cached_len] = end
-            for item in image.items:
-                base = 0
-                for start, end in item.offsets:
-                    lo, hi = max(req.cached_len, start), min(req.device_len, end)
-                    if lo < hi:
-                        first = offset + lo - req.cached_len
-                        rows.extend(range(first, first + hi - lo))
-                        slices.append((item, base + lo - start, base + hi - start))
-                    base += end - start
+            for item, first, lo, hi in image_spans(req):
+                rows.extend(range(offset + lo - req.cached_len, offset + hi - req.cached_len))
+                slices.append((item, first, first + hi - lo))
         offset += req.extend_len
     if slices:
         batch.mm_rows = make_device_tensor(rows, torch.int64, device)
@@ -38,21 +45,17 @@ def prepare_image_rows(batch: Batch, device: torch.device) -> None:
         batch.mm_block_ends = ends.to(device, non_blocking=True)
 
 
-def gather_image_embeddings(batch: Batch, model, device: torch.device) -> None:
-    """Retain each encoded image on its request's host storage across chunks and recompute."""
-    if not batch.mm_slices:
-        return
-    parts = []
-    for item, start, end in batch.mm_slices:
-        if item.embeddings is None:
-            encoded = model.encode(replace(item, feature=item.feature.to(device)))
-            if encoded.ndim != 2 or encoded.size(0) != item.num_tokens:
-                raise ValueError(f"image encoder produced {tuple(encoded.shape)} for {item.num_tokens} rows")
-            item.embeddings = encoded.cpu()
-            item.feature = None
-            parts.append(encoded[start:end])
-        else:
-            parts.append(item.embeddings[start:end].to(device))
+def encode_image(item: MMItem, model, device: torch.device) -> None:
+    """Retain an encoded image on its request's host storage across chunks and recompute."""
+    encoded = model.encode(replace(item, feature=item.feature.to(device)))
+    if encoded.ndim != 2 or encoded.size(0) != item.num_tokens:
+        raise ValueError(f"image encoder produced {tuple(encoded.shape)} for {item.num_tokens} rows")
+    item.embeddings = encoded.cpu()
+    item.feature = None
+
+
+def gather_image_embeddings(batch: Batch, device: torch.device) -> None:
+    parts = [item.embeddings[start:end].to(device) for item, start, end in batch.mm_slices]
     batch.mm_embeds = parts[0] if len(parts) == 1 else torch.cat(parts)
 
 

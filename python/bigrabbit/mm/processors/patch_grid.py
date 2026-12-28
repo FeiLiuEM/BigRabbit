@@ -10,11 +10,21 @@ from bigrabbit.mm.processor import MMProcessor, PromptReplacement, content_hash
 
 
 class PatchGridProcessor(MMProcessor):
+    merge_field = "spatial_merge_size"
+
     def __init__(self, hf_config, model_path, mm):
         super().__init__(model_path, mm)
         self.image_token_id = hf_config.image_token_id
         self.placeholder = [self.image_token_id]
-        self.merge = hf_config.vision_config.spatial_merge_size
+        self.merge = getattr(hf_config.vision_config, self.merge_field)
+
+    @property
+    def cell(self):
+        return self._image_processor().patch_size * self.merge
+
+    @property
+    def max_image_tokens(self):
+        return self._image_processor().max_image_tokens
 
     def process(self, images):
         processor = self._image_processor()

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, List, Literal, get_args
 import torch
 from bigrabbit.distributed import DistributedInfo
 from bigrabbit.env import ENV
+from bigrabbit.models.gguf.reader import is_gguf_path
 from bigrabbit.models.register import _load_attr, get_model_spec
 
 if TYPE_CHECKING:
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 
 DEFAULT_MEMORY_RATIO = 0.9
 AUTO_RUNTIME = object()  # internal, only between backend selection and runtime sizing
+MAX_DFLASH_STEPS = 15  # draft tokens per round; a drafter's own block may allow fewer
 # The class drafting for each EngineConfig.speculative_drafter.
 _DRAFTERS = {"mtp": ("bigrabbit.speculative.mtp", "MTPDrafter"),
              "dflash": ("bigrabbit.speculative.dflash", "DFlashDrafter"),
@@ -39,7 +41,7 @@ def _layer_types(model) -> set:
 
 BatchingPolicy = Literal["auto", "legacy", "wave"]
 BATCHING_POLICIES = get_args(BatchingPolicy)
-MAX_AUTO_RUNNING = 4096  # upper bound of a derived --max-running-requests
+MAX_AUTO_RUNNING = 64  # upper bound of a derived --max-running-requests
 
 
 @dataclass(frozen=True)
@@ -52,19 +54,21 @@ class EngineConfig:
     # None: 4, or with --runtime-cache-gib what the runtime and execution budgets can run.
     max_running_req: int | None = None
     # Without max_running_req: as many request rows as the default plan's shared runtime holds
-    # requests of 8K tokens (up to the default largest graph batch), for a component that sets
+    # requests of 8K tokens (up to MAX_AUTO_RUNNING), for a component that sets
     # the running count itself; the default plan's count stays public as default_running_requests.
     wide_admission: bool = False
     # For a component that models decode step time: the expert prices (Engine.expert_prices),
     # measured into the `br bench bw` profile at startup when it lacks them.
     expert_prices: bool = False
-    # None: try SD when a draft source asks for it (2 steps with the MTP drafter, else 4), else AR.
+    # None uses the checkpoint's default drafter and block length.
     speculative_num_steps: int | None = None
+    # Optional cutoff for drafting. An adaptive drafter can choose a zero-length round.
+    speculative_max_requests: int | None = None
     # Where layered batching may run SD: outside prefill waves, in both, or only inside.
     speculative_phase: str = "outwave"
     speculative_draft_model_path: str | None = None
-    # Draft source by name: "mtp" drafts with the checkpoint's native MTP layers. None keeps the
-    # draft path's DFlash, or self drafting.
+    model_dir: str | None = field(default=None, kw_only=True)  # Hub cache for companion weights
+    local_files_only: bool = field(default=False, kw_only=True)
     speculative_method: str | None = None
     # MTP drafts over the first N token ids only (BPE ids follow merge order, so these are the
     # frequent tokens; the verify scores the full vocabulary, so this changes what gets
@@ -90,8 +94,8 @@ class EngineConfig:
     gdn_replay_buffer_len: int = 32  # records per active request (ring), incl. the draft/verify tail
     attention_backend: str = "auto"
     moe_backend: str = "auto"
-    # NVFP4 routed-expert GEMM backend (--nvfp4-backend): auto|marlin|flashinfer|triton.
-    nvfp4_backend: str = "triton"
+    # Omitted keeps native NVFP4 rows. Explicit auto can also choose a repacked layout.
+    nvfp4_backend: str | None = None
     # Dense projection precision (--dense-quant): auto|bf16|fp8, see bigrabbit.quant.dense.
     dense_quantization: str = "auto"
     # Input table: GPU, or pinned host rows gathered by the GPU. None: host for a GGUF,
@@ -103,6 +107,7 @@ class EngineConfig:
     # codecs (bigrabbit.quant.kv); auto is int8 where the pool stores it, else native.
     kv_dtype: str = "auto"
     kv_placement: str = "auto"
+    kv_soft_limit: int | None = None
     # Expert-bank host load (--expert-load): auto|serial|parallel. "auto" reads scattered
     # experts in parallel but falls back to serial when free RAM can't cover the banks + the
     # parallel reader's extra (non-reclaimable) whole-shard buffer; "serial" forces the
@@ -164,7 +169,22 @@ class EngineConfig:
     # None uses BIGRABBIT_SAFETY_CONFIG or the matching bundled plan.
     safety_config: str | None = field(default=None, kw_only=True)
 
+    # Stream the last N decoder layers from pinned host memory or disk.
+    stream_backend: str = field(default="pinned", kw_only=True)
+    stream_layers: int = field(default=0, kw_only=True)
+    # 256-channel groups of every feed-forward in pinned host memory: (copied to the GPU when
+    # needed, computed by the CPU). None: as few as the start needs, usually none.
+    dense_split: tuple[int, int] | None = field(default=None, kw_only=True)
+
     def __post_init__(self) -> None:
+        if self.max_running_req is not None and self.max_running_req < 1:
+            raise ValueError("--max-running-requests must be >= 1")
+        if self.stream_backend not in ("pinned", "disk"):
+            raise ValueError("--stream-backend must be pinned or disk")
+        if self.stream_backend == "disk" and not self.stream_layers:
+            raise ValueError("--stream-backend disk requires --stream-layers > 0")
+        if self.stream_layers < 0:
+            raise ValueError(f"--stream-layers must be >= 0, got {self.stream_layers}")
         if self.max_extend_tokens < 1:
             raise ValueError("max_extend_tokens must be >= 1")
         if self.prefill_layer_group_size < 1:
@@ -208,15 +228,18 @@ class EngineConfig:
         if ring < 4 or ring & (ring - 1):
             raise ValueError("--gdn-replay-buffer-len must be a power of two >= 4")
         if self.speculative_method not in (None, "mtp", "none", "dflash"):
-            raise ValueError(f"--speculative-method must be mtp or none, got {self.speculative_method!r}")
+            raise ValueError(f"--speculative-method must be mtp, dflash or none, got {self.speculative_method!r}")
         if self.dflash_control not in ("adaptive", "fixed"):
             raise ValueError("--dflash-control must be adaptive or fixed")
         if self.dflash_control == "fixed" and self.speculative_method != "dflash":
-            raise ValueError("--dflash-control fixed requires --speculative-method dflash")
+            raise ValueError("--dflash-control fixed requires --speculative-method dflash "
+                             "and --speculative-draft-model-path")
         if self.dflash_dense_quant not in ("bf16", "fp8", "nvfp4"):
             raise ValueError("--dflash-dense-quant must be bf16, fp8 or nvfp4")
         if self.dflash_dense_quant != "bf16" and self.speculative_method != "dflash":
             raise ValueError(f"--dflash-dense-quant {self.dflash_dense_quant} requires --speculative-method dflash")
+        if self.dflash_dense_quant != "bf16" and is_gguf_path(self.speculative_draft_model_path):
+            raise ValueError("--dflash-dense-quant does not apply to a GGUF drafter, which keeps its own types")
         if self.speculative_method == "none" and self.speculative_num_steps:
             raise ValueError("--speculative-method none turns speculative decoding off; "
                              "drop --speculative-num-steps")
@@ -226,40 +249,40 @@ class EngineConfig:
                 raise ValueError("--speculative-draft-vocab needs MTP drafting and a positive count")
             if self.tp_info.size > 1:
                 raise ValueError("--speculative-draft-vocab needs a single rank: the head is sharded by vocabulary")
-        if (self.speculative_num_steps != 0
+        if (self.speculative_num_steps != 0 and self.speculative_method != "none"
                 and (self.speculative_draft_model_path is not None)
                 != (self.speculative_method == "dflash")):
             raise ValueError("--speculative-draft-model-path needs --speculative-method dflash, "
                              "and --speculative-method dflash needs --speculative-draft-model-path")
+        if self.speculative_max_requests is not None and self.speculative_max_requests < 1:
+            raise ValueError("--speculative-max-requests must be >= 1")
+        if self.dflash_attention_window < 0:
+            raise ValueError("--dflash-attention-window must be >= 0")
         if self.speculative_num_steps is None:
             return  # the engine resolves it against the model's components, then validates
         if (self.speculative_num_steps and self.speculative_method is None
                 and self.speculative_draft_model_path is None
-                and getattr(self.model_config, "mtp_layers", 0)):
-            return  # the engine picks the MTP head if the checkpoint ships one, then validates
+                and (getattr(self.model_config, "mtp_layers", 0) or getattr(self.model_config, "default_dflash", None))):
+            return  # validate after the engine chooses the checkpoint's default drafter
         # An explicit 0 turns SD off even beside a draft path, which is then ignored.
         external_draft = self.speculative_draft_model_path is not None and self.speculative_num_steps != 0
-        if self.dflash_attention_window < 0:
-            raise ValueError("--dflash-attention-window must be >= 0")
         # With SD off the DFlash-only settings are ignored along with the draft path.
         if self.dflash_attention_window and self.speculative_num_steps and not external_draft:
             raise ValueError("--dflash-attention-window requires --speculative-draft-model-path")
         if external_draft:
-            if not 1 <= self.speculative_num_steps <= 8:
-                raise ValueError("DFlash requires 1..8 draft tokens")
+            if not 1 <= self.speculative_num_steps <= MAX_DFLASH_STEPS:
+                raise ValueError(f"DFlash requires 1..{MAX_DFLASH_STEPS} draft tokens")
             if self.dtype != torch.bfloat16:
                 raise ValueError("DFlash requires BF16 activations")
-        if not 0 <= self.speculative_num_steps <= 8:
+        elif not 0 <= self.speculative_num_steps <= 8:
             raise ValueError("--speculative-num-steps must be 0 (off) or 1..8")
         if self.speculative_draft_experts < 1:
             raise ValueError("speculative_draft_experts must be >= 1")
         if not self.speculative_num_steps:
             return
-        if self.speculative_drafter != "mtp" and not ENV.EXPERIMENTAL:
-            what = ("--speculative-method dflash" if self.speculative_drafter == "dflash"
-                    else "self drafting (speculative decoding without --speculative-method)")
-            raise ValueError(f"set BIGRABBIT_EXPERIMENTAL=1 to use {what} (experimental, not "
-                             "supported); the supported drafter is --speculative-method mtp")
+        if self.speculative_drafter == "self" and not ENV.EXPERIMENTAL:
+            raise ValueError("set BIGRABBIT_EXPERIMENTAL=1 to use self drafting "
+                             "(speculative decoding without --speculative-method)")
         if self.speculative_drafter == "mtp" and self.dtype != torch.bfloat16:
             # the native MTP heads are built in BF16 (models/*/mtp.py)
             raise ValueError(f"native MTP drafts with BF16 activations, not {self.dtype}; use "
@@ -297,11 +320,15 @@ class EngineConfig:
                 "speculative_draft_experts must not exceed the target's experts per token "
                 f"({self.model_config.num_experts_per_tok})"
             )
-        if self.moe_backend == "cpu" or self.moe_cpu_layers:
+        if self.has_cpu_expert_layers:
             raise ValueError(
                 "speculative decoding does not support all-CPU expert layers; use "
                 "--moe-backend offload, hybrid or fused without --moe-cpu-layers"
             )
+
+    @property
+    def has_cpu_expert_layers(self) -> bool:
+        return self.moe_backend == "cpu" or bool(self.moe_cpu_layers)
 
     @cached_property
     def hf_config(self):
@@ -359,13 +386,29 @@ class EngineConfig:
             return None
         return self.speculative_method or "self"
 
+    def draft_steps(self, requests: int) -> int:
+        """Most drafts per request in a round of ``requests``, 0 above the drafting limit. Beyond
+        8 requests it is 8: the scores of longer blocks take memory and brought no speed in
+        simulation."""
+        if not self.speculative_num_steps or (
+                self.speculative_max_requests is not None and requests > self.speculative_max_requests):
+            return 0
+        # The anchor and every draft must fit the same context, including during capture.
+        steps = min(self.speculative_num_steps, self.max_seq_len - 1)
+        return steps if requests <= 8 else min(steps, 8)
+
+    def verify_rows(self, requests: int) -> int:
+        """Rows of the largest round of up to ``requests`` requests."""
+        drafting = min(requests, self.speculative_max_requests or requests)
+        return max(n * (self.draft_steps(n) + 1) for n in (min(drafting, 8), drafting, requests))
+
     @property
     def drafter_class(self) -> type:
         """The class of ``speculative_drafter``, whose static capabilities gate this config."""
         return _load_attr(*_DRAFTERS[self.speculative_drafter])
 
     @property
-    def speculative_graphs(self) -> bool:
+    def supports_speculative_graphs(self) -> bool:
         from bigrabbit.attention import attention_backend_info
 
         backend = self.attention_backend
@@ -376,11 +419,18 @@ class EngineConfig:
                            and (self.page_size == 1 or info.page_sizes is not None)
                            and (self.tp_info.size == 1 or info.speculative_tp))
         return bool(
-            0 < self.speculative_num_steps <= 8
-            and self.dtype == torch.bfloat16
-            and graph_attention and self.moe_backend in ("offload", "hybrid")
+            self.dtype == torch.bfloat16
+            and graph_attention
+            and (not self.model_config.is_moe or self.moe_backend in ("offload", "hybrid"))
+        )
+
+    @property
+    def speculative_graphs(self) -> bool:
+        return bool(
+            self.speculative_num_steps
             and self.batching_policy in ("legacy", "wave")
             and self.cuda_graph_max_bs != 0 and self.cuda_graph_bs != []
+            and self.supports_speculative_graphs
         )
 
     @property

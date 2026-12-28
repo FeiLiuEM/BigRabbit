@@ -236,6 +236,11 @@ class NGramEmbedding(BaseOP):
 
     def row_ids(self, meta: PLEMetadata) -> torch.Tensor:
         """Global table row per (token, hash head): ``[T, num_ngram_heads]`` int64."""
+        if (meta.input_ids.is_cuda and 0 < meta.input_ids.numel() <= 16
+                and self.ngram_size == 3 and self.heads_per_ngram == 8):
+            from bigrabbit.kernel.triton.ple import row_ids
+
+            return row_ids(meta, self)
         tokens = self._shifted_tokens(meta)
         blocks = []
         for ngram in range(2, self.ngram_size + 1):
@@ -312,6 +317,14 @@ class PLELayer(BaseOP):
             # The boundary row indexes the prefill rows, which follow the decode rows here.
             track = (prefill.track_boundary_row + batch.decode_size, prefill.track_dst)
             self._write_track_snapshot(states, x, *track)
+        if (meta.verify is not None and x.is_cuda and 0 < len(x) <= 16
+                and self.dilation == 3 and self.state_len == 9):
+            from bigrabbit.kernel.triton.ple import verify_window
+
+            conv = verify_window(x, self.conv1d.weight, states, meta,
+                                 pool.verify_state(PLE_CONV_STATE, self.layer_id),
+                                 pool.verify_state(PLE_NGRAM_STATE, None))
+            return gated + F.silu(conv)
         out = gated + self._short_conv(x, meta, states)
         if meta.verify is None:
             commit_ngram_context(meta, context_pool, track)

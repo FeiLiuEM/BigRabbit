@@ -13,7 +13,8 @@ from bigrabbit.core import Ledger as Ledger
 class Step:
     """One pure decode window."""
     k: int
-    wall_ms: float  # from its start to its commit, waits on CPU experts included
+    wall_ms: float  # from its start, or the previous step's commit if that is later, to its
+    # commit: steps overlap while no prompt waits; waits on CPU experts included
     tokens: int  # committed, accepted drafts included
     misses: int
     distinct: int  # experts it used
@@ -58,6 +59,12 @@ def target_sizes(graph_sizes: list[int], rows: int) -> list[int]:
 def at_size(sizes: list[int], k: int) -> int:
     """The largest of ``sizes`` at most ``k``, else the smallest."""
     return max((s for s in sizes if s <= k), default=sizes[0])
+
+
+def changed(k: int, ran: int) -> bool:
+    """Whether ``k`` requests are clearly more (a third) or fewer (a quarter) than ``ran``: what
+    was measured with the one says nothing about the other."""
+    return min(k, ran) <= 0.75 * max(k, ran)
 
 
 def failed(error: Exception) -> str:

@@ -77,25 +77,17 @@ static __global__ void mm_ids_helper(
             const int iex_used = expert_used == expert ? iex : -1;
             nex_prev += (unsigned) expert_used < (unsigned) expert; // BigRabbit: unsigned, so an inactive route (negative id) sorts after every expert
 
-            // Whether the threads at this token position have used the expert:
-            const int it_compact_add_self = warp_reduce_any<neu_padded>(iex_used != -1);
-
-            // Do a scan over threads at lower token positions in warp to get the correct index for writing data:
-            int it_compact_add_lower = 0;
-#pragma unroll
-            for (int offset = neu_padded; offset < warp_size; offset += neu_padded) {
-                const int tmp = __shfl_up_sync(0xFFFFFFFF, it_compact_add_self, offset, warp_size);
-                if (threadIdx.x >= static_cast<unsigned int>(offset)) {
-                    it_compact_add_lower += tmp;
-                }
+            // A ballot gives both the number of routes in this warp and each route's rank.
+#ifdef GGML_USE_HIP
+            const auto matches = __ballot(iex_used >= 0);
+#else
+            const auto matches = __ballot_sync(0xffffffff, iex_used >= 0);
+#endif
+            if (iex_used >= 0) {
+                const int lower = __popcll(matches & ((1ULL << threadIdx.x) - 1));
+                store[it_compact + lower] = mm_ids_helper_store(it, iex_used);
             }
-
-            if (iex_used != -1) {
-                store[it_compact + it_compact_add_lower] = mm_ids_helper_store(it, iex_used);
-            }
-
-            // The thread with the highest index in the warp always has the sum over the whole warp, use it to increment all threads:
-            it_compact += __shfl_sync(0xFFFFFFFF, it_compact_add_lower + it_compact_add_self, warp_size - 1, warp_size);
+            it_compact += __popcll(matches);
         }
     }
     nex_prev = warp_reduce_sum<warp_size>(nex_prev);
@@ -178,34 +170,46 @@ void ggml_cuda_launch_mm_ids_helper(
     }
 }
 
+static __device__ __forceinline__ int mm_ids_warp_prefix(int value, const int lane) {
+#pragma unroll
+    for (int delta = 1; delta < WARP_SIZE; delta *= 2) {
+        const int prev = __shfl_up_sync(0xffffffff, value, delta, WARP_SIZE);
+        if (lane >= delta) {
+            value += prev;
+        }
+    }
+    return value;
+}
+
 // Lists the (expert, column tile) pairs that hold columns for a flat MoE grid, in expert order.
 // The other ntiles grid columns get tile jt_none of expert 0, which starts past its columns, so mul_mat_q skips them.
 template <int nthreads>
 __launch_bounds__(nthreads, 1)
 static __global__ void mm_ids_tile_map(
         const int32_t * __restrict__ expert_bounds, int2 * __restrict__ tile_map, const int n_experts, const int J, const int ntiles, const int jt_none) {
-    __shared__ int scan[nthreads];
+    constexpr int warps = nthreads / WARP_SIZE;
+    __shared__ int scan[warps];
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
 
     int start = 0; // First tile of the current chunk of experts.
     for (int e0 = 0; e0 < n_experts; e0 += nthreads) {
         const int e = e0 + threadIdx.x;
         const int n = e < n_experts ? (expert_bounds[e + 1] - expert_bounds[e] + J - 1) / J : 0;
 
-        scan[threadIdx.x] = n;
-        __syncthreads();
-#pragma unroll
-        for (int offset = 1; offset < nthreads; offset *= 2) {
-            const int add = threadIdx.x >= offset ? scan[threadIdx.x - offset] : 0;
-            __syncthreads();
-            scan[threadIdx.x] += add;
-            __syncthreads();
+        // Each warp scans its experts, then the warp totals. Only the totals need shared memory.
+        const int sum = mm_ids_warp_prefix(n, lane);
+        if (lane == WARP_SIZE - 1) {
+            scan[warp] = sum;
         }
-
-        const int first = start + scan[threadIdx.x] - n;
+        __syncthreads();
+        const int prefix = mm_ids_warp_prefix(lane < warps ? scan[lane] : 0, lane);
+        const int prior = __shfl_sync(0xffffffff, prefix, (warp - 1) & (WARP_SIZE - 1), WARP_SIZE);
+        const int first = start + (warp == 0 ? 0 : prior) + sum - n;
         for (int jt = 0; jt < n; ++jt) {
             tile_map[first + jt] = make_int2(e, jt);
         }
-        start += scan[nthreads - 1];
+        start += __shfl_sync(0xffffffff, prefix, warps - 1, WARP_SIZE);
         __syncthreads();
     }
 
@@ -216,6 +220,6 @@ static __global__ void mm_ids_tile_map(
 
 void ggml_cuda_launch_mm_ids_tile_map(
         const int32_t * expert_bounds, int2 * tile_map, const int n_experts, const int J, const int ntiles, const int jt_none, cudaStream_t stream) {
-    constexpr int nthreads = 512;
+    constexpr int nthreads = 1024;
     mm_ids_tile_map<nthreads><<<1, nthreads, 0, stream>>>(expert_bounds, tile_map, n_experts, J, ntiles, jt_none);
 }

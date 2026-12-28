@@ -2,6 +2,20 @@
 
 **English** | [简体中文](zh-CN/quickstart.md)
 
+## Windows 11 with WSL2
+
+On a PC with an NVIDIA GPU, run this command in **PowerShell**.
+
+```powershell
+Invoke-RestMethod https://raw.githubusercontent.com/ProjectDMX/BigRabbit/main/install-wsl.ps1 | Invoke-Expression
+```
+
+If prompted, restart Windows, finish setting up Ubuntu and rerun the command.
+Choose a model and open the full sign-in link in your Windows browser.
+See the [WSL2 guide](windows.md) for [manual setup](windows.md#manual-setup) and troubleshooting.
+
+## Linux or an existing Ubuntu terminal
+
 After [installation](install.md#install-with-installsh), run [`br start`](cli.md#br-start)
 to choose a model and open DSH Web. Use `br start --no-dsh` for a background API
 server or `br daemon stop` to release the model. The commands below show how to
@@ -40,15 +54,18 @@ br serve --model ./flash-next-nowag
 `prepare-dense` compiles and selects FP8 dense kernels, then exits. Use the same
 serving options and cache directories for both commands; see [preparation](install.md#install-from-source).
 
-Pass `--tp-size 2 --gpu 0,1` to split the model across two GPUs. Native MTP drafting
-is on by default for both checkpoints; `--speculative-method none` turns it off.
+Pass `--tp-size 2 --gpu 0,1` to split the model across two GPUs.
+On one GPU with BF16 activations and FlashInfer, both checkpoints default to adaptive
+[DFlash2](models.md#dflash2). The first online start may download a 345 MiB drafter.
+Use `--speculative-method mtp` for native multi-token prediction (MTP) or
+`--speculative-method none` to disable drafting and skip the download.
+
 The checkpoint's context limit is kept unchanged. If the configured cache cannot hold
 one full request, startup reports the supported length; set
 `--max-seq-len-override <tokens>` explicitly or increase cache memory.
-`/v1/models` reports that configured limit. With host KV available, Qwen4 defaults
-to `overflow`, keeping active KV on the GPU unless a single request outgrows it.
-For concurrent long contexts, use `--kv-placement tiered` to let multiple requests
-read host KV. This is the default for Qwen3.8-Flash-Next when host KV is available.
+`/v1/models` reports that configured limit. With host KV available, Qwen4 and
+Qwen3.8-Flash-Next default to `kv-hybrid`. The GPU keeps active history until
+it needs space. See [KV placement](cli.md#memory-and-caches) for the alternatives.
 Use `--kv-placement gpu` to keep all active KV on the GPU.
 Only `--prefix-cache-host-gib 0` disables the entire host tier.
 

@@ -19,15 +19,19 @@ _EOG_NAMES = frozenset((
 
 
 # GGUF architecture -> transformers GGUF tokenizer converter (integrations.ggml.GGUF_TO_FAST_CONVERTERS)
-_CONVERTER = {"qwen4exp": "qwen2", "glm5-next": "gpt2", "glm5next": "gpt2"}
+_CONVERTER = {"qwen4exp": "qwen2", "glm5-next": "gpt2", "glm5next": "gpt2",
+              "muse-glimmer": "gpt2"}
 # llama.cpp pre-tokenizers whose split regex the converter does not set:
 # GLM groups digits by three. Qwen3.5 and Qwen4 keep combining marks with their letters.
+# Muse Glimmer also splits words at case changes ("inkling2", from its tokenizer.json).
 _QWEN_SPLIT = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 _SPLIT = {"glm4": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-          "qwen35": _QWEN_SPLIT, "qwen4": _QWEN_SPLIT}
+          "qwen35": _QWEN_SPLIT, "qwen4": _QWEN_SPLIT,
+          "inkling2": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"}
+_SPLIT["llama4"] = _SPLIT["inkling2"]  # the name several published Muse Glimmer files carry
 # ...and whose BPE takes a piece that is a whole vocabulary entry as one token before merging
 # (GLM-5.3-Flash's tokenizer.json sets ignore_merges): " 参考" is one id, not three
-_IGNORE_MERGES = {"glm4", "qwen4"}
+_IGNORE_MERGES = {"glm4", "qwen4", "inkling2", "llama4"}
 # tokenizer.ggml.token_type values (llama.cpp llama_token_type)
 _NORMAL, _CONTROL, _USER_DEFINED = 1, 3, 4
 # transformers' tokenizer fields of the tokenizer.ggml.* keys (integrations.ggml.GGUF_TOKENIZER_MAPPING)

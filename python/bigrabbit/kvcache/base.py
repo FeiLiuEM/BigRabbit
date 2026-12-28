@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import ClassVar
+from typing import Callable, ClassVar
 
 import torch
 from bigrabbit.utils import div_even
@@ -42,6 +42,7 @@ class BaseKVCachePool(ABC):
     # K/V encodings this family can store (bigrabbit.quant.kv); the first is its native one.
     kv_codecs: ClassVar[tuple[str, ...]] = ("bf16",)
     shared_runtime: ClassVar[bool] = False
+    # The first supported placement is the default when host memory is available.
     kv_placements: ClassVar[tuple[str, ...]] = ("gpu",)
 
     @classmethod
@@ -81,6 +82,15 @@ class BaseKVCachePool(ABC):
         rebuild snapshot and the status report it; None without one."""
         return None
 
+    def is_swa_layer(self, layer_id: int) -> bool:
+        """Whether a full-history location reaches this layer's storage through a window mapping."""
+        return False
+
+    def protect_capture(self, tokens: int) -> Callable[[], object]:
+        """Keep a graph capture that writes locations [0, tokens) out of bound window slots; the
+        returned function restores the bindings."""
+        return lambda: None
+
     def attach_page_table(self, page_table: torch.Tensor) -> None:
         """Called once at engine init and again on every page-table realloc. Pools routed by
         the shared table but deriving reads through their own mapping (DSV4) re-point here."""
@@ -95,6 +105,13 @@ class BaseKVCachePool(ABC):
 
     @abstractmethod
     def v_cache(self, index: int) -> torch.Tensor: ...
+
+    def k_scale(self, layer_id: int) -> torch.Tensor | None:
+        """INT8 codec: ``[pages, page_size, heads]`` K scales of ``layer_id``; None under bf16."""
+        return None
+
+    def v_scale(self, layer_id: int) -> torch.Tensor | None:
+        return None
 
     @abstractmethod
     def store_kv(

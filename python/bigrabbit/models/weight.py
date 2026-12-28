@@ -228,7 +228,7 @@ def experts_scattered(model_path: str) -> bool:
         return False
 
 
-def _spec_for_model_path(model_path: str):
+def spec_for_model_path(model_path: str):
     hf_config = cached_load_hf_config(model_path)
     spec = get_model_spec(hf_config.architectures[0])
     parse_config = _load_attr(spec.module, spec.parse_config)
@@ -250,6 +250,7 @@ def load_weight(
     include_moe_experts: bool = True,
     dense_precision: str = "source",
     model_config=None,
+    skip_names: frozenset[str] = frozenset(),
 ) -> Iterator[Tuple[str, torch.Tensor]]:
     # BRW checkpoint: dense weights are stored post-iter_weights, so we replay them
     # model-agnostically instead of re-running the per-model reader. Routed experts may be
@@ -277,6 +278,8 @@ def load_weight(
 
     iter_weights = _load_attr(spec.module, spec.iter_weights)
     extra = {"dense_precision": dense_precision} if spec.dense_plan else {}
+    if skip_names:
+        extra["skip_names"] = skip_names
     if not spec.dense_plan and dense_precision != "source":
         raise ValueError(
             f"{spec.module} follows its checkpoint's dense precision; --dense-quant "
@@ -335,7 +338,7 @@ def load_moe_expert_sources(
     chunk: int = 8 << 20,
     layer_sink=None,
 ) -> Tuple[list[torch.Tensor], list[torch.Tensor]]:
-    config, spec = _spec_for_model_path(model_path)
+    config, spec = spec_for_model_path(model_path)
     if not config.is_moe:
         raise ValueError(
             f"{config.architectures[0]} does not provide MoE expert source loading"
@@ -377,7 +380,7 @@ def load_nvfp4_moe_expert_sources(
     chunked multi-threaded O_DIRECT reader). ``layer_sink``: see
     ``models.nvfp4_banks.load_nvfp4_expert_source_banks``; forwarded to the per-model
     loader, which forwards it on."""
-    _config, spec = _spec_for_model_path(model_path)
+    _config, spec = spec_for_model_path(model_path)
     if dummy:
         builder = (
             _model_override(spec, "dummy_nvfp4_expert_sources") or dummy_nvfp4_expert_sources

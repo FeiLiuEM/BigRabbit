@@ -76,8 +76,8 @@ class PhysicalBlocks:
             _vmm().release(self.handles[block])
             self.handles[block] = None
 
-    def region(self, name: str, nbytes: int) -> Region:
-        region = Region(self, name, nbytes)
+    def region(self, name: str, nbytes: int, base: int | None = None) -> Region:
+        region = Region(self, name, nbytes, base)
         self.regions.append(region)
         return region
 
@@ -230,7 +230,8 @@ class PhysicalBlocks:
                 vmm.unmap(region.base + chunk * self.granularity, self.granularity)
             for chunk in np.flatnonzero(region.block >= 0):
                 vmm.unmap(region.base + int(chunk) * self.granularity, self.granularity)
-            vmm.free_range(region.base, region.size)
+            if region.reserved:
+                vmm.free_range(region.base, region.size)
         for handle in self.handles:
             if handle is not None:
                 vmm.release(handle)
@@ -258,13 +259,15 @@ class _Release:
 
 
 class Region:
-    """A reserved address range whose granularity-sized chunks are mapped on demand."""
+    """A reserved address range whose granularity-sized chunks are mapped on demand. With ``base``
+    the range is one another pool reserved, and this region maps the chunks that one leaves free."""
 
-    def __init__(self, blocks: PhysicalBlocks, name: str, nbytes: int):
+    def __init__(self, blocks: PhysicalBlocks, name: str, nbytes: int, base: int | None = None):
         self.blocks, self.name = blocks, name
         g = blocks.granularity
         self.size = align_ceil(max(nbytes, 1), g)
-        self.base = _vmm().reserve(blocks.device.index, self.size, g)
+        self.reserved = base is None
+        self.base = _vmm().reserve(blocks.device.index, self.size, g) if base is None else base
         self.aliases = 0
         count = self.size // g
         self.block = np.full(count, -1, dtype=np.int64)  # physical block backing each chunk
@@ -377,13 +380,48 @@ class Units:
             keep = chunks <= last[:, None]
             yield region, chunks[keep], np.nonzero(keep)[0]
 
+    def release_candidates(self, ordered: np.ndarray, keep, deficit: int, *, partial=True) -> np.ndarray:
+        """Units needed to free up to deficit blocks, in order of the last holder.
+
+        A page may straddle two blocks. Leave it alone if every block it touches is
+        pinned by another holder or needed by the incoming claim.
+        """
+        holds = self.holds(ordered)
+        last = {r: np.full(len(r.refs), -1, dtype=np.int64) for r in holds}
+        pieces = list(self._chunks(ordered))
+        for region, chunks, positions in pieces:
+            np.maximum.at(last[region], chunks, positions)
+        for region, counts in holds.items():
+            last[region][counts != region.refs] = -1
+        for region, chunks, _ in self._chunks(np.asarray(keep, dtype=np.int64)):
+            last[region][chunks] = -1
+        ends = np.concatenate([at[at >= 0] for at in last.values()])
+        if not len(ends) or (not partial and len(ends) < deficit):
+            return ordered[:0]
+        count = min(deficit, len(ends))
+        ends.partition(count - 1)
+        cutoff = ends[count - 1]
+        # Break ties in bank and chunk order so every rank keeps the same pages.
+        remaining = np.count_nonzero(ends[:count] == cutoff)
+        for at in last.values():
+            tied = np.flatnonzero(at == cutoff)
+            at[tied[remaining:]] = -1
+            remaining = max(0, remaining - len(tied))
+        selected = np.zeros(len(ordered), dtype=bool)
+        for region, chunks, positions in pieces:
+            end = last[region][chunks]
+            selected[positions[(end >= 0) & (end <= cutoff)]] = True
+        return ordered[selected]
+
     def holds(self, units) -> dict:
         """Region -> the holds ``units`` keep on each chunk, as ``acquire`` counts them. Banks
         laid out alike share one count: cached data can be a large share of all units."""
         g, counts = self.blocks.granularity, {}
-        out = {region: np.zeros_like(region.refs) for region in {bank[0] for bank in self.banks}}
+        out = {}
         units = np.asarray(units, dtype=np.int64)
         for region, offset, stride, length in self.banks:
+            if region not in out:
+                out[region] = np.zeros_like(region.refs)
             key = offset % g, stride, length
             if key not in counts:
                 first = (key[0] + units * stride) // g

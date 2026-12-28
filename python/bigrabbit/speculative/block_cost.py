@@ -1,22 +1,20 @@
-"""Experimental, not supported.
-
-Choose each round's whole DFlash block on the host from measured whole-round costs.
+"""Choose each round's whole DFlash block on the host from measured whole-round costs.
 
 A round costs what the engine stream spends from admission through queued output, timed by
 events read only after the scheduler's own output synchronization. Its yield is one token per
-request plus the drafts the target accepts. Both are kept per executed shape, decayed by how
-many decode rounds ago they were seen, and never extrapolated to shapes not measured.
+request plus the drafts the target accepts. Observations decay by how many decode rounds ago
+they were made.
 """
 from __future__ import annotations
 
 import time
-from collections import OrderedDict
+from collections import Counter
 
 import torch
 
 _HALF_LIFE = 8          # decode rounds over which an old observation loses half its weight
-_STALE = 128            # rounds after which an unrefreshed price no longer decides
-_TABLE = 1024           # entries per table
+_USUAL_KEEP = 0.995     # weight the usual acceptance keeps at each update
+_STALL = 1.5            # times its known price that one round may count for
 _PROBE_SHARE = 0.03     # of measured round time saved up for probes
 _PROBE_GAP = 16         # rounds between probes
 _SWITCH = 0.05          # predicted gain to enter or change a draft length
@@ -25,39 +23,32 @@ _DECISION_BUCKET_US = 5
 
 
 class BlockController:
-    """Per-round choice among AR and the legal 2/4/8 blocks, each clipped per request."""
+    """Per-round choice among AR and the legal 2/4/8/15 blocks, each clipped per request."""
 
-    def __init__(self, engine, runtime):
-        config = engine.config
-        self.engine, self.runtime = engine, runtime
-        self.limit = config.speculative_num_steps
-        self.nominals = [0, *sorted({min(n, self.limit) for n in (2, 4, 8)})]
-        # Drafter attention work per query position: full-history layers read all of it, the
-        # others at most their limit.
-        limits = runtime.context.layout.limits
-        self.full_layers = limits.count(None)
-        self.limited = [(limit, limits.count(limit)) for limit in set(limits) if limit is not None]
+    def __init__(self, engine, *, warmup=False):
+        self.engine = engine
+        self.limit = engine.config.speculative_num_steps
+        self.nominals = [0, *sorted({min(n, self.limit) for n in (2, 4, 8, 15)})]
         self.stats = dict.fromkeys((
-            "init_rounds", "probe_rounds", "selected_rounds", "switches",
+            "warmup_rounds", "init_rounds", "probe_rounds", "selected_rounds", "switches",
             "clipped_requests", "samples", "compared_rounds", "compared_candidates",
-            "decisions", "round_ms", "proposal_ms", "verify_ms", "init_ms", "probe_ms",
-            "decision_us"), 0)
+            "decisions", "round_ms", "proposal_ms", "verify_ms",
+            "warmup_ms", "init_ms", "probe_ms", "decision_us"), 0)
         self.decision_hist = [0] * 21
         self.executed = dict.fromkeys(self.nominals, 0)
-        self._reset()
-
-    def _reset(self):
-        """A new serving geometry starts over: its prices and acceptance are unknown."""
-        self.runner = self.engine.graph_runner
-        self.costs, self.accepts = OrderedDict(), OrderedDict()
+        self.costs = {n: {} for n in self.nominals}   # nominal length -> batch size -> round ms
+        self.accepts = {}         # (greedy, draft position) -> accepted once the ones before are
+        self.usual = {}           # greedy -> first drafts accepted and tried, over about 100 rounds
         self.round = 0
+        # Adjacent draft rounds exercise cursor kernels that the first draft does not use.
+        self.warmup = list(self.nominals) if warmup else []
         self.init = list(self.nominals)
+        self.next_init = 0
         self.current = 0          # the nominal length in use
         self.weak = 0             # consecutive rounds the current draft barely beats AR
         self.credit = 0.0
         self.since_probe = 0
         self.probe_at = 0
-        self.recent_ms = None
         self.waiting = None
 
     # ------------------------------------------------------------------ round
@@ -69,38 +60,20 @@ class BlockController:
 
     def plan(self, batch, caps, *, window, reserve=None):
         started = time.perf_counter()
-        if self.engine.graph_runner is not self.runner:
-            self._reset()
         self.round += 1
-        reqs = batch.reqs
-        # Requests alike in sampling, length cap and history bucket clip and score alike, so the
-        # options are priced per group: [requests, history, drafter attention work].
-        alike, members = {}, []
-        for req, cap in zip(reqs, caps, strict=True):
-            h = req.cached_len
-            member = (req.sampling_params.is_greedy, cap, h.bit_length())
-            members.append(member)
-            group = alike.setdefault(member, [0, 0, 0])
-            group[0] += 1
-            group[1] += h
-            work = self.full_layers * h
-            for limit, count in self.limited:
-                work += count * (h if h < limit else limit)
-            group[2] += work
-        groups = list(alike.items())
-        # Nominal lengths clipped to the same per-group lengths are one option.
-        clipped = {n: tuple(min(n, cap) for (_, cap, _), _ in groups) for n in self.nominals}
+        greedy = [req.sampling_params.is_greedy for req in batch.reqs]
+        # Nominal lengths clipped to the same per-request lengths are one option.
+        clipped = {n: tuple(min(n, cap) for cap in caps) for n in self.nominals}
         options = {}
         for nominal in self.nominals:
             options.setdefault(clipped[nominal], nominal)
-        keys = {lengths: self._cost_key(lengths, groups) for lengths in options}
         if self.waiting is None:
             kind, nominal = self._decide(
-                clipped, options, lambda lengths: self._score(lengths, keys[lengths], groups))
+                clipped, options, lambda lengths: self._score(options[lengths], lengths, greedy))
         else:
             kind, nominal = self.waiting
             self.waiting = None
-        vector = [min(nominal, cap) for cap in caps]
+        vector = list(clipped[nominal])
         if not window.in_wave and (
                 (nominal == 0 and batch.speculative_anchor_device is not None)
                 or (nominal > 0 and batch.has_pending_ar)):
@@ -111,17 +84,19 @@ class BlockController:
             reserve_started = time.perf_counter()
             vector = reserve(vector)
             started += time.perf_counter() - reserve_started
-        actual = dict(zip(members, vector))
-        lengths = tuple(actual[member] for member, _ in groups)
-        if not any(vector):
+        if nominal and not any(vector):
+            if kind in ("warmup", "init"):
+                # Keep the missing draft pending and space out retries under pressure.
+                self.next_init = self.round + _PROBE_GAP
             nominal = 0
+        elif kind == "warmup":
+            self.warmup.remove(nominal)
+        elif kind == "init":
+            self.init.remove(nominal)
         self.executed[nominal] += 1
         self.stats[f"{kind}_rounds"] += 1
         self.stats["clipped_requests"] += sum(length < nominal for length in vector)
-        key = keys[lengths] if lengths in keys else self._cost_key(lengths, groups)
-        accept = [(n, r.cached_len.bit_length(), r.sampling_params.is_greedy)
-                  for n, r in zip(vector, reqs)]
-        window.block_plan = (kind, key, accept)
+        window.block_plan = (kind, nominal, list(zip(vector, greedy)))
         spent = (time.perf_counter() - started) * 1e6
         self.stats["decision_us"] += spent
         self.stats["decisions"] += 1
@@ -130,126 +105,102 @@ class BlockController:
 
     def observe(self, window, accepted):
         """``accepted[i]``: drafts of request i the target accepted, None when unknown."""
-        info = window.block_plan
-        if info is None:
+        if window.block_plan is None:
             return
-        merged = {}
-        for (n, bucket, greedy), a in zip(info[2], accepted, strict=True):
-            if n and a is not None:
-                counts = merged.setdefault((n, bucket, greedy), [0] * (n + 1))
-                counts[0] += 1
-                for j in range(1, a + 1):
-                    counts[j] += 1
-        for key, counts in merged.items():
-            self._update(self.accepts, key, counts[1:], counts[0])
+        kind, nominal, drafts = window.block_plan
+        # A block reaches a position only when every draft before it is accepted, so blocks of
+        # any length tell the same about it.
+        reached = Counter((greedy, i, i < a) for (n, greedy), a in zip(drafts, accepted, strict=True)
+                          if a is not None for i in range(min(a + 1, n)))
+        for (greedy, i, kept), count in reached.items():
+            self._update(self.accepts, (greedy, i), kept * count, count)
+            if i == 0:
+                usual, tried = self.usual.get(greedy, (0.0, 0.0))
+                self.usual[greedy] = (_USUAL_KEEP * usual + kept * count, _USUAL_KEEP * tried + count)
 
-        kind, key, _ = info
         total = window.begin.elapsed_time(window.end)
         proposal, verify = (0.0, 0.0)
         if window.block_marks:
             first, drafted, verified = window.block_marks
             proposal, verify = first.elapsed_time(drafted), drafted.elapsed_time(verified)
-        self._update(self.costs, key, [total], 1)
-        self.recent_ms = total
         self.stats["samples"] += 1
         self.stats["round_ms"] += total
         self.stats["proposal_ms"] += proposal
         self.stats["verify_ms"] += verify
-        if kind in ("init", "probe"):
+        if kind in ("warmup", "init", "probe"):
             self.stats[f"{kind}_ms"] += total
+        if kind == "warmup":
+            return
+
+        known = self.costs[nominal].get(len(drafts))
+        price = min(total, _STALL * known[0] / known[1]) if known else total
+        self._update(self.costs[nominal], len(drafts), price, 1)
         if kind == "probe":
-            self.credit -= total
+            self.credit -= price
         elif kind != "init":
-            self.credit += _PROBE_SHARE * total
+            self.credit += _PROBE_SHARE * price
 
     # ------------------------------------------------------------------ estimates
-    def _cost_key(self, lengths, groups):
-        """The executed shape: batch, (sampling, length) histogram, real and physical draft and
-        verify positions, target and drafter attention-work buckets."""
-        batch = target = drafter = real = 0
-        shape = {}
-        for n, ((greedy, _, _), (count, history, work)) in zip(lengths, groups):
-            batch += count
-            target += (n + 1) * history
-            drafter += (n + 1) * work
-            real += count * (n + 1)
-            shape[greedy, n] = shape.get((greedy, n), 0) + count
-        if real == batch:
-            return ("ar", batch, shape.get((False, 0), 0), target.bit_length())
-        graphs = self.engine.graph_runner.speculative
-        verify = graphs.verify_tokens(batch, real) if graphs is not None else real
-        return (batch, tuple(sorted(shape.items())), real,
-                self.runtime.physical_tokens(batch, real), verify, target.bit_length(),
-                drafter.bit_length())
+    def _update(self, table, key, value, weight):
+        """Fold one round's sum and weight into ``key``'s decayed record."""
+        total, seen, at = table.get(key, (0.0, 0.0, self.round))
+        decay = 2.0 ** (-(self.round - at) / _HALF_LIFE)
+        table[key] = (decay * total + value, decay * seen + weight, self.round)
 
-    def _update(self, table, key, values, weight):
-        """Fold one round's sums and weight into ``key``'s decayed record."""
-        entry = table.pop(key, None) or [[0.0] * len(values), 0.0, self.round]
-        decay = 2.0 ** (-(self.round - entry[2]) / _HALF_LIFE)
-        table[key] = [[decay * old + new for old, new in zip(entry[0], values)],
-                      decay * entry[1] + weight, self.round]
-        if len(table) > _TABLE:
-            table.popitem(last=False)
-
-    def _recent(self, table, key):
-        """Mean per unit weight of ``key``'s sums, or None when unseen or stale."""
-        entry = table.get(key)
-        if entry is None or self.round - entry[2] > _STALE:
+    def _score(self, nominal, lengths, greedy):
+        """(round price, price per produced token), or None before the length's first round."""
+        prices = self.costs[nominal]
+        if not prices:
             return None
-        table.move_to_end(key)
-        return [value / entry[1] for value in entry[0]]
+        # The nearest batch size stands in for one not yet run at this length.
+        total, seen, _ = prices[min(prices, key=lambda size: abs(size - len(lengths)))]
+        produced = len(lengths)
+        for (n, is_greedy), count in Counter(zip(lengths, greedy)).items():
+            usual, tried = self.usual.get(is_greedy, (1.0, 1.0))
+            rate, chance = usual / tried, 1.0
+            for i in range(n):
+                kept, reached, at = self.accepts.get((is_greedy, i), (0.0, 0.0, 0))
+                # Few or old rounds reached this position: lean on the one before it, and for the
+                # first draft on its usual rate.
+                fresh = 2.0 ** (-(self.round - at) / _HALF_LIFE)
+                rate = (fresh * kept + rate) / (fresh * reached + 1)
+                chance *= rate
+                produced += count * chance
+        return total / seen, total / seen / produced
 
-    def _score(self, lengths, key, groups):
-        """(round price, price per produced token), or None while either is unknown."""
-        price = self._recent(self.costs, key)
-        if price is None:
-            return None
-        produced = 0
-        for n, ((greedy, _, bucket), (count, _, _)) in zip(lengths, groups):
-            produced += count
-            if n:
-                curve = self._recent(self.accepts, (n, bucket, greedy))
-                if curve is None:
-                    return None
-                produced += count * sum(curve)
-        return price[0], price[0] / produced
-
-    # ------------------------------------------------------------------ decision
     def _decide(self, vectors, options, evaluate):
         """(kind, nominal length to run) for this round."""
-        if self.init:
-            for vector, nominal in options.items():
-                if nominal in self.init and (nominal == 0 or any(vector)):
-                    self.init.remove(nominal)
-                    return "init", nominal
+        if self.init and self.round >= self.next_init:
+            for kind, pending in (("warmup", self.warmup), ("init", self.init)):
+                for nominal in pending:
+                    if options[vectors[nominal]] == nominal:
+                        return kind, nominal
         scores = {nominal: evaluate(vector) for vector, nominal in options.items()}
         known = {n: score for n, score in scores.items() if score is not None}
         if len(known) > 1:
             self.stats["compared_rounds"] += 1
             self.stats["compared_candidates"] += len(known)
         current = options[vectors[self.current]]
-        probe = self._probe(scores, current)
+        probe = self._probe(known, current)
         if probe is not None:
             return "probe", probe
         choice = self._choose(known, current)
         if choice != current:
             self.stats["switches"] += 1
             self.current = choice
-        return "selected", self.current
+        return "selected", choice
 
-    def _probe(self, scores, current):
+    def _probe(self, known, current):
         self.since_probe += 1
-        unknown = (self.recent_ms or 0.0) * (self.limit + 1)
-        reserve = lambda n: scores[n][0] if scores[n] is not None else unknown
-        self.credit = min(self.credit, 2 * max(map(reserve, scores)))
-        if self.since_probe < _PROBE_GAP or self.recent_ms is None:
-            return None
-        others = [n for n in scores if n != current]
+        others = [n for n in known if n != current]
         if not others:
+            return None
+        self.credit = min(self.credit, 2 * max(price for price, _ in known.values()))
+        if self.since_probe < _PROBE_GAP:
             return None
         # Wait for the next candidate in turn: cheaper ones must not spend its budget first.
         nominal = others[self.probe_at % len(others)]
-        if self.credit < reserve(nominal):
+        if self.credit < known[nominal][0]:
             return None
         self.probe_at += 1
         self.since_probe = 0

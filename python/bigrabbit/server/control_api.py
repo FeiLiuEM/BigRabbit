@@ -52,11 +52,14 @@ def build_health(state: Any, version: str) -> dict:
 
     ready_at = getattr(state, "ready_at", None)
     uptime_s = max(0, int(time.monotonic() - ready_at)) if ready_at is not None else 0
+    execution = getattr(state, "execution", None) or {}
+    warnings = [f["detail"] for f in execution.get("fallback_reasons", ()) if f["reason"] == "drafter_unavailable"]
     return {
         "status": "ok",
         "model": model,
         "instance_id": instance_id,
         "uptime_s": uptime_s,
+        **({"warnings": warnings} if warnings else {}),
         "maintenance": mstate,
         "version": version,
     }

@@ -166,11 +166,13 @@ def resolve_gpu_uuids(specs: Sequence[str]) -> "tuple[str, ...] | None":
     specs = parse_gpu_spec(",".join(specs))
     if len({s.upper() for s in specs}) != len(specs):
         raise ValueError(f"--gpu {','.join(specs)}: the same GPU appears twice")
+    preset_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    preset = None if preset_raw is None else [e.strip() for e in preset_raw.split(",") if e.strip()]
+    if preset == []:
+        raise ValueError(f"--gpu {','.join(specs)}: CUDA_VISIBLE_DEVICES hides all GPUs")
     uuids = _nvml_uuids()
     if uuids is None:
         return None
-    preset_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
-    preset = None if preset_raw is None else [e.strip() for e in preset_raw.split(",") if e.strip()]
 
     if preset is not None and not all(is_gpu_uuid(entry) for entry in preset):
         if all(is_gpu_index(spec) for spec in specs):

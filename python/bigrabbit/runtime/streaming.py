@@ -29,8 +29,12 @@ class WeightStream:
         self.current = None
         self.prefetched = None
 
-    def begin(self, group) -> None:
-        """Make ``group`` the one being read, loading it unless it already is."""
+    def begin(self, group, *, on_current_stream: bool = False) -> None:
+        """Make ``group`` the one being read, loading it unless it already is.
+
+        Prime on the current stream before graph capture to avoid a dependency on
+        a ready event recorded outside the graph on the copy stream.
+        """
         if group == self.current:
             return
         if self.current is not None:
@@ -42,7 +46,7 @@ class WeightStream:
         # Owned before it changes anything, so cancel() releases it after any failure.
         self._slot, self.current, self._items[0] = 0, group, 0
         self._items[0] = group.prepare(0, False)
-        self._copy_items(group, 0)
+        self._copy_items(group, 0, None if on_current_stream else self._copy)
         group.activate(0)
 
     def hint_next(self, group) -> bool:
@@ -60,7 +64,7 @@ class WeightStream:
             self.prefetched = None
             return False
         self._items[slot] = items
-        self._copy_items(group, slot)
+        self._copy_items(group, slot, self._copy)
         return True
 
     def wait(self, offset: int) -> None:
@@ -98,19 +102,18 @@ class WeightStream:
         """Drop both groups without releasing them: their owner reset the storage."""
         self.current = self.prefetched = None
 
-    def _copy_items(self, group, slot: int) -> None:
+    def _copy_items(self, group, slot: int, copy_stream: torch.cuda.Stream | None) -> None:
         items, self._items[slot] = self._items[slot], 0
-        if self._copy is None:
+        if copy_stream is None:
             for offset in range(items):
                 group.copy(slot, offset)
-                self._items[slot] += 1
             return
         self._planned.record()
-        self._copy.wait_event(self._planned)
-        with torch.cuda.stream(self._copy):
+        copy_stream.wait_event(self._planned)
+        with torch.cuda.stream(copy_stream):
             for offset in range(items):
                 group.copy(slot, offset)
-                self._ready[slot][offset].record(self._copy)
+                self._ready[slot][offset].record(copy_stream)
                 # Only recorded copies are waited for on release.
                 self._items[slot] += 1
 

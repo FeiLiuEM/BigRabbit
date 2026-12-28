@@ -50,7 +50,7 @@ class PauseManager:
         self.waiting: list[_Paused] = []    # on the host, by arrival
         self.restoring: list[_Paused] = []  # copy back in flight
         self.stats = dict(paused=0, recompute=0, restored=0, compactions=0, make_way=0,
-                          short_decode=0, short_prefill=0, restore_cancelled=0)
+                          short_decode=0, short_prefill=0, restore_cancelled=0, oom_requeued=0)
         self.restore_wait_ms = 0.0
         # uid -> its pauses, restores and recomputes, until the scheduler reports its end
         self.requests: dict[int, dict] = {}
@@ -385,7 +385,14 @@ class PauseManager:
         """A request's pause counts as it ends."""
         return self.requests.pop(uid, None) or _counts()
 
-    def _requeue(self, paused: _Paused) -> None:
+    def recover_oom(self, req: Req) -> None:
+        """Rebuild a released rider from committed tokens. Its last token still needs KV."""
+        self.stats["oom_requeued"] += 1
+        self._count(req.uid, "paused")
+        req.cached_len = req.input_ids.numel() - 1
+        self._requeue(_Paused(req), oom_replay=True)
+
+    def _requeue(self, paused: _Paused, *, oom_replay: bool = False) -> None:
         req = paused.req
         self._count(req.uid, "recompute")
         self.prefill.parked.discard(req.uid)
@@ -393,7 +400,7 @@ class PauseManager:
         if pending is None:
             pending = PendingReq(req.uid, req.input_ids.clone(), req.sampling_params,
                                  cache_group=req.cache_group, arrival=req.arrival,
-                                 mm_input=req.mm_input, paused=req)
+                                 mm_input=req.mm_input, paused=req, oom_replay=oom_replay)
         else:
             pending.chunked_req = None
             pending.readmitted = True

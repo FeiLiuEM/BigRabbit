@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import threading
 from dataclasses import dataclass
 
@@ -16,6 +17,7 @@ from .config import MultimodalConfig
 class PromptReplacement:
     full: list[int]
     attention_span: tuple[int, int] | None = None  # relative rows requiring bidirectional attention
+    embed_span: tuple[int, int] | None = None  # relative rows holding image embeddings, all by default
 
 
 def content_hash(feature: torch.Tensor, extra: bytes = b"") -> int:
@@ -46,6 +48,8 @@ def image_positions(length: int, blocks: list[tuple[int, int, int, int]]) -> tup
 
 class MMProcessor:
     placeholder: list[int]
+    cell: int  # pixels along each side of one image token
+    max_image_tokens: int  # largest image the checkpoint's resize produces
 
     def __init__(self, model_path: str, mm: MultimodalConfig):
         self.model_path = model_path
@@ -79,6 +83,18 @@ class MMProcessor:
     def positions(self, length: int, items: list[MMItem]) -> tuple[torch.Tensor, int] | None:
         return None
 
+    def blank_image(self, tokens: int) -> tuple[MMItem, int]:
+        """The largest square image of at most ``tokens`` tokens and its side in pixels."""
+        from PIL import Image
+
+        for cells in range(math.isqrt(tokens), 0, -1):
+            data = io.BytesIO()
+            Image.new("RGB", (cells * self.cell,) * 2).save(data, "PNG")
+            _, prompt = self.apply(torch.tensor(self.placeholder), [data.getvalue()])
+            if prompt.items[0].num_tokens <= tokens:
+                break
+        return prompt.items[0], cells * self.cell
+
     def apply(self, input_ids: torch.Tensor, images: list[bytes]) -> tuple[torch.Tensor, ImagePrompt]:
         from PIL import Image, ImageOps
 
@@ -111,7 +127,8 @@ class MMProcessor:
             expanded.extend(ids[cursor:slot])
             start = len(expanded)
             replacement = self.prompt_replacement(item, start)
-            item.offsets = [[start, start + len(replacement.full)]]
+            first, end = replacement.embed_span or (0, len(replacement.full))
+            item.offsets = [[start + first, start + end]]
             if replacement.attention_span is not None:
                 first, end = replacement.attention_span
                 attention_spans.append((start + first, start + end))

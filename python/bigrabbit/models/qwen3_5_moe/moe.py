@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
+from bigrabbit.core import try_get_current_batch
 from bigrabbit.distributed import DistributedCommunicator, get_tp_info
 from bigrabbit.layers import (
     BaseOP,
@@ -82,11 +84,18 @@ class Fp32ExpertRouter(MergedGemv):
 
     def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
         if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
-            scores = torch.mm(x, self.weight.T, out_dtype=torch.float32)
+            from bigrabbit.kernel.triton.router_streaming import router_scores
+
+            scores = router_scores(x, self.weight)
         else:
             scores = torch.nn.functional.linear(x.float(), self.weight.float())
         experts = self.parts[0].local_output_size
         return [scores[:, :experts], scores[:, experts:experts + 1]]
+
+
+@cache
+def _shared_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device, priority=-1)
 
 
 class Qwen3_5MoE(BaseOP):
@@ -122,13 +131,23 @@ class Qwen3_5MoE(BaseOP):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
-        # Compute the router + shared expert BEFORE the routed experts: the fused MoE
-        # kernel may write into ``hidden_states`` in place, which would corrupt the
-        # shared expert's input (HF also evaluates the shared expert first).
+        batch = try_get_current_batch()
+        method = getattr(self.experts, "expert_method", None)
+        overlap = (hidden_states.is_cuda and self._tp_size == 1 and method is not None
+                   and method.preserves_decode_input and batch is not None
+                   and (not batch.uses_extend_path or batch.is_speculative_verify))
+        if overlap:
+            main = torch.cuda.current_stream(hidden_states.device)
+            side = _shared_stream(hidden_states.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                shared = self.shared_expert.forward(hidden_states)
         router_logits, shared_gate = self.router.forward(hidden_states)
-        shared = self.shared_expert.forward(hidden_states)
-        # Under TP both parts are this rank's partials (the gate is whole): sum, then reduce once.
+        if not overlap:
+            shared = self.shared_expert.forward(hidden_states)
         routed = self.routed(hidden_states, router_logits, reduce=self._tp_size == 1)
+        if overlap:
+            main.wait_stream(side)
         if self._tp_size > 1 and self._tp_sum_dtype is not None:
             # The weighted partials belong to one output. Round after the across-rank sum.
             out = routed + shared * shared_gate.to(self._tp_sum_dtype).sigmoid()

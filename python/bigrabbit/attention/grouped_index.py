@@ -159,13 +159,15 @@ def begin_layer(batch: Batch, ring: torch.Tensor) -> QSASparseMetadata:
 def plan_index_writes(md: QSASparseMetadata, batch: Batch) -> None:
     """The open group of each request rides its linear-state slot from the batch's linear
     metadata (decode rows first, then prefill rows)."""
-    fla = batch.fla_metadata
     md.verify_records = batch.verify_records
-    slots = fla.decode.cache_indices if fla.prefill is None else (
+    plan_writes(md, batch.out_loc, batch.positions, _state_slots(batch.fla_metadata))
+
+
+def _state_slots(fla):
+    return fla.decode.cache_indices if fla.prefill is None else (
         fla.prefill.cache_indices if fla.decode is None
         else torch.cat([fla.decode.cache_indices, fla.prefill.cache_indices])
     )
-    plan_writes(md, batch.out_loc, batch.positions, slots)
 
 
 def plan_writes(md: QSASparseMetadata, out_loc: torch.Tensor, positions: torch.Tensor,
@@ -193,14 +195,18 @@ def plan_writes(md: QSASparseMetadata, out_loc: torch.Tensor, positions: torch.T
     md.ring_rows = torch.where(keep, ring_row, torch.full_like(ring_row, -1)).to(torch.int32)
 
 
-def mtp_rows(batch: Batch, slots: torch.Tensor) -> tuple[torch.Tensor, QSASparseMetadata]:
-    """The MTP rows one position behind the target's: their positions and write plan."""
+def _mtp_metadata(batch: Batch) -> QSASparseMetadata:
     target = batch.attn_metadata
-    positions = (batch.positions - 1).clamp_min(0)
-    md = QSASparseMetadata(
+    return QSASparseMetadata(
         is_decode=False, last_indices=None, qo_indptr_cpu=None, kv_len_cpu=None,
         shift=1, token_to_req=target.token_to_req, cu_seqlens=target.cu_seqlens,
         table_idx=target.table_idx)
+
+
+def mtp_rows(batch: Batch, slots: torch.Tensor) -> tuple[torch.Tensor, QSASparseMetadata]:
+    """The MTP rows one position behind the target's: their positions and write plan."""
+    positions = (batch.positions - 1).clamp_min(0)
+    md = _mtp_metadata(batch)
     plan_writes(md, batch.out_loc, positions, slots)
     return positions, md
 
@@ -288,6 +294,7 @@ def select(q: torch.Tensor, cmp_pages: torch.Tensor, md: QSASparseMetadata,
             block_shift=md.shift,
             head_weights=None if head_weights is None else head_weights[chunk],
             cu_seqlens=md.cu_seqlens, row_offset=start,
+            share_rows=md.verify_records is not None,
         )
         top_blocks(kernel, logits, visible, blocks, workspace)
         expand_qsa_block_indices(
@@ -399,6 +406,21 @@ class GroupedIndexBackend(BaseAttnBackend):
         step snapshots it at its first grouped layer (``begin_layer``)."""
         device = self.device
         reqs = batch.padded_reqs
+        if batch.is_speculative_verify and len(reqs) == 1 and batch.query_indptr_device is not None:
+            from bigrabbit.kernel.triton.qsa.verify_single import single_metadata
+
+            req = reqs[0]
+            host = torch.tensor([0, req.extend_len, req.device_len], **CPU_PINNED)
+            # A capture repeats a single dummy page across the full logical table.
+            pages = get_global_ctx().page_table[req.table_idx] if capture_table is None else capture_table[0]
+            last, length, table, requests, blocks = single_metadata(
+                batch, pages, self.page_size if capture_table is None else 0,
+                self.page_size, block_base_view().shape[1])
+            batch.attn_metadata = QSASparseMetadata(
+                is_decode=False, last_indices=last, qo_indptr_cpu=host[:2], kv_len_cpu=host[2:],
+                token_to_req=requests, cu_seqlens=batch.query_indptr_device, seq_lens=length,
+                table_idx=table, block_table=blocks.view(1, -1))
+            return
         seqlens_q = [r.extend_len for r in reqs]
         is_decode = batch.is_decode_only
         qo_indptr = torch.tensor([0] + seqlens_q, **CPU_PINNED).cumsum_(0).to(torch.int32)
@@ -484,16 +506,17 @@ class GroupedIndexBackend(BaseAttnBackend):
 
     def mtp_verify_writer(self, layer_id: int, batch: Batch, retained: torch.Tensor, slots, dummy_location):
         """Write only the retained prefix's compressed keys and open-group state."""
-        positions, md = mtp_rows(batch, slots)
-        reqs = md.token_to_req.long()
-        row = torch.arange(batch.positions.numel(), device=positions.device)
-        first = md.cu_seqlens.long()[reqs]
-        end = first + retained[reqs]
-        active = (row < end) & (batch.positions >= 1)
-        md.cmp_rows.masked_fill_(~active, -1)
-        md.ring_rows = torch.where(active & (row >= end - self.ratio),
-                                  slots.long()[reqs] * self.ratio + positions % self.ratio, -1).int()
-        out_loc = torch.where(active, batch.out_loc, dummy_location)
+        import triton
+        from bigrabbit.kernel.triton.qsa.mtp import mtp_verify_layout_kernel
+
+        md = _mtp_metadata(batch)
+        rows = batch.positions.numel()
+        positions, out_loc, md.cmp_rows, md.ring_rows = (torch.empty_like(batch.positions) for _ in range(4))
+        md.positions, md.state_slots = positions, slots
+        mtp_verify_layout_kernel[(triton.cdiv(rows, 128),)](
+            batch.positions, batch.out_loc, md.token_to_req, md.cu_seqlens, md.table_idx, slots, retained,
+            positions, out_loc, md.cmp_rows, md.ring_rows, rows, self.kvcache.cmp_scratch_base,
+            dummy_location, self.ratio, 128)
         return self.rotary_positions(md, positions), lambda k, v, index: self.write_history(
             k, v, index, layer_id, out_loc, md)
 
@@ -522,6 +545,14 @@ class QSASpeculativeGraphs:
                 torch.zeros_like(md.token_to_req) for _ in range(2))
         bs, rows = md.seq_lens.numel(), md.token_to_req.numel()
         static = self.static
+        if batch.is_speculative_verify and bs == 1 and batch.query_indptr_device is not None:
+            from bigrabbit.kernel.triton.qsa.verify_single import stage_single
+
+            md.positions, md.verify_records = batch.positions, batch.verify_records
+            md.state_slots = _state_slots(batch.fla_metadata)
+            stage_single(md, batch.out_loc, static, self.backend.kvcache.cmp_scratch_base,
+                         self.backend.ratio, trim_to_count=batch.verify_staged)
+            return
         static["token_to_req"][rows:].fill_(bs - 1)
         static["cmp_rows"][rows:].fill_(self.backend.kvcache.cmp_scratch_base)
         static["ring_rows"][rows:].fill_(-1)

@@ -461,6 +461,7 @@ class CpuMoeExecutor:
 
         self._io: dict[int, dict[str, torch.Tensor]] = {}
         self._tasks: dict[tuple[int, int], int] = {}
+        self._always = torch.ones((), dtype=torch.bool, device=device)
         self._pending: tuple[int, int | None] | None = None
 
         # Flag-based handshake: mapped-pinned ready/done/err int64 arrays (one slot per
@@ -729,8 +730,25 @@ class CpuMoeExecutor:
         io["ids"].copy_(topk_ids.to(torch.int32), non_blocking=True)
         io["w"].copy_(topk_weights.to(torch.float32), non_blocking=True)
 
-        task = self._task_for(layer_id, bs)
         out = torch.empty_like(hidden_states, dtype=self.output_dtype)
+        task, slot = self._ring(layer_id, bs)
+        return (bs, task, out, slot, None)
+
+    def submit_dense(self, layer_id: int, hidden_states: torch.Tensor) -> tuple:
+        """:meth:`decode_submit` for a layer whose only expert computes every row with weight
+        one. :meth:`decode_sync` adds its result with a kernel: a copy would wait behind the
+        weights that other layers have in flight."""
+        bs = hidden_states.shape[0]
+        io = self._io_for(bs)
+        io["ids"].zero_()
+        io["w"].fill_(1)
+        self._ship_activations(io, hidden_states)
+        task, slot = self._ring(layer_id, bs)
+        return (bs, task, None, slot, self._always)
+
+    def _ring(self, layer_id: int, bs: int) -> tuple[int, int | None]:
+        """Start the pool on this layer's staged input, in stream order: its task and flag slot."""
+        task = self._task_for(layer_id, bs)
         slot = self._flag_slots.get((layer_id, bs)) if self._flag_sync else None
         if slot is not None:
             # Front-end memops: done[slot]=0 then ready[slot]=1 (the coordinator's
@@ -743,7 +761,7 @@ class CpuMoeExecutor:
             stream = torch.cuda.current_stream().cuda_stream
             self._ext.submit_with_cuda_stream(stream, task)
         self._pending = task, slot
-        return (bs, task, out, slot, None)
+        return task, slot
 
     def _ship_activations(self, io: dict, hidden_states: torch.Tensor) -> None:
         if self._gpu_prequant:
@@ -814,7 +832,8 @@ class CpuMoeExecutor:
         self.raise_if_unhealthy()
 
     def decode_sync(self, pending: tuple, *, add_to: torch.Tensor | None = None, wait=None) -> torch.Tensor:
-        """Wait for a prior :meth:`decode_submit` and return its result on the GPU."""
+        """Wait for a prior :meth:`decode_submit` and return its result on the GPU. A sum with
+        ``add_to`` keeps its dtype, the one the model computes in."""
         bs, task, out, slot, cpu_any = pending
         if wait is not None:
             from bigrabbit.moe.offload_kernels import start_wait
@@ -825,7 +844,7 @@ class CpuMoeExecutor:
         if cpu_any is not None and add_to is not None:
             from bigrabbit.moe.offload_kernels import merge_cpu
 
-            result = add_to.to(torch.promote_types(add_to.dtype, self.output_dtype)).contiguous()
+            result = add_to.contiguous()
             merge_cpu(result, io["y"], cpu_any, wait)
             return result
         if out is None:
@@ -834,7 +853,7 @@ class CpuMoeExecutor:
         if cpu_any is not None:
             # Without CPU routes the pool did not run and y holds an earlier layer's result.
             out = torch.where(cpu_any, out, 0)
-        return out if add_to is None else add_to + out
+        return out if add_to is None else add_to.add_(out)
 
     def _watchdog_tick(self, suspects: dict) -> None:
         """One watchdog sampling round (called every 2 s by ``_watchdog_main``).

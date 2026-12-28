@@ -11,7 +11,11 @@ prefix and KV caching, model support and speculative decoding. The row store
 (kernel/csrc/row_store/row_store_ext.cpp) adapts upstream revision cc56b6bd
 (#311, #548, #588, #603). The projector layouts in models/glm5_next/mmproj.py
 and models/qwen_vl/gguf.py adapt upstream glm5_next/gguf.py and
-models/qwen3_vl/gguf.py, respectively.
+models/qwen3_vl/gguf.py, respectively. In models/muse_glimmer/, config.py,
+attention.py, model.py, weight.py and gguf.py adapt the same files at upstream
+revision 74060703. vision.py adapts that revision's vision.py with the position
+order of #1074 (7a098a53), and mmproj.py adapts the vision part of gguf.py at
+7a098a53.
 
 FreeToken itself builds on code and designs from mini-sglang, SGLang, vLLM,
 FlashInfer, flash-linear-attention, LightLLM and llama.cpp; see their
@@ -22,6 +26,21 @@ Third-party code
 The files below are adapted from other open-source projects and keep the
 original notices in their headers.
 
+- Basalt (MIT, Copyright (c) 2026 Jesús Gulfo): the E2M1 conversion in
+  kernel/triton/nvfp4_fused_moe.py and kernel/csrc/jit/nvfp4_grouped.cuh
+  adapts src/kernels/cuda/fp4_cvt.cuh at
+  Basalt 5fec3f47 and Basalt-Ada 9cee10da. See third_party/licenses/Basalt-LICENSE.txt.
+- kernel/triton/dflash_prefix.py adapts the DFlash2 bins in Basalt
+  5fec3f47 (include/basalt/core/draft_cum.hpp) and the block scale in
+  Basalt-Ada 9cee10da (src/models/qwen4exp/serve/session.cpp). Its
+  longest-tail trimming follows Basalt's src/program/serve/batch_round.cpp.
+  Both use the MIT license above, Copyright (c) 2026 Jesús Gulfo.
+- The draft attention, sparse attention, residual mixing and per-layer
+  embedding kernels use the tiling and data reuse patterns in Basalt
+  5fec3f47 (MIT, Copyright (c) 2026 Jesús Gulfo). The references include
+  gqa_decode_mma.cuh, qsa_dec_attn_body_verify.inc, hc_fused.cu,
+  native_ple_postops_body.inc, and the cache hint in dense_sk.cu.
+  See third_party/licenses/Basalt-LICENSE.txt.
 - flash-linear-attention (MIT, Copyright (c) 2023-2026 Songlin Yang, Yu Zhang,
   Zhiyuan Li): python/bigrabbit/kernel/fla/, with its license in
   python/bigrabbit/kernel/fla/LICENSE. kernel/fla/layernorm_gated.py is Tri
@@ -39,6 +58,8 @@ original notices in their headers.
 - Qwen/Qwen4-35B-A3B (Apache-2.0): third_party/qwen4/encoding_qwen4.py.
   The source revision and original license are in third_party/qwen4/VERSION
   and third_party/qwen4/LICENSE.
+- meta-models/Muse-Glimmer-1.5-30B (Apache-2.0): the "inkling2" word-split
+  pattern in models/gguf/tokenizer.py, from tokenizer.json at revision 4bc2b405.
 - DeepSeek-V4-Flash-Vision-Exp (MIT, Copyright (c) 2023 DeepSeek)
   provides the reference for models/deepseek_v4/vision_tower.py and the
   pixel preprocessing in mm/processors/deepseek_v4_image.py. Its license is
@@ -66,5 +87,8 @@ original notices in their headers.
 - DMI-BigRabbit-Integration (Apache-2.0, copyright 2026 ProjectDMX
   contributors) supplies the request layouts in third_party/dmi_bigrabbit/.
   See its VERSION, LICENSE and NOTICE.
+
+- TAEHV (MIT, copyright 2025 Ollin Boer Bohan) supplies the adapted tiny
+  video preview decoder in third_party/taehv/. See its LICENSE.
 
 Paths are relative to python/bigrabbit/ unless given in full.

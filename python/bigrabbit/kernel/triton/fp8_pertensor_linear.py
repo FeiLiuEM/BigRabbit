@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 import torch
 import triton
 import triton.language as tl
+from triton.language import target_info
 from cuda.bindings import driver
 from bigrabbit.distributed import DistributedCommunicator, DistributedInfo, try_get_tp_info
 from bigrabbit.layers import BaseOP
@@ -172,16 +173,31 @@ def _gemv_splitk_kernel(
 @triton.jit
 def _splitk_reduce_kernel(
     part_ptr, scale_ptr, out_ptr, N, MN, SPLIT_K: tl.constexpr,
-    stride_pk, BLOCK: tl.constexpr, OUT: tl.constexpr,
+    stride_pk, BLOCK: tl.constexpr, OUT: tl.constexpr, BY_ROW: tl.constexpr = False,
+    SILU_PREFIX: tl.constexpr = 0,
 ):
     """``part`` [SPLIT_K, M, N] contiguous within a split; output element ``offs`` of ``M*N``."""
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < MN
+    if SILU_PREFIX and target_info.cuda_capability_geq(9):
+        tl.extra.cuda.gdc_launch_dependents()
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if BY_ROW:
+        col = idx
+        offs = tl.program_id(1) * N + col
+        mask = col < N
+    else:
+        col = idx % N
+        offs = idx
+        mask = offs < MN
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     for k in tl.static_range(SPLIT_K):
         acc += tl.load(part_ptr + k * stride_pk + offs, mask=mask, other=0.0)
-    scale = tl.load(scale_ptr + offs % N, mask=mask, other=0.0).to(tl.float32)
-    tl.store(out_ptr + offs, (acc * scale).to(OUT), mask=mask)
+    scale = tl.load(scale_ptr + col, mask=mask, other=0.0).to(tl.float32)
+    y = (acc * scale).to(OUT)
+    if SILU_PREFIX:
+        # All 512 gate tiles share these BF16 ranks. Leave the injection logits unactivated.
+        x = y.to(tl.float32) * 0.25
+        y = tl.where(col < SILU_PREFIX, (x * tl.sigmoid(x)).to(OUT), y)
+    tl.store(out_ptr + offs, y, mask=mask)
 
 
 # The picked kernel per (N, K, act, dtype) and row count.
@@ -608,14 +624,49 @@ def gemv_report() -> dict:
 # BF16/FP16 use tensor cores; FP32 decode uses IEEE products without TF32 truncation.
 # ======================================================================================
 @triton.jit
+def _window_gemm(a_ptr, w_ptr, scale_ptr, out_ptr, M, N, K, stride,
+                 SPAN: tl.constexpr, S: tl.constexpr):
+    BK: tl.constexpr = 64
+    # Each warp owns one original K interval. The block writes only the final BF16 tile.
+    m = tl.arange(0, 8)
+    n = tl.program_id(0) * 16 + tl.arange(0, 16)
+    k = tl.arange(0, S)[:, None, None] * SPAN + tl.arange(0, BK)[None, None, :]
+    x = a_ptr + m[None, :, None] * stride + k
+    w = w_ptr + n[None, :, None] * K + k
+    parts = tl.zeros((S, 16, 8), tl.float32)
+    for _ in range(SPAN // BK):
+        weight = tl.load(w).to(tl.bfloat16)
+        activation = tl.load(x, m[None, :, None] < M, other=0.0)
+        parts = tl.dot(weight, tl.trans(activation, 0, 2, 1), parts)
+        x += BK
+        w += BK
+    # Extract even and odd indices until the split order is restored.
+    values = (tl.trans(parts, 1, 2, 0),)
+    for depth in tl.static_range(S.bit_length() - 1):
+        even, odd = (), ()
+        for i in tl.static_range(1 << depth):
+            left, right = tl.split(tl.reshape(values[i], (16, 8, S >> (depth + 1), 2)))
+            even += (left,)
+            odd += (right,)
+        values = even + odd
+    total = tl.reshape(values[0], (16, 8))
+    for i in tl.static_range(1, S):
+        total += tl.reshape(values[i], (16, 8))
+    y = tl.trans(total) * tl.load(scale_ptr + n)[None, :]
+    tl.store(out_ptr + m[:, None] * N + n[None, :], y, m[:, None] < M)
+
+
+@triton.jit
 def _gemm_kernel(
     a_ptr, w_ptr, scale_ptr, c_ptr, M, N, K,
     stride_am, stride_ak, stride_wn, stride_wk, stride_cm, stride_cn, k_len, stride_cs,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    SPLIT: tl.constexpr, IEEE: tl.constexpr, compute_type: tl.constexpr,
+    SPLIT: tl.constexpr, IEEE: tl.constexpr, compute_type: tl.constexpr, FULL_K: tl.constexpr,
+    COLUMN_FIRST: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    # For large projections adjacent blocks share a band of activations.
+    pid_m = tl.program_id(1 if COLUMN_FIRST else 0)
+    pid_n = tl.program_id(0 if COLUMN_FIRST else 1)
     pid_k = tl.program_id(2) if SPLIT else 0
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -631,8 +682,9 @@ def _gemm_kernel(
     k_stop = k_end if SPLIT else tl.cdiv(K, BLOCK_K)
     for k in range(k_start, k_stop, BLOCK_K if SPLIT else 1):
         k_rem = k_end - k if SPLIT else K - k * BLOCK_K
-        a = tl.load(a_ptrs, mask=m_mask[:, None] & (offs_k[None, :] < k_rem), other=0.0)
-        w_mask = n_mask[:, None] & (offs_k[None, :] < k_rem)
+        live_k = True if FULL_K else offs_k[None, :] < k_rem
+        a = tl.load(a_ptrs, mask=m_mask[:, None] & live_k, other=0.0)
+        w_mask = n_mask[:, None] & live_k
         if e4m3_native_cx():
             w = tl.load(w_ptrs, mask=w_mask, other=0.0).to(a.dtype)
         else:
@@ -657,15 +709,24 @@ def _sm_count(device: int) -> int:
 
 
 def _gemm(a: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor,
-          out_dtype: torch.dtype, *, decode: bool = False, ieee: bool = False) -> torch.Tensor:
+          out_dtype: torch.dtype, *, decode: bool = False, ieee: bool = False, silu_prefix: int = 0) -> torch.Tensor:
     """W8A16 GEMM; the decode candidate splits K toward two programs per SM.
-    Prefill and the original startup candidate keep their tiling and accumulation order."""
+    Unsplit projections accumulate in K order."""
     M, K = a.shape
     N = weight.shape[0]
     compute = out_dtype if out_dtype in _TL_DTYPE else torch.bfloat16
-    if decode and M <= 128:
+    short_k = K <= 640
+    long_prompt = not decode and M >= 256 and a.dtype == compute == torch.bfloat16 and weight.dtype == FP8
+    if decode and (M <= 128 or (M <= 192 and (N <= 2048 or not short_k)
+                                and a.dtype == torch.bfloat16 and weight.dtype == FP8)):
         BLOCK_M, BLOCK_N = (16 if M <= 16 else 32), (32 if M <= 24 else 64)
-        BLOCK_K, warps = (64 if K <= 640 else 128), 4
+        BLOCK_K, warps = (64 if short_k else 128), 4
+    elif long_prompt:
+        # A wide tile assigns each warp a column range for all 64 tokens.
+        BLOCK_M, BLOCK_N, BLOCK_K, warps = 64, (64 if N < 512 else 128), 32, 4
+        # A narrow output with few prompt rows would leave most SMs idle.
+        if N < 512 and M <= 1024:
+            BLOCK_N = 32
     else:
         BLOCK_M, BLOCK_N, BLOCK_K = (64 if M >= 64 else 32), 128, 64
         warps = 8 if M >= 64 else 4
@@ -674,22 +735,43 @@ def _gemm(a: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor,
         tiles = triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N)
         split = triton.cdiv(2 * _sm_count(a.device.index), tiles)
         split = min(1 << (split.bit_length() - 1), triton.cdiv(K, BLOCK_K))
+    if (decode and 2 <= M <= _GEMV_ROWS and K >= 256 and split in (2, 4, 8)
+            and K % (BLOCK_K * split) == 0 and N % 16 == 0
+            and a.dtype == compute == torch.bfloat16 and weight.dtype == FP8
+            and a.stride(1) == 1 and weight.is_contiguous() and weight_scale.is_contiguous()):
+        out = a.new_empty((M, N))
+        _window_gemm[(N // 16,)](
+            a, weight, weight_scale, out, M, N, K, a.stride(0), K // split, split, num_warps=split, num_stages=3,
+        )
+        return out
     k_len = triton.cdiv(triton.cdiv(K, BLOCK_K), split) * BLOCK_K
     split = triton.cdiv(K, k_len)
+    by_row = 2 <= M <= _GEMV_ROWS and split >= 16 and a.dtype == compute == torch.bfloat16
+    # Keep the original K slices. A narrow tail tile needs no dummy output channels.
+    compact = by_row and k_len >= 256 and K % k_len == 0 and N % 32 == 16
+    if compact:
+        BLOCK_N, BLOCK_K, warps = 16, 64, 1
     out = torch.empty((M, N), dtype=compute, device=a.device)
     c = out if split == 1 else torch.empty((split, M, N), dtype=torch.float32, device=a.device)
-    _gemm_kernel[(triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N), split)](
+    grid = triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N)
+    if long_prompt:
+        grid = grid[::-1]
+    _gemm_kernel[(*grid, split)](
         a, weight, weight_scale, c, M, N, K,
         a.stride(0), a.stride(1), weight.stride(0), weight.stride(1),
         c.stride(-2), c.stride(-1), k_len, c.stride(0) if split > 1 else 0,
         BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, SPLIT=split > 1,
-        IEEE=ieee,
+        IEEE=ieee, FULL_K=compact or (long_prompt and K % BLOCK_K == 0), COLUMN_FIRST=long_prompt,
         compute_type=_TL_DTYPE[compute], num_warps=warps, num_stages=3,
     )
     if split > 1:
-        _splitk_reduce_kernel[(triton.cdiv(M * N, 256),)](
+        # A wide tile leaves only a few blocks to read all 16 or 32 partial sums.
+        block = 32 if by_row else 256
+        grid = (triton.cdiv(N, block), M) if by_row else (triton.cdiv(M * N, block),)
+        _splitk_reduce_kernel[grid](
             c, weight_scale, out, N, M * N, split, c.stride(0),
-            BLOCK=256, OUT=_TL_DTYPE[compute], num_warps=2,
+            BLOCK=block, OUT=_TL_DTYPE[compute], BY_ROW=by_row, SILU_PREFIX=silu_prefix,
+            num_warps=1 if by_row else 2,
         )
     return out
 
@@ -896,7 +978,7 @@ class Fp8KernelUser:
             # GEMM rows/strides are runtime values: 1, aligned and unaligned rows within
             # each tile family suffice.
             prefill = not decode or (*key[:4], False, *key[5:]) not in self._layouts
-            representatives = {m for m in (1, 2, 16, 64, 65) if m <= prefill_rows} if prefill else set()
+            representatives = {m for m in (1, 2, 16, 64, 65, 256, 257) if m <= prefill_rows} if prefill else set()
             prefill_at = representatives | ({
                 m for m, path in _GEMV_PREFILL_PATH.get(shape, {}).items()
                 if m <= max(prefill_rows, seen) and path in ("cuda", "triton")} if prefill else set())
@@ -926,6 +1008,30 @@ class Fp8KernelUser:
 # ======================================================================================
 # BaseOP linear layers (TP=1, replicated). Buffers: fp8 ``weight`` + fp32 ``weight_scale``.
 # ======================================================================================
+def _measured_split(shape, m, stride):
+    # An unseen stride must still reach the ordinary picker.
+    if _GEMV_PATH.get(shape, {}).get(m) != "gemm_splitk":
+        return False
+    coverage = _GEMV_COVERAGE.get(shape, {}).get(m)
+    if coverage is not None:
+        if (stride if m > 1 else shape[1]) not in coverage:
+            return False
+        # The fused gate bypasses the ordinary projection's reuse accounting.
+        _GEMV_REUSED.add((shape, m))
+    return True
+
+
+def fp8_mix_pair(rn, down, down_scale, up, up_scale):
+    """Project 8192 normalized features into 256 gates and four injection logits, then mix."""
+    from .hc import fp8_gate_mix
+
+    # The 272-column grid has nine tiles. Only 16+ slices use a separate reduction.
+    activate = triton.cdiv(2 * _sm_count(rn.device.index), 9) >= 16
+    d = _gemm(rn, down, down_scale, torch.bfloat16, decode=True, silu_prefix=256 if activate else 0)
+    mixed = fp8_gate_mix(rn, d[:, :256], up, up_scale, activated=activate)
+    return mixed, d[:, 256:260]
+
+
 class Fp8PerTensorLinear(BaseOP, Fp8KernelUser):
     """Replicated per-tensor-FP8 linear: fp8-e4m3 ``weight`` ``[out, in]`` + per-row fp32
     ``weight_scale`` ``[out]`` (a genuine per-tensor weight stores the same scalar in every
@@ -969,6 +1075,26 @@ class Fp8PerTensorLinear(BaseOP, Fp8KernelUser):
             x, self.weight, self.weight_scale, self.bias,
             self.input_scale, self._uniform_scale, scale_segments=self._scale_segments,
         )
+
+    def _gate_ready(self, rn, stride, dtype):
+        return (not _RECORDING and not _USE_REF and self.input_scale is None and self.bias is None
+                and self.weight.shape == (8192, 256) and rn.is_contiguous() and rn.dtype == torch.bfloat16
+                and _serving_decode() and e4m3_native()
+                and _measured_split((8192, 256, "silu", str(dtype)), len(rn), stride))
+
+    def try_gate_mix(self, rn: torch.Tensor, lora: torch.Tensor) -> torch.Tensor | None:
+        from .hc import fp8_gate_mix
+
+        if lora.stride(1) != 1 or not self._gate_ready(rn, lora.stride(0), lora.dtype):
+            return None
+        return fp8_gate_mix(rn, lora, self.weight, self.weight_scale)
+
+    def try_mix_pair(self, rn, down):
+        if (type(down) is not Fp8PerTensorLinear or down.weight.shape != (272, 8192)
+                or down.bias is not None or down.input_scale is not None or not self._gate_ready(rn, 272, rn.dtype)
+                or not _measured_split((272, 8192, None, str(rn.dtype)), len(rn), 8192)):
+            return None
+        return fp8_mix_pair(rn, down.weight, down.weight_scale, self.weight, self.weight_scale)
 
     def forward_activated(self, x: torch.Tensor, act: str, scale: float = 1.0) -> torch.Tensor:
         """``forward(apply_activation(x, act, scale))`` with the activation folded into the

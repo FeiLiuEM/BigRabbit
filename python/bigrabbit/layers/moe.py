@@ -256,11 +256,18 @@ class OffloadMoELayer(MoELayer):
         if ctx.batch.uses_extend_path and not ctx.batch.is_speculative_verify:
             out = self._prefill_routed(hidden_states, topk_weights, topk_ids)
         else:
+            # External routers may not have masked the padding rows.
+            mask_padded_routes(topk_weights, topk_ids, padded_rows(ctx.batch))
             out = self._decode_routed(hidden_states, topk_weights, topk_ids)
         return self._maybe_all_reduce(out, reduce)
 
     def decode_forward(self, hidden_states, router_logits=None):
-        return self._decode_routed(hidden_states, *self.route(hidden_states, router_logits))
+        weights, ids = self.route(hidden_states, router_logits)
+        if (padded_rows(get_global_ctx().batch) is not None
+                and (self.offload_cache.decode_target != "gpu"
+                     or not self.expert_method.ignores_empty_weights)):
+            weights.masked_fill_(ids < 0, 0)
+        return self._decode_routed(hidden_states, weights, ids)
 
     def prefill_forward(self, hidden_states, router_logits=None):
         return self._prefill_routed(hidden_states, *self.route(hidden_states, router_logits))
@@ -291,10 +298,6 @@ class OffloadMoELayer(MoELayer):
         ids), so no ``ensure_experts``/``copy_missing`` here."""
         cache = self.offload_cache
         assert cache is not None
-        # Graph padding rows must fetch no expert whichever router chose them (some pick
-        # their own top-k); route() masks as well for the resident layers that skip this.
-        topk_weights, topk_ids = mask_padded_routes(
-            topk_weights, topk_ids, padded_rows(get_global_ctx().batch))
         if cache.has_resident_prefill_layer(self.layer_id):
             # Requests generating inside a wave decode here, on the wave's resident experts.
             cache.count_decode_routes(
@@ -324,8 +327,18 @@ class OffloadMoELayer(MoELayer):
             cache.ensure_decode_experts(
                 self.layer_id, topk_ids, record_use=batch.draft_experts is None
             )
-        cache.copy_missing()
-        out = self._expert_gemm(
+        fill = None
+        if (hidden_states.is_cuda and cache.decode_target == "gpu"
+                and topk_ids.numel() in self.expert_method.copy_overlap_routes
+                and (stream := cache.prefill_copy_stream) is not None):
+            stream.wait_stream(torch.cuda.current_stream(hidden_states.device))
+            with torch.cuda.stream(stream):
+                cache.copy_missing()
+            fill = (stream, cache.src_indices, cache.num_indices, cache.pool_state(self.layer_id)[0],
+                    self.layer_id * cache.num_experts, cache.num_experts)
+        else:
+            cache.copy_missing()
+        return self._expert_gemm(
             cache,
             hidden_states,
             topk_weights,
@@ -333,12 +346,8 @@ class OffloadMoELayer(MoELayer):
             views=cache.bank_views(self.layer_id),
             n=None,
             alphas=cache.alphas_for_slots(self.layer_id),
-            is_prefill=False,
+            is_prefill=False, fill=fill,
         )
-
-        if cache.decode_target == "hybrid":
-            out = out.to(torch.promote_types(out.dtype, cache.cpu_executor.output_dtype))
-        return out
 
     def _decode_hybrid(
         self,
@@ -413,7 +422,7 @@ class OffloadMoELayer(MoELayer):
         if _HYBRID_OVERLAP and kernel_submit is not None:
             return executor.decode_sync(pending, add_to=gpu_routed, wait=wait)
         cpu_routed = cpu_routed_early if not _HYBRID_OVERLAP else executor.decode_sync(pending)
-        return gpu_routed + cpu_routed
+        return gpu_routed.add_(cpu_routed)
 
     def _prefill_routed(
         self,
@@ -480,7 +489,7 @@ class OffloadMoELayer(MoELayer):
         if streaming:
             cache.release_prefill_layer(self.layer_id)
         if split is not None:
-            out = out + cache.cpu_executor.decode_sync(pending)[: out.shape[0]]
+            out.add_(cache.cpu_executor.decode_sync(pending)[: out.shape[0]])
         return out
 
     def short_prefill_rows(self) -> float:
@@ -511,6 +520,7 @@ class OffloadMoELayer(MoELayer):
         alphas: tuple[torch.Tensor, torch.Tensor] | None,
         is_prefill: bool,
         expert_map: torch.Tensor | None = None,
+        fill=None,
     ) -> torch.Tensor:
         """Run the bound expert method over the bank ``views`` the movement step
         produced (registration order); ``topk_ids`` index their rows, or are logical
@@ -520,9 +530,10 @@ class OffloadMoELayer(MoELayer):
         banks = dict(zip(cache.bank_schema, views))
         if alphas is not None:
             banks["gate_up_alpha"], banks["down_alpha"] = alphas
+        workspace = None if is_prefill else self.expert_workspace
         return self.expert_method.run(
             hidden_states, topk_ids, topk_weights, banks, cache.shared,
-            workspace=None if is_prefill else self.expert_workspace,
+            workspace={**(workspace or {}), "fill": fill} if fill else workspace,
             prefill=is_prefill, sort_rows=n, expert_map=expert_map,
         )
 

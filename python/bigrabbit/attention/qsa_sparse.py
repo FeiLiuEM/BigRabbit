@@ -4,8 +4,8 @@ Serves ``AttnType.QSA`` over ``kvcache/qsa_pool.py``: paged GQA K/V for the QSA 
 compressed index-key slab holding one key per ``index_ratio`` tokens. The raw index keys of a
 request's open group live on its linear-state slot (``qsa_pending``), so pause, restore and
 prefix snapshots carry them with the GDN state. The GDN layers never reach this backend and
-the model has no dense attention layer, so :meth:`forward` is not served -- the only entry
-point is :meth:`qsa_forward` (``models/qwen4_exp/attention.py``).
+the model has no dense attention layer. Decode and verify overlap steps 2–5 with QKV projection
+and storage in :meth:`qsa_preselect`; :meth:`qsa_forward` runs the same operations serially.
 
 One QSA layer's forward, ragged over ``[T, ...]`` metadata:
 
@@ -61,9 +61,9 @@ def _query_slices(start: int, stop: int, capacity: int, interleave: bool):
 
 
 class QSASparseAttnBackend(GroupedIndexBackend):
-    def __init__(self, config: ModelConfig) -> None:
-        from bigrabbit.kvcache.qsa_pool import QSAKVCache
+    verify_graphs_by_rows = True
 
+    def __init__(self, config: ModelConfig) -> None:
         group = [g for g in config.attention_groups if getattr(g, "index_ratio", 1) > 1]
         assert len(group) == 1, f"expected one QSA attention group, got {len(group)}"
         self.head_dim = config.head_dim
@@ -71,9 +71,6 @@ class QSASparseAttnBackend(GroupedIndexBackend):
         self.token_topk = group[0].index_topk
         self.pending_state = QSA_PENDING_STATE
         self.kvcache = get_global_ctx().kv_cache
-        assert isinstance(self.kvcache, QSAKVCache), (
-            f"qsa_sparse backend needs a QSA pool, got {type(self.kvcache).__name__}"
-        )
         self.device = self.kvcache.device
         self.dtype = self.kvcache.index_dtype
         self.index_head_dim = self.kvcache.index_head_dim
@@ -94,6 +91,7 @@ class QSASparseAttnBackend(GroupedIndexBackend):
         self._pending_states = {lid: QSA_PENDING_STATE if lid < config.num_layers
                                 else MTP_PENDING_STATE for lid in group[0].layer_ids}
         self.rotary_config = group[0].rotary_config
+        self._selection_stream: torch.cuda.Stream | None = None
         self._index_cos_sin: torch.Tensor | None = None
         self._axes: torch.Tensor | None = None
         self._block_topk_kernel = groups.resolve_block_topk()
@@ -156,16 +154,42 @@ class QSASparseAttnBackend(GroupedIndexBackend):
         layer_id: int,
         batch: Batch,
     ) -> torch.Tensor:
+        md = self._begin_qsa(layer_id, batch)
+        self.write_history(k, v, index, layer_id, batch.out_loc, md)
+        indices = self.select(index, md, layer_id)
+        return self.attend_selected(q, indices, md, layer_id, batch,
+                                    verify=batch.is_speculative_verify, reqs=batch.reqs)
+
+    def _begin_qsa(self, layer_id: int, batch: Batch) -> QSASparseMetadata:
         md = groups.begin_layer(batch, self._pending(layer_id))
         if self.kvcache.rope_positions is not None and self._idx_slot[layer_id] == 0:
             axes = batch.get_attn_positions()
             if axes.ndim == 1:
                 axes = axes.expand(3, -1)
             self.kvcache.rope_positions.index_copy_(0, batch.out_loc.long(), axes.T.int())
-        self.write_history(k, v, index, layer_id, batch.out_loc, md)
-        indices = self.select(index, md, layer_id)
-        return self.attend_selected(q, indices, md, layer_id, batch,
-                                    verify=batch.is_speculative_verify, reqs=batch.reqs)
+        return md
+
+    def qsa_preselect(self, project_index, layer_id: int, batch: Batch):
+        """Schedule the index branch beside QKV and return its attention callback."""
+        main = torch.cuda.current_stream(self.device)
+        if self._selection_stream is None:
+            self._selection_stream = torch.cuda.Stream(device=self.device)
+        side = self._selection_stream
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            index = project_index()
+            md = self._begin_qsa(layer_id, batch)
+            self._update_index_cache(index, md, layer_id, self._idx_slot[layer_id])
+            indices = self.select(index, md, layer_id)
+
+        def attend(q, k, v):
+            # Selection reads the compressed index slab, never the K/V payload.
+            self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
+            main.wait_stream(side)
+            return self.attend_selected(q, indices, md, layer_id, batch,
+                                        verify=batch.is_speculative_verify, reqs=batch.reqs)
+
+        return attend
 
     def keep_start(self, prefill, layer_id: int) -> None:
         """Layer ``layer_id``'s open group into the start captures of ``prefill`` (the
@@ -244,7 +268,7 @@ class QSASparseAttnBackend(GroupedIndexBackend):
         return tuple(b[:rows] if b is not None else None for b in ws)
 
     def _attend_gathered(self, q, indices, md, layer_id, slot, decode, group_mass, row_slots, reqs):
-        from bigrabbit.kernel.triton.qsa import qsa_sparse_paged_attention
+        from bigrabbit.kernel.triton.qsa.attend import qsa_sparse_paged_attention, qsa_target_splits
         from bigrabbit.kernel.triton.qsa.gather import gather_batch_kv
 
         residency = self.kvcache.residency
@@ -259,6 +283,13 @@ class QSASparseAttnBackend(GroupedIndexBackend):
             ranges = self.prefill_history.ranges(reqs)
         if staged is None or self.prefill_history.sparse_rows:
             buffers = self._gather_buffers(tile)
+        k, v = self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id)
+        ks, vs = self.kvcache.k_scale(layer_id), self.kvcache.v_scale(layer_id)
+        table = md.block_table
+        if staged is None and not sparse and group_mass is None and len(q) > tile:
+            # Device-only rows have no gather limit. Retain the last tile's split reduction.
+            if qsa_target_splits(tile, k.shape[2]) == 1:
+                tile *= len(q) // tile
         reads = residency.draft_reads if md.shift else residency.decode_reads
         out = torch.empty_like(q)
         interleave = not decode and md.block_table.shape[0] > 1
@@ -268,6 +299,7 @@ class QSASparseAttnBackend(GroupedIndexBackend):
             requests = md.token_to_req[chunk].contiguous()
             gathered, page_map = staged if staged is not None and not sparse else (None, None)
             sources = None
+            resolved = sparse and decode and not md.shift and len(requests) <= 8
             if sparse:
                 gathered = tuple(b[:len(requests)] if b is not None else None for b in buffers)
                 sources = self._sources[:len(requests)]
@@ -277,14 +309,13 @@ class QSASparseAttnBackend(GroupedIndexBackend):
                     gather_batch_kv(
                         indices[chunk], md.block_table, requests, md.cu_seqlens if decode else None,
                         residency.addresses, gathered, row_offset=chunk.start, layer=slot,
-                        layers=len(self._idx_slot), page_size=self.page_size, sources=sources,
+                        layers=len(self._idx_slot), page_size=self.page_size, sources=sources, resolved=resolved,
                         counter=residency.read_bytes, owners=self._owners, staged=staged,
                         overlap=reads if decode else residency.prefill_reads)
             qsa_sparse_paged_attention(
-                q[chunk], self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id),
-                indices[chunk], md.block_table, requests, out[chunk],
-                self.kvcache.k_scale(layer_id), self.kvcache.v_scale(layer_id),
+                q[chunk], k, v, indices[chunk], table, requests, out[chunk], ks, vs,
                 gathered=gathered, resident=residency.gpu_flags, gather_indices=sources, staged_pages=page_map,
+                resolved=resolved,
                 group_mass=(group_mass[chunk] if group_mass is not None and row_slots is None else group_mass),
                 row_slots=row_slots[chunk].contiguous() if row_slots is not None else None)
         return out

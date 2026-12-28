@@ -52,6 +52,8 @@ def _dsv4_adjust_cfg(**over):
         attention_backend = "dsv4_sparse"
         moe_cpu_layers = None
         nvfp4_backend = "auto"
+        stream_layers = 0
+        dense_split = (0, 0)
 
         @property
         def model_config(self):
@@ -242,6 +244,8 @@ def _generic_rotary_cfg(max_position, override):
         attention_backend = "triton"
         nvfp4_backend = "auto"
         max_seq_len_override = None
+        stream_layers = 0
+        dense_split = (0, 0)
 
         @property
         def model_config(self):

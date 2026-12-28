@@ -185,6 +185,8 @@ class OffloadMoeCache:
     model_layers: int
     cache_policy: str = "lrfu"
     prefill_overlap: bool = False
+    loan_kind = "expert"
+    lend_at_idle = False  # decode fills the slots
     # Wave batching requests this many consecutive expert layers per resident group.
     # All prefill and decode routes share one canonical slot pool; an admitted
     # group pins its full G*E working set in that pool across tiles, reuses
@@ -259,6 +261,7 @@ class OffloadMoeCache:
         # num_experts floor + nvfp4_marlin slot cap, shared with the runtime-rebuild path.
         self.validate_rebuild(self.cache_size)
         assert self.prefill_group_size >= 0, "prefill_group_size must be >= 0"
+        self._requested_overlap = self.prefill_overlap
         assert not self.prefill_overlap or self.cache_size >= self.required_slots, (
             "Prefill overlap does not fit its expert working set: "
             f"cache_size={self.cache_size}, required_slots={self.required_slots}"
@@ -438,7 +441,13 @@ class OffloadMoeCache:
 
     @property
     def _pool_floor(self) -> int:
-        return (2 if self.prefill_overlap and not self.prefill_group_size else 1) * self.num_experts
+        return self._floor_for_overlap(self.prefill_overlap)
+
+    def _floor_for_overlap(self, overlap: bool) -> int:
+        return (2 if overlap and not self.prefill_group_size else 1) * self.num_experts
+
+    def _overlap_for_size(self, slots: int) -> bool:
+        return self._requested_overlap and slots >= self.num_pools * self._floor_for_overlap(True)
 
     @property
     def owned_slots(self) -> int:
@@ -554,7 +563,7 @@ class OffloadMoeCache:
         # Independent replay timers cannot make a joint decision across TP ranks.
         if (self._pool_costs is None or self.cache_policy != "lrfu"
                 or not hasattr(self.cpu_executor, "output_dtype")
-                or ranks != 1 or batch.size != 1 or batch.draft_experts is not None):
+                or ranks != 1 or batch.draft_experts is not None):
             return None
         gpu = copy(batch)
         gpu.fetch_all_experts = True
@@ -984,12 +993,13 @@ class OffloadMoeCache:
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
             torch.cuda.empty_cache()
-        if self.prefill_overlap and cache_size < self.required_slots:
+        overlap = self._overlap_for_size(cache_size)
+        if self.prefill_overlap and not overlap:
             logger.warning(
                 f"Disabling MoE prefill overlap on rebuild: cache_size {cache_size} "
                 f"< required expert slots {self.required_slots}."
             )
-            self.prefill_overlap = False
+        self.prefill_overlap = overlap
         # 3. Reallocate the slot cache from the retained host sources.
         self._set_pool_sizes()
         first = [self.pool_of_layer.index(p) for p in range(self.num_pools)]
@@ -1576,9 +1586,15 @@ class OffloadMoeCache:
         borrow ranks residents by those counts; drafts pass ``record_use=False``."""
         from bigrabbit.moe.offload_kernels import ensure_experts
 
-        self.count_decode_routes(layer_id, expert_ids, record_use=record_use)
+        if (expert_ids.is_cuda and expert_ids.is_contiguous()
+                and 0 < expert_ids.numel() <= min(64, self.num_experts)):
+            count_use = record_use and self.cache_policy == "lrfu"
+            self._hybrid_round_pending |= count_use
+        else:
+            self.count_decode_routes(layer_id, expert_ids, record_use=record_use)
+            count_use = None
         self._pending_src_layer = layer_id
-        ensure_experts(self, layer_id, expert_ids, layer_distance=True)
+        ensure_experts(self, layer_id, expert_ids, layer_distance=True, count_use=count_use)
 
     def ensure_experts_hybrid(
         self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor,
@@ -1738,10 +1754,11 @@ class OffloadMoeCache:
                 in zip(self.slot_units, self._owned, self._usable) if usable > owned}
 
     def slots_bytes(self, slots: int) -> int:
-        """Bytes ``slots`` slots take, split over the pools as this cache splits them."""
+        """Price the target split, including any change in prefill overlap on resize."""
         from bigrabbit.engine.cache_budget import expert_cache_bytes
 
-        return expert_cache_bytes(self.bank_sources, self.pool_of_layer, self._pool_floor)(slots)
+        floor = self._floor_for_overlap(self._overlap_for_size(slots))
+        return expert_cache_bytes(self.bank_sources, self.pool_of_layer, floor)(slots)
 
     def available_loan_slots(self, keep_bytes: int = 0, *, limit: int | None = None) -> int:
         """Expert slots that fit after retaining the requests' near-term growth room."""
@@ -1943,9 +1960,23 @@ class OffloadMoeCache:
                                 self.stat_admitted, self.stat_replaced_recent,
                                 self.stat_missed_again))
         # Offload fetches every miss, before its GEMM.
+        if self.lru_stats.is_cuda:
+            from bigrabbit.moe.offload_kernels import decode_counters
+
+            return decode_counters(self.lru_stats)
         active, misses = self.lru_stats[:, :2].sum(0)
         zero = torch.zeros_like(misses)
         return torch.stack((active, misses, misses, zero, zero, zero))
+
+    @property
+    def slot_bytes(self) -> float:
+        return self.slots_bytes(self.usable_slots) / self.usable_slots
+
+    def loan_status(self) -> dict:
+        return dict(expert_owned_slots=self.owned_slots, expert_owned_bytes=self.owned_bytes,
+                    expert_lent_slots=self.lent_slots,
+                    expert_lent_bytes=self.resident_bytes - self.owned_bytes,
+                    expert_address_slots=self.cache_size, **self.prefill_status())
 
     def prefill_status(self) -> dict:
         return dict(prefill_reserved_slots=sum(self._prefill_slots),

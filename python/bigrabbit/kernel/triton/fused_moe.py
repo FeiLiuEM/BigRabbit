@@ -109,6 +109,16 @@ def moe_align_block_size_stage4_kernel(
 
 
 @triton.jit
+def moe_sum_reduce8_kernel(input_ptr, output_ptr, hidden_dim: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for i in tl.static_range(8):
+        acc += tl.load(input_ptr + (row * 8 + i) * hidden_dim + col)
+    tl.store(output_ptr + row * hidden_dim + col, acc.to(tl.bfloat16))
+
+
+@triton.jit
 def moe_sum_reduce_kernel(
     input_ptr,
     input_stride_0,

@@ -3,13 +3,10 @@
 import json
 import re
 
+from .tools import JSON_TYPES
 
 _FUNCTION = re.compile(r"\r?\n<function=(.*?)>\r?\n(.*?)</function>\r?\n", re.DOTALL)
 _PARAMETER = re.compile(r"(?<=\n)<parameter=(.*?)>\r?\n(.*?)\r?\n</parameter>", re.DOTALL)
-_JSON_TYPES = {
-    str: "string", bool: "boolean", int: "integer", float: "number",
-    list: "array", dict: "object", type(None): "null",
-}
 
 
 def _schema_type(schema):
@@ -29,7 +26,7 @@ def _schema_type(schema):
     if "items" in schema:
         return "array"
     if isinstance(schema.get("enum"), list):
-        kinds = {_JSON_TYPES[type(value)] for value in schema["enum"] if value is not None}
+        kinds = {JSON_TYPES[type(value)] for value in schema["enum"] if value is not None}
         if not kinds:
             return "null"
         if kinds <= {"integer", "number"}:
@@ -47,7 +44,7 @@ def _argument(raw, schema):
         value = json.loads(raw)
     except ValueError:
         return raw
-    actual = _JSON_TYPES[type(value)]
+    actual = JSON_TYPES[type(value)]
     if kind is None or kind == actual or (kind == "number" and actual == "integer"):
         return value
     if kind == "integer" and actual == "number" and value.is_integer():

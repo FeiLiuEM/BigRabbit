@@ -24,11 +24,22 @@
 
 ## 支持的模型
 
-| 模型 | 权重格式 |
-|:---|:---|
-| <img src="assets/readme/model-qwen.png" width="26" align="center" alt=""> **[Qwen4-35B-A3B](docs/zh-CN/models.md#qwen4-35b-a3b)** | BF16 · FP8 · NVFP4 · Unsloth GGUF |
-| <img src="assets/readme/model-qwen.png" width="26" align="center" alt=""> **[Qwen3.8-Flash-Next](docs/zh-CN/models.md#完整的-hugging-face-检查点)** | [bigrabbit-2bit](https://huggingface.co/Samfisheryu/Qwen3.8-flash-next-nowag-2bit) · NVFP4 · Unsloth GGUF |
-| <img src="assets/readme/model-glm.png" width="26" align="center" alt=""> **[GLM-5.3-Flash](docs/zh-CN/models.md#gguf-文件)** | NVFP4 · Unsloth GGUF |
+<table>
+  <tr><th align="left" width="525">语言模型</th><th align="left" width="303">视频生成</th></tr>
+  <tr>
+    <td valign="top">
+      <p><img src="assets/readme/model-qwen.png" width="22" align="center" alt=""> <strong><a href="docs/zh-CN/models.md#qwen4-35b-a3b">Qwen4-35B-A3B</a></strong> <sub>BF16 · FP8 · NVFP4 · Unsloth&nbsp;GGUF</sub></p>
+      <p><img src="assets/readme/model-qwen.png" width="22" align="center" alt=""> <strong><a href="docs/zh-CN/models.md#完整的-hugging-face-检查点">Qwen3.8-Flash-Next</a></strong> <sub><a href="https://huggingface.co/Samfisheryu/Qwen3.8-flash-next-nowag-2bit">bigrabbit-2bit</a> · NVFP4 · Unsloth&nbsp;GGUF</sub></p>
+      <p><img src="assets/readme/model-glm.png" width="22" align="center" alt=""> <strong><a href="docs/zh-CN/models.md#gguf-文件">GLM-5.3-Flash</a></strong> <sub>NVFP4 · Unsloth&nbsp;GGUF</sub></p>
+      <p><img src="assets/readme/model-meta.png" width="22" align="center" alt=""> <strong><a href="docs/zh-CN/models.md#muse-glimmer-15-30b">Muse Glimmer 1.5 30B</a></strong> <sub>BF16 · 官方&nbsp;GGUF</sub></p>
+    </td>
+    <td valign="top">
+      <p><img src="assets/readme/model-wan.png" width="22" align="center" alt=""> <strong><a href="docs/zh-CN/video.md#wan21">Wan2.1</a></strong> <sub>1.3B&nbsp;·&nbsp;14B</sub></p>
+      <p><img src="assets/readme/model-minimax.png" width="22" align="center" alt=""> <strong><a href="docs/zh-CN/video.md#minimax-h3">MiniMax-H3</a></strong> <sub>音画同步</sub></p>
+      <p><strong><a href="docs/zh-CN/video.md">样片与性能&nbsp;→</a></strong></p>
+    </td>
+  </tr>
+</table>
 
 Linux x86-64 · NVIDIA Ampere 及更新架构 · CUDA 13 · [内存与显存需求](docs/zh-CN/gguf-memory.md) · [图片输入](docs/zh-CN/models.md#静态图像)
 
@@ -105,7 +116,16 @@ Linux x86-64 · NVIDIA Ampere 及更新架构 · CUDA 13 · [内存与显存需�
 > 在 DSH Web 里发一条测试消息。收到回复后，保持服务运行，把登录链接发给我。
 > ```
 
-**一键安装** · Linux x86-64 · NVIDIA GPU · Bash / Zsh · [环境要求](docs/zh-CN/install.md#环境要求)
+**Windows 11 一键安装** · NVIDIA 显卡 · PowerShell · [WSL2 教程](docs/zh-CN/windows.md)
+
+```powershell
+Invoke-RestMethod https://raw.githubusercontent.com/ProjectDMX/BigRabbit/main/install-wsl.ps1 | Invoke-Expression
+```
+
+首次安装 WSL 时，按提示完成 Ubuntu 设置，再运行同一条命令。选好模型后，把完整登录链接复制到 Windows 浏览器打开。
+若脚本暂不可用，请按[手动安装步骤](docs/zh-CN/windows.md#手动安装)操作。
+
+**Linux 一键安装** · x86-64 · NVIDIA GPU · Bash / Zsh · [环境要求](docs/zh-CN/install.md#环境要求)
 
 ```bash
 source <(curl -fsSL https://github.com/ProjectDMX/BigRabbit/releases/latest/download/install.sh) --yes

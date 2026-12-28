@@ -109,9 +109,10 @@ class DevicePrefillPlan:
         device = float_workspace.device
         zeros = lambda n: torch.zeros(n, dtype=torch.int32, device=device)
         b = self.batch_size
+        self.query_indptr, self.kv_indptr = zeros(b + 2), zeros(b + 2)
         wrapper = BatchPrefillWithPagedKVCacheWrapper(
             float_workspace, kv_layout="NHD", backend="fa2", use_cuda_graph=True,
-            qo_indptr_buf=zeros(b + 2), paged_kv_indptr_buf=zeros(b + 2),
+            qo_indptr_buf=self.query_indptr, paged_kv_indptr_buf=self.kv_indptr,
             paged_kv_indices_buf=zeros(b * kv_capacity) if indices_buffer is None else indices_buffer,
             paged_kv_last_page_len_buf=zeros(b + 1))
         wrapper._int_workspace_buffer = int_workspace
@@ -143,6 +144,7 @@ class DevicePrefillPlan:
         self.query_tiles = view(info[5], info[0])
         self.output_indptr = view(info[8], b + 2)
         self.owners, self.tiles = self.request_indices.clone(), self.query_tiles.clone()
+        self.private_bytes = native.nbytes + self.owners.nbytes + self.tiles.nbytes
 
     def stage(self, table, rows, firsts, lengths, query_indptr, *, kv_bound, physical_rows,
               history_limit=None, index_mapping=None):

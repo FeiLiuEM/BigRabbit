@@ -13,7 +13,7 @@ from bigrabbit.core import SamplingParams
 from bigrabbit.message import TokenizeMsg
 from bigrabbit.mm.media import image_url
 from bigrabbit.protocol.function_call_parser import ToolCallItem
-from bigrabbit.tokenizer.effort import EFFORT_SCALE, KNOWN_REASONING_EFFORTS, EffortBudget
+from bigrabbit.tokenizer.effort import EFFORT_SCALE, KNOWN_REASONING_EFFORTS
 
 from .control_api import require_instance
 from .api_models import (
@@ -24,6 +24,7 @@ from .api_models import (
 )
 from .request_logger import log_request
 from .request_ring import correlate
+from .segments import check_tool, is_segmented, keep_effort
 from .tool_decisions import ResponseTools
 from .stats import enforced_context
 from .generation import (
@@ -42,6 +43,7 @@ from .generation import (
     ToolCallsDelta,
     ToolCallStart,
     bound_encoder,
+    check_effort_budget,
     default_max_output_tokens,
     generate_events,
     generate_full,
@@ -76,15 +78,20 @@ def chat_request_to_genspec(
     req: ChatCompletionRequest,
     model_sampling: dict[str, Any],
     default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    segmented: bool = False,
 ) -> GenSpec:
     """OpenAI ChatCompletionRequest -> GenSpec (the OpenAI 'to_sampling_params')."""
     from .model_meta import effort_toggle_kwargs
 
+    if segmented:
+        for tool in req.tools or ():
+            check_tool(tool.type, tool.defer_loading, tool.function.defer_loading)
     ctk = req.chat_template_kwargs
     thinking_type = _thinking_type(req)
     if req.reasoning_effort or thinking_type:
         ctk = effort_toggle_kwargs(req.reasoning_effort, ctk, thinking_type=thinking_type)
-    messages = [m.model_dump(exclude_none=True) for m in req.messages]
+    unread = None if segmented else {"recipient"}
+    messages = [m.model_dump(exclude_none=True, exclude=unread) for m in req.messages]
     for message in messages:
         content = message.get("content")
         if isinstance(content, list):
@@ -102,6 +109,16 @@ def chat_request_to_genspec(
         template_tools=_tools_for_template(req),
         parser_tools=(_all_tool_dicts(req.tools) if _should_parse_tools(req) else None),
         cache_group=req.cache_group,
+    )
+
+
+def _reads_protocol_fields(req: ChatCompletionRequest) -> bool:
+    """Only these fields are handled per protocol; other requests need no tokenizer here."""
+    return (
+        req.reasoning_effort is not None
+        or req.chat_template_kwargs.get("reasoning_effort") is not None
+        or any(m.recipient for m in req.messages)
+        or any(t.defer_loading or t.function.defer_loading for t in req.tools or ())
     )
 
 
@@ -180,10 +197,9 @@ async def handle_chat_completion(
         )
     if (error := _unapplied_error(req)) is not None:
         return error
-    if req.reasoning_effort is not None:
-        budget = (await bound_encoder(state)).effort_budget
-        if (error := _effort_error(req.reasoning_effort, budget)) is not None:
-            return create_error_response(error, param="reasoning_effort")
+    encoder = await bound_encoder(state) if _reads_protocol_fields(req) else None
+    if encoder is not None and (error := _effort_error(req, encoder)) is not None:
+        return create_error_response(error, param="reasoning_effort")
     if isinstance(req.thinking, dict):
         thinking_type = req.thinking.get("type")
         if thinking_type is not None and thinking_type not in ("enabled", "disabled"):
@@ -193,9 +209,11 @@ async def handle_chat_completion(
             )
 
     try:
-        spec = chat_request_to_genspec(req, model_sampling, default_max_output_tokens(state))
+        spec = chat_request_to_genspec(
+            req, model_sampling, default_max_output_tokens(state), is_segmented(encoder))
     except ValueError as exc:
         return create_error_response(str(exc))
+    spec.chat_template_kwargs = keep_effort(encoder, req.reasoning_effort, spec.chat_template_kwargs)
 
     if req.stream:
         # Non-stream requests already surface render failures as a clean 400
@@ -567,18 +585,20 @@ def _resolve_sampling(
     )
 
 
-def _effort_error(effort: Any, budget: EffortBudget | None) -> str | None:
-    """Why a top-level reasoning_effort is invalid, or None. A protocol's declared
-    budget (DeepSeek-V4.1) checks the value as sent. A probed vocabulary takes the
-    wire names with case/whitespace and the "off" disable synonym, because
+def _effort_error(req: ChatCompletionRequest, encoder: Any) -> str | None:
+    """Why the request's reasoning_effort is invalid, or None. A protocol that declares
+    its values (DeepSeek-V4.1's budget) checks the value as sent. A probed vocabulary
+    takes the wire names with case/whitespace and the "off" disable synonym, because
     effort_toggle_kwargs normalizes and honors them downstream."""
-    if budget is not None:
-        try:
-            budget.check(effort)
-        except ValueError as exc:
-            return str(exc)
-        return None
-    if isinstance(effort, str) and effort.strip().lower() in ("", *_ACCEPTED_EFFORTS):
+    effort = req.reasoning_effort
+    try:
+        check_effort_budget(encoder, effort)
+        if encoder.effort_budget is not None:
+            return None  # rendering checks a budget sent as a template kwarg
+        check_effort_budget(encoder, req.chat_template_kwargs.get("reasoning_effort"))
+    except ValueError as exc:
+        return str(exc)
+    if effort is None or isinstance(effort, str) and effort.strip().lower() in ("", *_ACCEPTED_EFFORTS):
         return None
     return f"reasoning_effort must be one of {', '.join(_ACCEPTED_EFFORTS)}; got {effort!r}"
 

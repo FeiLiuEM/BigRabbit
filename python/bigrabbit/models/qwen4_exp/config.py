@@ -5,6 +5,7 @@ from typing import Any, Tuple
 
 import torch
 from bigrabbit.attention.qsa_sparse import MTP_PENDING_STATE, QSA_PENDING_STATE
+from bigrabbit.hub import FLASH_NEXT_DRAFT, QWEN4_DRAFT
 from bigrabbit.models.config import (
     FullAttentionGroupConfig,
     LinearGatedDeltaGroupConfig,
@@ -45,6 +46,8 @@ class Qwen4ExpArgs:
     gdn_out_heads_tiled: bool = False
     ngram_vocab_size_base: int = 20_000_000
     moe_tp_sum_dtype: torch.dtype | None = None
+    # A layer's output for the family's DFlash drafters: the next attention's input, or the mean stream.
+    draft_reads_attention_input: bool = False
 
     @property
     def num_ngram_heads(self) -> int:
@@ -122,6 +125,13 @@ def _layer_types(text: Any) -> list[str]:
         "full_attention" if (i + 1) % interval == 0 else "linear_attention"
         for i in range(int(text.num_hidden_layers))
     ]
+
+
+class Qwen4Config(ModelConfig):
+    @property
+    def default_dflash(self) -> tuple[str, str]:
+        # Match the feature stream the drafter was trained on, across GGUF and HF.
+        return QWEN4_DRAFT if self.qwen4_args.draft_reads_attention_input else FLASH_NEXT_DRAFT
 
 
 def parse_config(hf_config: Any, expert_quant: str | None = None) -> ModelConfig:
@@ -229,9 +239,10 @@ def parse_config(hf_config: Any, expert_quant: str | None = None) -> ModelConfig
         index_head_dim=int(text.indexer_head_dim),
         index_budget=int(text.indexer_budget),
         index_ratio=int(text.indexer_compress_ratio),
+        draft_reads_attention_input=model_type == "qwen4_moe",
     )
 
-    return ModelConfig(
+    return Qwen4Config(
         num_layers=text.num_hidden_layers,
         num_qo_heads=text.num_attention_heads,
         num_kv_heads=num_kv_heads,
@@ -253,7 +264,6 @@ def parse_config(hf_config: Any, expert_quant: str | None = None) -> ModelConfig
         moe_enabled=True,
         use_qk_norm=True,
         model_type=model_type,
-        preferred_kv_placement="overflow" if model_type == "qwen4_moe" else "tiered",
         architectures=getattr(hf_config, "architectures", ["Qwen4ExpForConditionalGeneration"]),
         max_tensor_parallel_size=2,
         attention_groups=groups,

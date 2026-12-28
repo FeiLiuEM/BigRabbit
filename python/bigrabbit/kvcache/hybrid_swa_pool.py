@@ -6,6 +6,7 @@ from typing import Sequence
 import torch
 from bigrabbit.distributed import get_tp_info
 from bigrabbit.models.config import KVCacheGroupSpec
+from bigrabbit.quant.kv import SCALE_DTYPE
 from bigrabbit.utils import div_even
 
 from .base import BaseKVCachePool
@@ -25,12 +26,23 @@ class _KVGroupStorage:
     v_buffer: torch.Tensor
     storage_shape: tuple[int, int, int]
     banks: list | None = None  # shared runtime banks of the buffer
+    scales: torch.Tensor | None = None  # [K|V, layer, page, token, head] of an int8 buffer
+
+    def views(self) -> list[torch.Tensor]:
+        """Per-layer views ``[pages, 2, tokens per page, heads, ...]``, for copying whole pages
+        between tiers."""
+        return [buffer[:, layer].movedim(1, 0) for buffer in (self.buffer, self.scales)
+                if buffer is not None for layer in range(buffer.shape[1])]
+
+    def token_bytes(self) -> int:
+        return sum(view[0].numel() * view.element_size() for view in self.views()) // self.buffer.shape[3]
 
 
 class HybridSWAKVCache(BaseKVCachePool):
     """Full-history KV pages and separately reclaimable sliding-window KV pages."""
 
     shared_runtime = True
+    kv_codecs = ("bf16", "int8")
 
     def __init__(
         self,
@@ -44,6 +56,8 @@ class HybridSWAKVCache(BaseKVCachePool):
         runtime=None,
         window_page_size: int = 1,
         region_prefix: str = "",
+        kv_dtype: str = "bf16",
+        draft_window: KVCacheGroupSpec | None = None,
     ) -> None:
         # A drafter whose layers are all windowed still brings an empty full group.
         specs = {group.name: group for group in groups if group.num_layers > 0 or group.name == "full"}
@@ -53,22 +67,29 @@ class HybridSWAKVCache(BaseKVCachePool):
         self._num_layers = num_layers
         self._device = device
         self._dtype = dtype
+        self._kv_dtype = torch.int8 if kv_dtype == "int8" else dtype
         self._page_size = page_size
         self._window_page_size = window_page_size
         self._region_prefix = region_prefix
         self._specs = specs
+        self._draft_window = draft_window  # a drafter's layers, stored under the same window slots
         self.layers_mapping = self._build_layers_mapping(num_layers, specs)
         self._allocate(num_full_pages, num_swa_tokens, runtime)
 
     @staticmethod
-    def _page_bytes(spec, tp_size, page_size, dtype):
-        heads = div_even(spec.num_kv_heads, tp_size, allow_replicate=True)
-        return 2 * spec.num_layers * heads * spec.head_dim * dtype.itemsize * page_size
+    def _page_banks(spec, tp_size, page_size, dtype) -> list[tuple[int, int]]:
+        """(banks, bytes of one page in each) of K and V, and of their scales in int8."""
+        heads = 2 * spec.num_layers * div_even(spec.num_kv_heads, tp_size, allow_replicate=True)
+        banks = [(1, heads * page_size * spec.head_dim * dtype.itemsize)]
+        if dtype == torch.int8:
+            banks.append((1, heads * page_size * SCALE_DTYPE.itemsize))
+        return banks
 
     @classmethod
     def _group_banks(cls, config, name):
-        return [(1, cls._page_bytes(spec, config.tp_info.size, config.page_size, config.dtype))
-                for spec in config.model_config.kv_cache_group_specs() if spec.name == name]
+        dtype = torch.int8 if getattr(config, "kv_dtype", "bf16") == "int8" else config.dtype
+        return [bank for spec in config.model_config.kv_cache_group_specs() if spec.name == name
+                for bank in cls._page_banks(spec, config.tp_info.size, config.page_size, dtype)]
 
     @classmethod
     def runtime_banks(cls, config):
@@ -98,20 +119,23 @@ class HybridSWAKVCache(BaseKVCachePool):
         if num_swa_tokens is None:
             num_swa_tokens = self._full_num_tokens
             if runtime is not None:
-                window_bytes = self._page_bytes(self._specs["swa"], tp_size, wp, self._dtype)
+                window_bytes = sum(size for _, size in self._page_banks(
+                    self._specs["swa"], tp_size, wp, self._kv_dtype))
                 num_swa_tokens = min(num_swa_tokens, (runtime.capacity_bytes // window_bytes + 1) * wp)
         self._swa_num_tokens = num_swa_tokens
         self.full_kv_pool = self._allocate_group(
-            self._specs["full"], tp_size, num_full_pages, p, self._dtype, self._device, runtime)
+            self._specs["full"], tp_size, num_full_pages, p, self._kv_dtype, self._device, runtime)
         self.swa_kv_pool = self._allocate_group(
-            self._specs["swa"], tp_size, num_swa_tokens // wp, wp, self._dtype, self._device, runtime)
+            self._specs["swa"], tp_size, num_swa_tokens // wp, wp, self._kv_dtype, self._device, runtime)
+        self.draft_window = (self._allocate_group(self._draft_window, 1, num_swa_tokens // wp, wp, self._dtype,
+                                                  self._device, runtime) if self._draft_window is not None else None)
         self._storages = {"full": self.full_kv_pool, "swa": self.swa_kv_pool}
         self.banks = self.page_banks = self.full_kv_pool.banks
         self.slot_units = None
         if runtime is not None:
             from .runtime_pool import Units
 
-            self.slot_units = Units(self.swa_kv_pool.banks)
+            self.slot_units = Units(self.swa_kv_pool.banks + (self.draft_window.banks if self.draft_window else []))
             self.slot_units.pin([0])  # Missing window entries point at the sentinel.
         self._init_swa_paged_state()
 
@@ -127,19 +151,26 @@ class HybridSWAKVCache(BaseKVCachePool):
     ) -> _KVGroupStorage:
         local_kv_heads = div_even(spec.num_kv_heads, tp_size, allow_replicate=True)
         shape = (2, spec.num_layers, outer_size, inner_size, local_kv_heads, spec.head_dim)
-        banks = None
-        if runtime is None or spec.num_layers == 0:
-            buffer = torch.empty(shape, device=device, dtype=dtype)
-        else:
+        banks = []
+
+        def allocate(name, shape, dtype):
+            if runtime is None or spec.num_layers == 0:
+                return torch.empty(shape, device=device, dtype=dtype)
             from .runtime_pool import banked
 
-            buffer, banks = banked(runtime, f"{self._region_prefix}{spec.name}", shape, dtype)
+            view, own = banked(runtime, f"{self._region_prefix}{name}", shape, dtype)
+            banks.extend(own)
+            return view
+
+        buffer = allocate(spec.name, shape, dtype)
         return _KVGroupStorage(
             buffer=buffer,
             k_buffer=buffer[0],
             v_buffer=buffer[1],
             storage_shape=(outer_size * inner_size, local_kv_heads, spec.head_dim),
-            banks=banks or [],
+            scales=(allocate(f"{spec.name}_scale", shape[:-1], SCALE_DTYPE)
+                    if dtype == torch.int8 else None),
+            banks=banks,
         )
 
     @staticmethod
@@ -168,6 +199,12 @@ class HybridSWAKVCache(BaseKVCachePool):
 
     def group_of(self, layer_id: int) -> str:
         return self.layers_mapping[layer_id].group
+
+    def protect_capture(self, tokens: int):
+        mapping = self.full_to_swa_index_mapping[:tokens]
+        saved = mapping.clone()
+        mapping.zero_()
+        return lambda: mapping.copy_(saved)
 
     def translate_loc_from_full_to_swa(self, out_loc: torch.Tensor) -> torch.Tensor:
         # Global-paged SWA: a full slot's swa slot is read from the dense mapping (0 = no live
@@ -279,15 +316,13 @@ class HybridSWAKVCache(BaseKVCachePool):
         self.slot_units.release(slots.numpy())
 
     def paged_views(self) -> list[torch.Tensor]:
-        """Per-layer views ``[pages, 2, page_size, heads, head_dim]`` of the paged KV, for
-        copying whole pages between tiers."""
-        buf = self.full_kv_pool.buffer
-        return [buf[:, layer].movedim(1, 0) for layer in range(buf.shape[1])]
+        return self.full_kv_pool.views()
 
     def window_views(self) -> list[torch.Tensor]:
-        """Per-layer views ``[window pages, 2, tokens per page, heads, head_dim]``."""
-        buf = self.swa_kv_pool.buffer
-        return [buf[:, layer].movedim(1, 0) for layer in range(buf.shape[1])]
+        return self.swa_kv_pool.views() + self.draft_window_views()
+
+    def draft_window_views(self) -> list[torch.Tensor]:
+        return self.draft_window.views() if self.draft_window is not None else []
 
     def window_units(self, full_locs: torch.Tensor) -> torch.Tensor:
         """Window page for each complete page of locations, on the locations' device."""
@@ -309,6 +344,16 @@ class HybridSWAKVCache(BaseKVCachePool):
         ref = self.layers_mapping[index]
         return self._storages[ref.group].v_buffer[ref.index]
 
+    def k_scale(self, layer_id: int) -> torch.Tensor | None:
+        ref = self.layers_mapping[layer_id]
+        scales = self._storages[ref.group].scales
+        return None if scales is None else scales[0, ref.index]
+
+    def v_scale(self, layer_id: int) -> torch.Tensor | None:
+        ref = self.layers_mapping[layer_id]
+        scales = self._storages[ref.group].scales
+        return None if scales is None else scales[1, ref.index]
+
     def store_kv(
         self,
         k: torch.Tensor,
@@ -317,19 +362,19 @@ class HybridSWAKVCache(BaseKVCachePool):
         layer_id: int,
     ) -> None:
         from bigrabbit.kernel import store_cache
+        from bigrabbit.kernel.triton.kv_int8 import store_kv_int8
 
         ref = self.layers_mapping[layer_id]
         storage = self._storages[ref.group]
         indices = out_loc
         if ref.group == "swa":
             indices = self.translate_loc_from_full_to_swa(out_loc)
-        store_cache(
-            k_cache=storage.k_buffer[ref.index].view(storage.storage_shape),
-            v_cache=storage.v_buffer[ref.index].view(storage.storage_shape),
-            indices=indices,
-            k=k,
-            v=v,
-        )
+        k_cache = storage.k_buffer[ref.index].view(storage.storage_shape)
+        v_cache = storage.v_buffer[ref.index].view(storage.storage_shape)
+        if storage.scales is None:
+            return store_cache(k_cache=k_cache, v_cache=v_cache, indices=indices, k=k, v=v)
+        k_scale, v_scale = storage.scales[:, ref.index].flatten(1, 2)
+        store_kv_int8(k, v, indices, k_cache, v_cache, k_scale, v_scale)
 
     @property
     def full_num_tokens(self) -> int:
@@ -358,17 +403,11 @@ class HybridSWAKVCache(BaseKVCachePool):
         """Replace the buffers in place so layer and scheduler references keep working."""
         self._storages.clear()
         self.full_to_swa_index_mapping = None
-        self.full_kv_pool = self.swa_kv_pool = self.slot_units = None
+        self.full_kv_pool = self.swa_kv_pool = self.draft_window = self.slot_units = None
         if self._device.type == "cuda":
             torch.cuda.synchronize(self._device)
             torch.cuda.empty_cache()
         self._allocate(num_full_pages, num_swa_tokens, runtime)
 
     def unit_bytes(self) -> tuple[int, int]:
-        full = self.full_kv_pool.buffer
-        swa = self.swa_kv_pool.buffer
-        full_tokens = int(full.shape[2]) * int(full.shape[3])
-        return (
-            int(full.numel() * full.element_size()) // full_tokens,
-            int(swa.numel() * swa.element_size()) // self._swa_num_tokens,
-        )
+        return self.full_kv_pool.token_bytes(), self.swa_kv_pool.token_bytes()

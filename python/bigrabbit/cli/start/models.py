@@ -16,10 +16,10 @@ from bigrabbit.daemon import client
 from bigrabbit.gpu_select import parse_gpu_spec
 from bigrabbit.hardware import gpu_problem, visible_mask
 from bigrabbit.guards import offers_guard
-from bigrabbit.hub import CHECKPOINT_FILES, pending_bytes
+from bigrabbit.hub import CHECKPOINT_FILES, companion_file, pending_bytes
 from bigrabbit.nvml import read
 
-from .catalog import DEFAULT_MODEL, GIB, VERSIONS, Choice, Version, check_gguf, gguf_files, locate
+from .catalog import DEFAULT_MODEL, DRAFTS, DRAFT_SIZES, GIB, VERSIONS, Choice, Version, check_gguf, gguf_files, locate
 
 
 @cache
@@ -53,9 +53,15 @@ def available(path: Path) -> int:
     return shutil.disk_usage(path).free
 
 
-def _link_shards(folder: Path, parts: list[Path]) -> None:
+def _link_shards(folder: Path, parts: list[Path], draft: tuple[str, str] | None) -> None:
     """Give the GGUF reader adjacent filenames without changing any source directory."""
     links = {Path(p.name): p for p in parts}
+    if draft:
+        file = parts[0].with_name(draft[1])
+        if file.is_file():
+            links[Path(file.name)] = file
+        elif (folder / file.name).is_symlink():
+            (folder / file.name).unlink()  # This local shard set can move between launches.
     for root in dict.fromkeys(d for p in parts for d in (p.parent, p.parent.parent)):
         for pattern in ("*mmproj*.gguf", "MTP/mtp-*.gguf"):
             for companion in root.glob(pattern):
@@ -83,7 +89,7 @@ def _gguf_path(choice: Choice, cache: Path, local_only: bool) -> str:
     if any(p.parent != first.parent for p in parts.values()):
         first = cache / ".bigrabbit" / v.repo / (revision or "local") / v.first
         if not local_only:
-            _link_shards(first.parent, [parts[name] for name in v.files])
+            _link_shards(first.parent, [parts[name] for name in v.files], v.draft)
     try:
         check_gguf(first)
     except FileNotFoundError as exc:
@@ -140,6 +146,10 @@ class Settings:
 
     def serve_args(self) -> list[str]:
         args = []
+        if self.model_dir or "HF_HOME" in os.environ or "HF_HUB_CACHE" in os.environ:
+            args += ["--model-dir", str(self.cache)]
+        if constants.HF_HUB_OFFLINE:
+            args.append("--local-files-only")
         if self.gpu:
             devices = parse_gpu_spec(self.gpu)
             args += ["--gpu", ",".join(devices), "--tp-size", str(len(devices))]
@@ -213,6 +223,39 @@ def _memory_hint(settings: Settings, pending: int | None) -> None:
               "A shorter --context can reduce VRAM use.")
 
 
+def _draft_hint(settings: Settings) -> None:
+    if settings.gpu and len(parse_gpu_spec(settings.gpu)) > 1:
+        return
+    path = settings.local
+    if item := settings.checkpoint:
+        path = path or item.parts.get(item.version.first)
+    source = DRAFTS.get(settings.model) or (path and DRAFTS.get(path.name))
+    if path and not source:
+        from bigrabbit.models.weight import spec_for_model_path
+
+        try:
+            model, _ = spec_for_model_path(str(path))
+        except (OSError, ValueError, KeyError, AttributeError):
+            return  # A preview can precede a complete local checkpoint.
+        source = getattr(model, "default_dflash", None)
+    if not source:
+        return
+    if not path and not item:
+        # A Hub checkpoint outside the picker may carry its own draft in the main snapshot.
+        try:
+            path = settings.model_path(local_only=True)
+        except LocalEntryNotFoundError:
+            pass
+    try:
+        file = companion_file(str(path or settings.model), *source, str(settings.cache), True)
+    except FileNotFoundError:
+        size = DRAFT_SIZES.get(source)
+        action = "unavailable offline" if constants.HF_HUB_OFFLINE else "may download on startup"
+        print(f"DFlash2  {source[1]}  ·  {action}" + (f" (~{size})" if size else ""))
+    else:
+        print(f"DFlash2  {file}  ·  local")
+
+
 def show_plan(settings: Settings, *, reuse: bool = False) -> int | None:
     print(system_info())
     source = f"{settings.model}/{settings.gguf_file}" if settings.gguf_file else settings.model
@@ -225,10 +268,11 @@ def show_plan(settings: Settings, *, reuse: bool = False) -> int | None:
         print("Running model  ·  no download", flush=True)
         return 0
     item = settings.checkpoint
+    _draft_hint(settings)
     if item:
         print(f"Files    ~{item.version.gib:g} GiB on disk  ·  RAM and VRAM use depends on offload and context")
     if settings.local or (item and item.cached):
-        print("Local model  ·  no download")
+        print("Local model  ·  no download for main weights")
         return 0
     print(f"Cache    {settings.cache}  ·  {available(settings.cache) / GIB:.1f} GiB free", flush=True)
     if constants.HF_HUB_OFFLINE:

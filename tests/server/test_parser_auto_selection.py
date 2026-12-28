@@ -20,6 +20,7 @@ from bigrabbit.models.register import _MODEL_REGISTRY
 from bigrabbit.server.args import parse_args
 from bigrabbit.protocol.function_call_parser import FunctionCallParser
 from bigrabbit.server.reasoning_parser import ReasoningParser
+from bigrabbit.tokenizer.tokenize import _ENCODERS
 
 ARCHITECTURES = sorted(_MODEL_REGISTRY)
 
@@ -45,21 +46,33 @@ class _Tokenizer:
     chat_template = None
 
 
-def _inferred(architecture: str) -> tuple[str, str | None]:
-    """(tool_call_parser, reasoning_parser) that `auto` picks for this architecture."""
+def _decodes_replies(architecture: str) -> bool:
+    """Whether the protocol's encoder declares a decoder for the whole reply."""
+    encoder = _ENCODERS[_MODEL_REGISTRY[architecture].protocol.encoder]
+    return getattr(encoder, "response_decoder", None) is not None
+
+
+def _inferred(architecture: str, *flags: str) -> tuple[str, str | None]:
+    """(tool_call_parser, reasoning_parser) for an architecture: `auto` picks what no flag sets."""
     config = _Config({"architectures": [architecture], "torch_dtype": "bfloat16"})
     with patch("bigrabbit.utils.cached_load_hf_config", lambda _path: config), patch(
         "bigrabbit.server.args.load_tokenizer", lambda _path: _Tokenizer()
     ):
-        args, _run_shell = parse_args(["--model", ANON_PATH])
+        args, _run_shell = parse_args(["--model", ANON_PATH, *flags])
     return args.tool_call_parser, args.reasoning_parser
 
 
 @pytest.mark.parametrize("architecture", ARCHITECTURES)
 def test_inferred_parser_names_are_names_the_factories_know(architecture):
-    """A name the cascade invents but no factory can build fails at request time, not at boot."""
+    """A name the cascade invents but no factory can build fails at request time, not at boot.
+
+    A reply decoder turns the names into labels, and a tool parser under a label would take over."""
     tool_call, reasoning = _inferred(architecture)
 
+    if _decodes_replies(architecture):
+        assert tool_call and tool_call not in FunctionCallParser.ToolCallParserEnum, tool_call
+        assert reasoning not in FunctionCallParser.ToolCallParserEnum, reasoning
+        return
     assert tool_call in FunctionCallParser.ToolCallParserEnum, tool_call
     if reasoning is not None:
         assert reasoning in ReasoningParser.ReasoningParserEnum, reasoning
@@ -85,3 +98,15 @@ def test_an_explicit_choice_beats_inference():
         pinned, _ = parse_args(["--model", ANON_PATH, "--reasoning-parser", "qwen3"])
     assert off.reasoning_parser is None
     assert pinned.reasoning_parser == "qwen3"
+
+
+@pytest.mark.parametrize("architecture", [a for a in ARCHITECTURES if _decodes_replies(a)])
+def test_a_reply_decoder_accepts_auto_or_reasoning_off_only(architecture):
+    tool_call, reasoning = _inferred(architecture)
+    auto = ["--tool-call-parser", "auto", "--reasoning-parser", "auto"]
+    assert _inferred(architecture, *auto) == (tool_call, reasoning)
+    assert _inferred(architecture, "--reasoning-parser", "off") == (tool_call, None)
+    for flags in (["--tool-call-parser", "qwen25"], ["--reasoning-parser", "qwen3"]):
+        with pytest.raises(SystemExit) as stopped:
+            _inferred(architecture, *flags)
+        assert stopped.value.code == 2, flags

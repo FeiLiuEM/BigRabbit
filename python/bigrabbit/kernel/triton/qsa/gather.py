@@ -16,7 +16,7 @@ def _locate(indices, tables, requests, addresses, row, columns, index_stride, ta
     physical = tl.load(tables + safe_req * table_stride + page, valid, other=0).to(tl.int64)
     valid &= (physical >= 0) & (physical < n_pages)
     copy = valid & (tl.load(addresses + physical * address_stride + families, valid, other=1) == 0)
-    return physical, tl.maximum(token, 0) % PAGE_SIZE, copy, safe_req
+    return tl.where(valid, physical, -1), tl.maximum(token, 0) % PAGE_SIZE, copy, safe_req
 
 
 @triton.jit(do_not_specialize=["table_width", "n_requests", "n_pages", "families", "row_offset"])
@@ -24,7 +24,7 @@ def _batch_sources(indices, tables, requests, cu_seqlens, addresses, owners, sou
                    counter, packed,
                    index_stride, table_stride, address_stride, table_width, n_requests, n_pages,
                    families, row_offset, WIDTH: tl.constexpr, PAGE_SIZE: tl.constexpr,
-                   CELL_BYTES: tl.constexpr, BLOCK: tl.constexpr):
+                   CELL_BYTES: tl.constexpr, BLOCK: tl.constexpr, RESOLVED: tl.constexpr):
     row = tl.program_id(0)
     columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     own = row * WIDTH + columns
@@ -38,16 +38,19 @@ def _batch_sources(indices, tables, requests, cu_seqlens, addresses, owners, sou
             return
     if packed is not None:
         host &= tl.load(packed + physical, host, other=-1) < 0
+    # Nonnegative slots point into scratch. Keep -1 for padding and encode
+    # resident tokens below it, preserving the original logical selection.
+    local = tl.where(physical >= 0, -2 - (physical * PAGE_SIZE + offset), -1) if RESOLVED else own
     count = tl.sum(host.to(tl.int32))
     if count == 0:
-        tl.store(sources + own, own, columns < WIDTH)
+        tl.store(sources + own, local, columns < WIDTH)
         return
     # Elect one scratch slot per physical token. Inactive lanes CAS -1 to -1.
     key = tl.where(host, physical * PAGE_SIZE + offset, columns % PAGE_SIZE)
     empty = tl.full((BLOCK,), -1, tl.int32)
     old = tl.atomic_cas(owners + key, empty, tl.where(host, own, -1), sem="relaxed")
     source = tl.where(host & (old >= 0), old, own)
-    tl.store(sources + own, source, columns < WIDTH)
+    tl.store(sources + own, tl.where(host, source, local), columns < WIDTH)
 
     # A verify window may request a cell repeatedly. Count it once per request
     # before comparing against the union, including only live host selections.
@@ -79,12 +82,15 @@ def _gather(indices, sources, tables, requests, addresses, owners, out_k, out_v,
     row = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * COLS + tl.arange(0, COLS)
     own = row * WIDTH + columns
+    if SHARED:
+        winner = tl.load(sources + own, columns < WIDTH, other=-1) == own
+        if tl.sum(winner.to(tl.int32)) == 0:
+            return
     physical, in_page, copy, _ = _locate(
         indices, tables, requests, addresses, row, columns, index_stride, table_stride,
         address_stride, table_width, n_requests, n_pages, families, WIDTH, PAGE_SIZE)
     if SHARED:
-        source = tl.load(sources + own, columns < WIDTH, other=-1)
-        copy &= source == own
+        copy &= winner
     host = copy
     if packed is not None:
         page = tl.load(packed + physical, copy, other=-1).to(tl.int64)
@@ -152,10 +158,12 @@ def gather_host_kv(indices, tables, requests, addresses, outputs, *, layer, laye
 
 
 def gather_batch_kv(indices, tables, requests, cu_seqlens, addresses, outputs, *, layer, layers,
-                    page_size, counter, overlap, owners, row_offset=0, staged=None, sources=None):
+                    page_size, counter, overlap, owners, row_offset=0, staged=None, sources=None, resolved=False):
     """Read each selected host cell once per layer and query chunk. Prefill has no
     graph padding (cu_seqlens=None) and also counts unshared row demand. A short
-    reader can share a staged prefix while gathering only its private suffix."""
+    reader can share a staged prefix while gathering only its private suffix.
+    With resolved=True, -2-slot identifies a resident physical token and -1 padding."""
+    assert not resolved or staged is None
     import torch
 
     rows, width = indices.shape
@@ -173,7 +181,7 @@ def gather_batch_kv(indices, tables, requests, cu_seqlens, addresses, outputs, *
         counter, staged[1] if staged else None,
         indices.stride(0), tables.stride(0), addresses.stride(1), tables.shape[1], tables.shape[0],
         addresses.shape[1], addresses.shape[0] - 1, row_offset, WIDTH=width, PAGE_SIZE=page_size,
-        CELL_BYTES=cell_bytes, BLOCK=256)
+        CELL_BYTES=cell_bytes, BLOCK=256, RESOLVED=resolved)
     _launch(indices, tables, requests, addresses, outputs, layer, layers, page_size, None,
             sources, owners, staged)
     return sources

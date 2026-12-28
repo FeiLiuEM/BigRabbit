@@ -169,7 +169,7 @@ class Scheduler(SchedulerIOMixin):
         self._refresh_prefill_budget()
 
     def _refresh_prefill_budget(self) -> None:
-        self.prefill_budget, self.image_prefill_limit = self.flow.prefill_limits()
+        self.prefill_budget, self.image_prefill_limit, self.image_limit = self.flow.prefill_limits()
 
     def _begin_turn(self, inflight: bool) -> None:
         busy = inflight or self._queued or self.decode_manager.runnable
@@ -196,15 +196,21 @@ class Scheduler(SchedulerIOMixin):
         try:
             return run()
         except ForwardOOM as exc:
-            failed = exc.rows
+            failed, riders = exc.rows, exc.riders
 
         # Drop the failed call's traceback before giving its arena back.
-        with self.flow.discard(failed, self._inflight):
+        with self.flow.discard(failed, self._inflight, recompute=riders):
             self._process_last_outputs(self._inflight)
             self._inflight.clear()
+        if self.flow.wave is not None:
+            # A failed wave has no final token reply to publish its counters.
+            self.send_result([CacheStatusMsg(scheduling=self._scheduling_status())])
         for req in failed:
-            self.prefill_manager.abort_req(req.uid)
             self.decode_manager.remove_req(req)
+            if req in riders:
+                self.pause_manager.recover_oom(req)
+                continue
+            self.prefill_manager.abort_req(req.uid)
             if self.pause_manager is not None:
                 self.pause_manager.finish(req.uid)
             if not req.aborted:
@@ -221,6 +227,11 @@ class Scheduler(SchedulerIOMixin):
         return data
 
     def _end_turn(self, inflight: list[ForwardData]) -> None:
+        # A launch can finish the current message. Commit it before forcing any tokens.
+        needs_commit = getattr(self.thinking, "needs_commit", None) if inflight else None
+        if needs_commit and any(needs_commit(req) for inputs, _ in inflight for req in inputs.batch.reqs):
+            self._process_last_outputs(inflight)
+            inflight = []
         self._inflight = inflight
         self._advance_pauses()
         self._flush_abort_acks()
@@ -282,6 +293,8 @@ class Scheduler(SchedulerIOMixin):
                 if batch is not None:
                     return self._forward_direct_resident_batch(batch)
                 return self.flow.decode(decode) if decode is not None else []
+            if self.prefill_manager.replaying_oom:
+                decode = None  # a failed replay must not take another rider back to the queue
             pending_rows = sum(p.input_len - (p.chunked_req.cached_len if p.chunked_req else 0)
                                for p in self.prefill_manager.pending_list)
             geometry = executor.geometry(pending_rows, self.prefill_budget, decode, required)
@@ -679,6 +692,14 @@ class Scheduler(SchedulerIOMixin):
             logger.warning_rank0(
                 f"Adjust max_tokens to {max_output_len} for request {msg.uid}."
             )
+        if msg.mm_input is not None:
+            tokens = max(item.num_tokens for item in msg.mm_input.items)
+            limit, side = self.image_limit
+            if tokens > limit:
+                self._fail_request(msg.uid, f"an image takes {tokens} tokens, but this server accepts at most "
+                                   f"{limit} per image, for example {side}x{side} pixels", None,
+                                   code="image_too_large")
+                return
         rows = msg.mm_input.largest_block if msg.mm_input is not None else 0
         if rows > self.image_prefill_limit:
             self._fail_request(msg.uid, f"an image needs {rows} rows in one prefill, "

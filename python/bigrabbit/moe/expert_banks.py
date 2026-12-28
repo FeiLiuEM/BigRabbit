@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import threading
 from functools import partial
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import torch
 
@@ -23,6 +23,7 @@ from bigrabbit.utils import init_logger, mem_available
 
 from .expert_format import _BANK_SCHEMAS
 from .nowag.weights import load_banks as _load_nowag_banks, prepare_brw_banks as _prepare_nowag
+from .nvfp4_backends import check_nvfp4_format, forced_nvfp4_format, grouped_layout
 
 logger = init_logger(__name__)
 
@@ -155,6 +156,18 @@ class _Nvfp4RepackSink:
         return sources, gate_up_alpha, down_alpha
 
 
+def _native_nvfp4(banks: ExpertBanks, model_config, dtype) -> ExpertBanks:
+    # Kernel selection is per run. Keep it out of the checkpoint's encoding metadata.
+    if banks.streamed:
+        return banks
+    requested = getattr(model_config, "nvfp4_backend", None)
+    sources = banks.sources
+    if not grouped_layout(dtype, sources["down_packed"][0], sources["gate_up_global"][0],
+                          sources["down_global"][0]):
+        requested = "triton"
+    return replace(banks, format_state=requested)
+
+
 def _nvfp4_banks(model_path, model_config, device, dtype, dummy, parallel=False, workers=8, chunk=_PARALLEL_CHUNK, decode_target="gpu", layer_sink=None) -> ExpertBanks:
     from bigrabbit.models.weight import load_nvfp4_moe_expert_sources
     from bigrabbit.moe.nvfp4_backends import (
@@ -171,9 +184,12 @@ def _nvfp4_banks(model_path, model_config, device, dtype, dummy, parallel=False,
     # per expert: when converting (layer_sink given), a wrapper sink repacks each layer as
     # it completes and forwards the renamed banks to the outer sink; serving (no sink)
     # repacks the whole materialized bank set in place after load.
-    native = decode_target == "cpu"
+    requested = getattr(model_config, "nvfp4_backend", None)
+    native = decode_target in ("cpu", "hybrid")
     backend = None
-    if not native:
+    if native:
+        check_nvfp4_format(requested, "nvfp4", "CPU expert execution")
+    else:
         from bigrabbit.distributed import try_get_tp_info
         from bigrabbit.models.nvfp4_banks import local_intermediate_range
 
@@ -181,7 +197,7 @@ def _nvfp4_banks(model_path, model_config, device, dtype, dummy, parallel=False,
         start, end = (local_intermediate_range(model_config) if tp is not None
                       else (0, None))
         backend = select_nvfp4_backend(device, getattr(model_config, "moe_intermediate_size", None),
-                                       getattr(model_config, "nvfp4_backend", "auto"),
+                                       requested or "triton",
                                        activation=getattr(model_config, "hidden_act", "silu"),
                                        activation_limit=getattr(model_config, "swiglu_limit", None),
                                        local_intermediate_size=None if end is None else end - start,
@@ -203,20 +219,11 @@ def _nvfp4_banks(model_path, model_config, device, dtype, dummy, parallel=False,
         model_path, model_config, dummy=dummy, parallel=parallel, workers=workers, chunk=chunk,
         layer_sink=sink,
     )
-    # CPU-compute decode (cpu/hybrid) reads the native ModelOpt rows directly (its
-    # dequant-in-GEMV kernel), so keep the native "nvfp4" layout and skip the GPU-tiled
-    # marlin/b12x repacks (which only the GPU W4A16 kernels can read).
-    if decode_target == "cpu":
-        return ExpertBanks("nvfp4", {name: sources[name] for name in _BANK_SCHEMAS["nvfp4"]},
-                           streamed=sink is not None)
-    # Pick the expert-GEMM backend by compute capability (and MoE width: auto keeps
-    # small-I MoE on the Triton M=1 GEMV, which beats b12x's tensor cores at single-stream
-    # decode) and repack the banks (in place; the tiled blocks are byte-identical per
-    # expert) into that backend's layout. One layout per process: prefill and decode read it.
+    if native:
+        banks = ExpertBanks("nvfp4", {name: sources[name] for name in _BANK_SCHEMAS["nvfp4"]},
+                            streamed=sink is not None)
+        return _native_nvfp4(banks, model_config, dtype)
     logger.info(f"NVFP4 expert backend: {backend}")
-    if backend == "triton":
-        return ExpertBanks("nvfp4", {name: sources[name] for name in _BANK_SCHEMAS["nvfp4"]},
-                           streamed=sink is not None)
     quant_format = f"nvfp4_{backend}"
     if repack_sink is not None:
         # Streamed conversion: each layer was already repacked + written by the wrapper.
@@ -281,8 +288,8 @@ def has_expert_weight_override(quant_format: str) -> bool:
     return quant_format in _WEIGHT_OVERRIDES
 
 
-def cpu_expert_format(model_path: str, model_config) -> str:
-    """The CPU-readable bank format selected by the source component."""
+def cpu_expert_format(model_path: str, model_config, *, for_hybrid: bool = False) -> str:
+    """The bandwidth profile uses the source format. Hybrid must also read the GPU layout."""
     from bigrabbit.checkpoint.brw import brw_quant_format
 
     if model_config.nowag_expert_path is not None:
@@ -291,6 +298,8 @@ def cpu_expert_format(model_path: str, model_config) -> str:
     if stored is not None:
         return stored
     quant = model_config.expert_quant
+    if for_hybrid and quant == "nvfp4":
+        return forced_nvfp4_format(getattr(model_config, "nvfp4_backend", None)) or quant
     if has_expert_weight_override(quant):
         return quant
     model_format = _model_hook(model_config, "expert_bank_format")
@@ -414,7 +423,9 @@ def load_expert_banks(
         return _build_expert_banks(model_path, model_config, device, dtype, dummy,
                                    False, workers, chunk, decode_target, layer_sink)
     if model_path and is_brw_checkpoint(model_path) and not dummy:
-        prepare = _BRW_PREPARE.get(brw_quant_format(model_path))
+        stored = brw_quant_format(model_path)
+        check_nvfp4_format(getattr(model_config, "nvfp4_backend", None), stored, "this BRW checkpoint")
+        prepare = _BRW_PREPARE.get(stored)
         banks = load_brw_banks(
             model_path, num_layers=model_config.num_moe_layers, workers=workers, chunk=chunk,
             prepare=partial(prepare, model_config=model_config) if prepare is not None else None,
@@ -422,6 +433,8 @@ def load_expert_banks(
         )
         if banks is not None:
             logger.info_rank0(f"expert banks: BRW fast path (BRW checkpoint {model_path})")
+            if banks.quant_format == "nvfp4":
+                return _native_nvfp4(banks, model_config, dtype)
             return banks
 
     auto = parallel is None

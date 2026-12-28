@@ -21,6 +21,7 @@ PYTHONPATH=python python -m pytest tests/integration/safety
 
 | Where to look | What to run |
 | --- | --- |
+| [Video](video/) | `br video` arguments and the video extra install hint |
 | [Engine](engine/), [scheduler](scheduler/), [weight streaming](weight_streaming/) | Execution, batching, admission and offloading |
 | [KV cache](kvcache/), [experts](moe/), [kernels](kernels/) | Memory management, routing, quantization and native operations |
 | [Server](server/), [daemon](daemon/), [tokenizers](tokenizer/) | Protocols, lifecycle, templates and responses |
@@ -28,6 +29,18 @@ PYTHONPATH=python python -m pytest tests/integration/safety
 | [Integration](integration/README.md) | Explicit component, model, HTTP and Safety suites |
 | [Release checks](release/README.md) | Checkpoint contents, model loading, monitoring and throughput |
 | [Benchmarks](../benchmarks/README.md) | Standalone tools for measuring performance and comparing implementations |
+
+## Video studio playback
+
+The optional browser test drives the studio through the video API using a CPU
+renderer and a short playable clip. It needs Chromium and the video dependencies,
+and runs without a GPU or model weights.
+
+```bash
+uv pip install -e ".[dev,video]" playwright
+python -m playwright install chromium
+python -m pytest tests/video/test_video_studio.py
+```
 
 ## Running with local weights
 

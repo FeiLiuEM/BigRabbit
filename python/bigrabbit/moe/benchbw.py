@@ -43,6 +43,7 @@ import socket
 import statistics
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -685,6 +686,41 @@ def measure_cpu_us(ex, layer: int) -> list[float]:
     return [fixed] + [(max(t, times[0]) - fixed) / k for t in times]
 
 
+def _run_both(set_ids, run_step, copy, device: torch.device, seconds: float,
+              start: threading.Barrier | None = None) -> tuple[list[float], float, float]:
+    """Loop a CPU step and ``copy`` side by side for ``seconds``: the µs of each CPU step, the
+    seconds they took together, and the copies per second."""
+    start = start or threading.Barrier(2)
+    stop = threading.Event()
+    samples: list[float] = []
+    cpu_s = 0.0
+
+    def cpu_side() -> None:
+        nonlocal cpu_s
+        start.wait()
+        t0 = time.perf_counter()
+        while not stop.is_set():
+            set_ids(8 + len(samples))
+            begin = time.perf_counter_ns()
+            run_step()
+            samples.append((time.perf_counter_ns() - begin) / 1000)
+        cpu_s = time.perf_counter() - t0
+
+    worker = threading.Thread(target=cpu_side)
+    worker.start()
+    start.wait()
+    t0 = time.perf_counter()
+    copies = 0
+    while time.perf_counter() - t0 < seconds:
+        copy()
+        torch.cuda.synchronize(device)
+        copies += 1
+    copies_per_s = copies / (time.perf_counter() - t0)
+    stop.set()
+    worker.join()
+    return samples, cpu_s, copies_per_s
+
+
 def measure_overlap_bw(fmt: str, wl: Workload, device: torch.device,
                        num_threads: int = 0, seconds: float = 2.0,
                        start: threading.Barrier | None = None) -> dict:
@@ -721,38 +757,13 @@ def measure_overlap_bw(fmt: str, wl: Workload, device: torch.device,
     fixed["cpu_moe_row_cost"] = [round(t / times[0], 3) for t in times]
     fixed["cpu_moe_gbs"] = round(wl.top_k * eb / times[0] / 1e3, 2)
 
-    start = start or threading.Barrier(2)
-    stop = threading.Event()
-    cpu_out: dict = {}
-
-    def cpu_side() -> None:
-        samples = []
-        start.wait()
-        t0 = time.perf_counter()
-        while not stop.is_set():
-            set_ids(8 + len(samples))
-            begin = time.perf_counter_ns()
-            run_step()
-            samples.append((time.perf_counter_ns() - begin) / 1000)
-        cpu_out["gbs"] = len(samples) * wl.top_k * eb / (time.perf_counter() - t0) / 1e9
-        # Compare CPU work alone on both sides. Python prepares IDs only in this benchmark.
-        cpu_out["share"] = min(1.0, times[0] / statistics.median(samples))
-
-    worker = threading.Thread(target=cpu_side)
-    worker.start()
-    start.wait()
-    t0 = time.perf_counter()
-    copies = 0
-    while time.perf_counter() - t0 < seconds:
-        cache.copy_missing()
-        torch.cuda.synchronize(device)
-        copies += 1
-    pcie_gbs = copies * gather_bytes / (time.perf_counter() - t0) / 1e9
-    stop.set()
-    worker.join()
+    samples, cpu_s, copies_per_s = _run_both(set_ids, run_step, cache.copy_missing, device,
+                                             seconds, start)
     del ex
-    return {"cpu_gbs": cpu_out["gbs"], "pcie_gbs": pcie_gbs,
-            "cpu_contention": cpu_out["share"], **fixed}
+    return {"cpu_gbs": len(samples) * wl.top_k * eb / cpu_s / 1e9,
+            "pcie_gbs": copies_per_s * gather_bytes / 1e9,
+            # Compare CPU work alone on both sides. Python prepares IDs only in this benchmark.
+            "cpu_contention": min(1.0, times[0] / statistics.median(samples)), **fixed}
 
 
 def _fixed_costs_us(ex, wl: Workload, E: int, cache, device: torch.device) -> dict:
@@ -772,6 +783,51 @@ def _fixed_costs_us(ex, wl: Workload, E: int, cache, device: torch.device) -> di
     probes = [ex.benchmark_step(n) for n in (0, 1, wl.top_k)]
     cpu = fit(*(statistics.median(t) for t in _cpu_samples_us(probes, 64)), wl.top_k)
     return {"pcie_fetch_fixed_us": pcie, "cpu_moe_fixed_us": cpu, "fixed_cost_bench": "serial"}
+
+
+# A dense layer's CPU share is one expert that every row picks; this one is 28 MB in 4 bits.
+DENSE_WORKLOAD = Workload("dense", 4096, 4096, 128, 1, ())
+# Memory limits the CPU at the first of these row counts, arithmetic at the last.
+DENSE_ROWS = (1, 8, 16, 24)
+
+
+def measure_dense_speeds(fmt: str, index: int, num_threads: int = 0) -> dict:
+    """GB/s of host weights a dense layer split between PCIe and the CPU gets: ``pcie_gbs``, the
+    copies alone, then per row count in ``rows`` the CPU's ``cpu_gbs`` and the copies'
+    ``copy_gbs`` while both run."""
+    torch.cuda.set_device(index)
+    device, wl = torch.device("cuda", index), DENSE_WORKLOAD
+    eb = _expert_bytes(fmt, wl.hidden, wl.inter)
+    E = _synth_experts(wl.experts, eb)
+    banks = _cpu_moe_bank_sources(fmt, wl.hidden, wl.inter, E)
+    ex = _build_cpu_moe_executor(fmt, wl, banks, num_threads, E, max_tokens=DENSE_ROWS[-1])
+    host = next(iter(banks.sources.values()))
+    slot = torch.empty_like(host, device=device)
+    speeds = {"pcie_gbs": round(measure_pcie_bw(device, iters=5)["h2d_gbs"], 2),
+              "rows": list(DENSE_ROWS), "cpu_gbs": [], "copy_gbs": []}
+    for rows in DENSE_ROWS:
+        samples, _, copies_per_s = _run_both(
+            *ex.benchmark_step(bs=rows), lambda: slot.copy_(host, non_blocking=True), device, 0.5)
+        speeds["cpu_gbs"].append(round(eb / statistics.median(samples) / 1e3, 2))
+        speeds["copy_gbs"].append(round(copies_per_s * host.nbytes / 1e9, 2))
+    return speeds
+
+
+def dense_speeds(quant_format: str, index: int, cpu_pool: dict) -> dict:
+    """``measure_dense_speeds`` on the engine's CPU pool (``{"cpus": [...], "workers":
+    --moe-cpu-threads}``). Not saved: beside other work on the CPU, copying looks faster from half
+    the rows on, and later starts would keep that."""
+    from bigrabbit.moe.bench_profile import bench_format
+
+    fmt, start, torch_threads = bench_format(quant_format), time.perf_counter(), torch.get_num_threads()
+    # a thread of its own keeps this process's affinity unchanged; the executor's pool inherits it
+    with ThreadPoolExecutor(1, initializer=os.sched_setaffinity,
+                            initargs=(0, cpu_pool["cpus"])) as thread:
+        speeds = thread.submit(measure_dense_speeds, fmt, index, cpu_pool["workers"]).result()
+    torch.set_num_threads(torch_threads)  # the bench executor clamps it
+    torch.cuda.empty_cache()
+    logger.info(f"measured {fmt!r} dense weights in {time.perf_counter() - start:.1f} s: {speeds}")
+    return speeds
 
 
 # ================================ orchestration ================================

@@ -59,8 +59,9 @@ def _qsa_mqa_paged_kernel(
     HAS_WEIGHTS: tl.constexpr,
     ROWS: tl.constexpr,
     HAS_BOUNDARIES: tl.constexpr,
+    SINGLE: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0) * (ROWS if SINGLE else 1)
     dims = tl.arange(0, BLOCK_D)
     heads = tl.arange(0, ROWS * MAX_N)
     query_rows = row + heads // MAX_N
@@ -69,14 +70,15 @@ def _qsa_mqa_paged_kernel(
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
     end_row = row + 1
     if HAS_BOUNDARIES:
-        first = tl.maximum(tl.load(cu_seqlens_ptr + safe_request) - row_offset, 0)
         end_row = tl.minimum(tl.load(cu_seqlens_ptr + safe_request + 1) - row_offset, num_rows)
-        if row >= end_row:
-            if tl.program_id(1) == 0:
-                tl.store(visible_blocks_ptr + row, 0)
-            return
-        if (row - first) % ROWS != 0:
-            return
+        if not SINGLE:
+            first = tl.maximum(tl.load(cu_seqlens_ptr + safe_request) - row_offset, 0)
+            if row >= end_row:
+                if tl.program_id(1) == 0:
+                    tl.store(visible_blocks_ptr + row, 0)
+                return
+            if (row - first) % ROWS != 0:
+                return
     rows = row + tl.arange(0, ROWS)
     live_rows = (rows < end_row) & (request >= 0) & (request < num_requests)
     query_position = tl.load(query_positions_ptr + rows, live_rows, other=-1)
@@ -90,14 +92,16 @@ def _qsa_mqa_paged_kernel(
         sequence_length // COMPRESS_RATIO,
     )
     if tl.program_id(1) == 0:
-        tl.store(visible_blocks_ptr + rows, visible, rows < tl.minimum(row + ROWS, end_row))
+        # A single request owns its entire row group, including any zero-length padding.
+        tl.store(visible_blocks_ptr + rows, visible, rows < (num_rows if SINGLE else end_row))
     tile_start = tl.program_id(1) * tiles_per_program
     # Top-k is bounded by visible_blocks, so columns beyond it need no value.
     max_visible = tl.max(visible, 0)
     if tile_start * BLOCK_N >= max_visible:
         return
-    tile_end = tl.minimum(tile_start + tiles_per_program, tl.cdiv(max_visible, BLOCK_N))
-    tile_end = tl.minimum(tile_end, tl.cdiv(num_columns, BLOCK_N))
+    tile_end = tl.cdiv(tl.minimum(max_visible, num_columns), BLOCK_N)
+    if not SINGLE:
+        tile_end = tl.minimum(tile_end, tile_start + tiles_per_program)
 
     # Pad the small head axis to a tensor-core-compatible N dimension.
     query = tl.load(
@@ -117,7 +121,8 @@ def _qsa_mqa_paged_kernel(
             other=0.0,
         )
     column_offsets = tl.arange(0, BLOCK_N)
-    for tile in tl.range(tile_start, tile_end, num_stages=STAGES):
+    step = tl.num_programs(1) if SINGLE else 1
+    for tile in tl.range(tile_start, tile_end, step, num_stages=STAGES):
         columns = tile * BLOCK_N + column_offsets
         live = (columns < max_visible) & (columns < num_columns)
         stored = columns + BLOCK_SHIFT
@@ -170,12 +175,14 @@ def qsa_mqa_paged(
     head_weights: torch.Tensor | None = None,
     cu_seqlens: torch.Tensor | None = None,
     row_offset: int = 0,
+    share_rows: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute QSA scores directly from a paged compressed-key cache: ``logits[t, b] =
     sum_h w[t, h] * relu(q[t, h] . k[b]) / score_scale`` (default ``sqrt(head_dim)``), with
     ``w`` the fp32 ``head_weights [rows, heads]`` or 1 without them. Block ``b``'s key is
     stored at slab block ``b + block_shift``. Optional request row boundaries
-    ``cu_seqlens`` share reads across up to four consecutive query rows;
+    ``cu_seqlens`` share reads across up to four consecutive query rows, always with
+    ``share_rows`` and else where there are more rows than requests;
     ``row_offset`` locates this query chunk within those boundaries."""
 
     if q.ndim != 3 or q.shape[1] <= 0 or q.shape[2] <= 0:
@@ -199,12 +206,17 @@ def qsa_mqa_paged(
         return logits, visible_blocks
     BLOCK_N = 64
     BLOCK_D = max(16, triton.next_power_of_2(q.shape[2]))
-    MAX_N = max(16, triton.next_power_of_2(q.shape[1]))
+    rows = 4 if cu_seqlens is not None and (
+        share_rows or q.shape[0] > sequence_lengths.numel()) else 1
+    # The dot product spans all query rows, so they share the minimum width of 16.
+    MAX_N = max(16 // rows, triton.next_power_of_2(q.shape[1]))
     # Tuned on GB300: larger row batches provide enough parallelism to reuse Q.
     tiles_per_program = 1 if q.shape[0] <= 32 else 8
-    _qsa_mqa_paged_kernel[
-        (q.shape[0], triton.cdiv(columns, BLOCK_N * tiles_per_program))
-    ](
+    single = cu_seqlens is not None and sequence_lengths.numel() == 1 and q.shape[0] <= 8
+    height = triton.cdiv(q.shape[0], rows) if single else q.shape[0]
+    width = triton.cdiv(columns, BLOCK_N * tiles_per_program)
+    # Stride over the live prefix instead of launching the full reserved context.
+    _qsa_mqa_paged_kernel[(height, min(width, 256) if single else width)](
         q,
         k_cache,
         page_table,
@@ -245,7 +257,8 @@ def qsa_mqa_paged(
         BLOCK_SHIFT=block_shift,
         HAS_WEIGHTS=head_weights is not None,
         HAS_BOUNDARIES=cu_seqlens is not None,
-        ROWS=4 if cu_seqlens is not None and q.shape[0] > sequence_lengths.numel() else 1,
+        SINGLE=single,
+        ROWS=rows,
         num_warps=2,
     )
     return logits, visible_blocks

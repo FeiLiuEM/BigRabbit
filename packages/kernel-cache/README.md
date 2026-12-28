@@ -62,7 +62,7 @@ use 8.9. Omit `BIGRABBIT_KERNEL_CACHE_SPECS` for the full set of libraries.
 
 ```bash
 uv pip install "setuptools>=77" wheel
-specs=bigrabbit__ggml_v2,bigrabbit__radix
+specs=bigrabbit__ggml_v3,bigrabbit__radix
 specs+=,bigrabbit__fast_index_copy_multi_1024_2,bigrabbit__fast_index_copy_multi_1024_8
 specs+=,bigrabbit__fast_index_copy_multi_256_8
 BIGRABBIT_KERNEL_CACHE_ARCHES=8.6 BIGRABBIT_KERNEL_CACHE_SPECS="$specs" \

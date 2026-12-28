@@ -1570,6 +1570,29 @@ struct ggml_backend_cuda_context {
     }
 };
 
+// BigRabbit: the types whose mul_mat kernels also come in a split version, which reads src0 from two places. Every GGUF model pays for
+// each type in compile time and size.
+static constexpr bool ggml_cuda_has_split_kernels(ggml_type type) {
+    return type == GGML_TYPE_Q4_K;
+}
+
+// BigRabbit: the block columns of src0 from start on lie in a second matrix with its own row stride
+struct ggml_cuda_tail {
+    const char * x = nullptr; // the second matrix minus start blocks: block k of row i is x + i*stride + k
+    int start = 0;
+    int stride = 0;
+
+    ggml_cuda_tail() = default;
+    ggml_cuda_tail(const ggml_tensor * src0, const ggml_tensor * tail) {
+        if (tail) {
+            const size_t ts = ggml_type_size(src0->type);
+            start  = (src0->ne[0] - tail->ne[0]) / ggml_blck_size(src0->type);
+            stride = tail->nb[1] / ts;
+            x      = (const char *) tail->data - start*ts;
+        }
+    }
+};
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;
@@ -1597,6 +1620,7 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    ggml_cuda_tail tail; // BigRabbit: for the split kernels
 };
 
 struct ggml_cuda_kernel_launch_params {

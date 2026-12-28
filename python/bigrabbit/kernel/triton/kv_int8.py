@@ -1,4 +1,5 @@
-"""INT8 K/V store: the ``quant.kv`` codec and the scatter into the paged pool in one kernel."""
+"""INT8 K/V store: the ``quant.kv`` codec and the scatter into the paged pool in one kernel; and
+its inverse, which gathers the histories of a prefill chunk."""
 
 from __future__ import annotations
 
@@ -54,4 +55,43 @@ def store_kv_int8(k: torch.Tensor, v: torch.Tensor, out_loc: torch.Tensor, k_cac
         BLOCK_H=triton.next_power_of_2(heads), num_warps=4)
 
 
-__all__ = ["store_kv_int8"]
+@triton.jit
+def _restore_kv_int8_kernel(k_cache, v_cache, k_scale, v_scale, indptr, slots, prefix_lens, k_out, v_out,
+                            cache_stride, scale_stride, out_stride, DIM: tl.constexpr,
+                            BLOCK: tl.constexpr, WINDOW: tl.constexpr):
+    request = tl.program_id(0)
+    head = tl.program_id(2)
+    rows = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    prefix = tl.load(prefix_lens + request)
+    needed = rows < prefix
+    if WINDOW > 0:
+        needed = needed & (tl.program_id(1) * BLOCK + BLOCK > prefix - WINDOW + 1)
+    if tl.max(needed.to(tl.int32), axis=0) > 0:
+        out = tl.load(indptr + request) + rows
+        slot = tl.load(slots + out, mask=needed, other=0).to(tl.int64)
+        dims = tl.arange(0, DIM)[None, :]
+        source = slot[:, None] * cache_stride + head * DIM + dims
+        target = out.to(tl.int64)[:, None] * out_stride + head * DIM + dims
+        scale = slot * scale_stride + head
+        k = tl.load(k_cache + source, mask=needed[:, None], other=0).to(tl.float32)
+        k = k * tl.load(k_scale + scale, mask=needed, other=0.0).to(tl.float32)[:, None]
+        tl.store(k_out + target, k.to(k_out.dtype.element_ty), mask=needed[:, None])
+        v = tl.load(v_cache + source, mask=needed[:, None], other=0).to(tl.float32)
+        v = v * tl.load(v_scale + scale, mask=needed, other=0.0).to(tl.float32)[:, None]
+        tl.store(v_out + target, v.to(v_out.dtype.element_ty), mask=needed[:, None])
+
+
+def restore_kv_int8(k_cache: torch.Tensor, v_cache: torch.Tensor, k_scale: torch.Tensor, v_scale: torch.Tensor,
+                    indptr: torch.Tensor, slots: torch.Tensor, prefix_lens: torch.Tensor, max_len: int,
+                    k_out: torch.Tensor, v_out: torch.Tensor, window: int | None) -> None:
+    """Row ``i < prefix_lens[r]`` of request ``r`` is token row ``slots[indptr[r] + i]`` of the cache
+    (shapes as in ``store_kv_int8``); it lands in row ``indptr[r] + i`` of ``k_out``/``v_out``. Rows
+    in blocks of 64 that no later query reaches through ``window`` are left out."""
+    _, heads, dim = k_cache.shape
+    _restore_kv_int8_kernel[(prefix_lens.numel(), triton.cdiv(max_len, 64), heads)](
+        k_cache, v_cache, k_scale, v_scale, indptr, slots, prefix_lens, k_out, v_out,
+        k_cache.stride(0), k_scale.stride(0), k_out.stride(0), DIM=dim, BLOCK=64, WINDOW=window or 0,
+        num_warps=4)
+
+
+__all__ = ["restore_kv_int8", "store_kv_int8"]

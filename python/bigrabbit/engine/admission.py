@@ -56,6 +56,7 @@ class PendingReq:
     arrival: int = 0
     # A paused request being recomputed: its tokens are the prompt and committed outputs.
     paused: Req | None = None
+    oom_replay: bool = False  # rebuild this request alone after a failed mixed forward
     # Its prompt was admitted before (it gave way mid-prefill): not reported again.
     readmitted: bool = False
     # When it was paused (monotonic): its pause lasts until its recompute starts.
@@ -271,7 +272,7 @@ class PrefillAdder:
                                   self.table_manager if new else None, workspace)
             self.token_budget = size
 
-        reclaim_prefix = None
+        reclaim_prefix = (pending.uid, handle) if new and cache.concurrent_host else None
         while True:
             end = start + size
             need = workspace(size)
@@ -301,7 +302,7 @@ class PrefillAdder:
             # chunk. Only its last reader may give up the backed GPU payload.
             if (reclaim_prefix is None and new and not beside and handle.cached_len
                     and cache.exclusive_host and self.table_manager.empty):
-                reclaim_prefix = handle
+                reclaim_prefix = (pending.uid, handle)
                 continue
             self.stalled = not new and not cache.copies_inflight
             return None
@@ -363,6 +364,8 @@ class PrefillAdder:
             req.round_states = [cache_handle.node]
         if pending_req.paused is not None:  # a recomputed request keeps its thinking budget
             old = pending_req.paused
+            req.toolcall_anchor_len = old.toolcall_anchor_len
+            req.draft_until = old.draft_until
             req.thinking_left, req.forced_ids, req.forced_taken = (
                 old.thinking_left, old.forced_ids, old.forced_taken)
         if self._shared:

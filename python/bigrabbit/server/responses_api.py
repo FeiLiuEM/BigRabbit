@@ -87,6 +87,7 @@ from .generation import (
 )
 from .request_logger import log_request
 from .request_ring import correlate
+from .segments import check_tool, is_segmented, keep_effort, mark_progress, reply_segments
 from .tool_decisions import ResponseTools
 
 # Seconds of event silence before a keep-alive frame is emitted on the stream.
@@ -167,7 +168,10 @@ async def handle_responses(
         spec = convert_responses_to_genspec(
             req, model_sampling, encoder.system_in_place, default_max_tokens=default_max,
             bare_reasoning_thinks=encoder.bare_reasoning_thinks,
+            segmented=is_segmented(encoder),
         )
+        spec.chat_template_kwargs = keep_effort(
+            encoder, (req.reasoning or {}).get("effort"), spec.chat_template_kwargs)
         # The effort as sent -- before reasoning.effort's on/off mapping consumes it --
         # and the one the protocol will render.
         check_effort_budget(
@@ -213,7 +217,12 @@ def convert_responses_to_genspec(
     system_in_place: bool,
     default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     bare_reasoning_thinks: bool = True,
+    segmented: bool = False,
 ) -> GenSpec:
+    if segmented:
+        for tool in req.tools or ():
+            check_tool(tool.get("type"), tool.get("defer_loading"),
+                       (tool.get("function") or {}).get("defer_loading"))
     # The top-level `instructions` lead; system/developer-role input items (codex sends a
     # `developer` permissions message) keep their place unless the bound protocol renders a
     # system message only at the start (strict templates such as Qwen3.5 reject a second
@@ -225,10 +234,13 @@ def convert_responses_to_genspec(
         messages.append({"role": "user", "content": req.input})
     else:
         for item in req.input:
-            messages.extend(_convert_input_item(item))
+            messages.extend(_convert_input_item(item, segmented))
     if not system_in_place:
         messages = fold_system_messages(messages)
-    messages = _merge_assistant_run(messages)
+    if segmented:
+        mark_progress(messages)
+    else:
+        messages = _merge_assistant_run(messages)
 
     raw_tools = _convert_tools(req.tools) or []
     if req.tool_choice == "none":
@@ -259,16 +271,22 @@ def convert_responses_to_genspec(
     )
 
 
-def _convert_input_item(item: dict[str, Any]) -> list[dict[str, Any]]:
+_PHASE_RECIPIENT = {"commentary": "commentary", "final_answer": "user"}
+
+
+def _convert_input_item(item: dict[str, Any], segmented: bool = False) -> list[dict[str, Any]]:
     itype = item.get("type", "message")
     check_media_type(itype)
     if itype == "message" or ("role" in item and "type" not in item):
-        # codex sends a "developer" role (Responses instructions). Chat templates only
-        # know system/user/assistant/tool, so fold developer -> system.
-        role = item.get("role", "user")
-        if role == "developer":
-            role = "system"
-        return [{"role": role, "content": _input_parts(item.get("content"))}]
+        message = {"role": item.get("role", "user"), "content": _input_parts(item.get("content"))}
+        if segmented:
+            if recipient := _PHASE_RECIPIENT.get(item.get("phase")):
+                message["recipient"] = recipient
+        elif message["role"] == "developer":
+            # codex sends a "developer" role (Responses instructions). Other chat templates
+            # only know system/user/assistant/tool, so fold developer -> system.
+            message["role"] = "system"
+        return [message]
     if itype == "function_call":
         return [
             {
@@ -394,39 +412,45 @@ def build_responses_response(
     cache_report: bool = False,
 ) -> Response:
     truncated = result.finish_reason == "length"
-    item_status = "incomplete" if truncated else "completed"
     output: list[Any] = []
-    if result.reasoning:
-        output.append(
-            ResponseReasoningItem(
-                id=f"rs_{uuid.uuid4().hex}",
-                type="reasoning",
-                summary=[],
-                content=[ReasoningTextContent(type="reasoning_text", text=result.reasoning)],
-                status="completed",
+    segments = reply_segments(result)
+    for segment in segments:
+        if isinstance(segment, ReasoningDelta):
+            output.append(
+                ResponseReasoningItem(
+                    id=f"rs_{uuid.uuid4().hex}",
+                    type="reasoning",
+                    summary=[],
+                    content=[ReasoningTextContent(type="reasoning_text", text=segment.text)],
+                    status="completed",
+                )
             )
-        )
-    if result.content:
-        output.append(
-            ResponseOutputMessage(
-                id=f"msg_{uuid.uuid4().hex}",
-                role="assistant",
-                status=item_status,
-                type="message",
-                content=[ResponseOutputText(type="output_text", text=result.content, annotations=[])],
+        elif isinstance(segment, ContentDelta):
+            if not segment.text:
+                continue
+            # As in the stream, only a message still open at the cut is incomplete.
+            cut = truncated and (result.output is None or segment is segments[-1])
+            output.append(
+                ResponseOutputMessage(
+                    id=f"msg_{uuid.uuid4().hex}",
+                    role="assistant",
+                    status="incomplete" if cut else "completed",
+                    type="message",
+                    content=[ResponseOutputText(type="output_text", text=segment.text, annotations=[])],
+                    phase=segment.phase,
+                )
             )
-        )
-    for call in result.tool_calls:
-        output.append(
-            ResponseFunctionToolCall(
-                type="function_call",
-                id=f"fc_{uuid.uuid4().hex}",
-                call_id=f"call_{uuid.uuid4().hex[:24]}",
-                name=call.name or "",
-                arguments=call.parameters or "",
-                status="completed",
+        else:
+            output.append(
+                ResponseFunctionToolCall(
+                    type="function_call",
+                    id=f"fc_{uuid.uuid4().hex}",
+                    call_id=f"call_{uuid.uuid4().hex[:24]}",
+                    name=segment.name or "",
+                    arguments=segment.parameters or "",
+                    status="completed",
+                )
             )
-        )
 
     return _response_obj(
         response_id, created, req.model, output,
@@ -538,6 +562,7 @@ async def responses_stream_generator(
                 status="incomplete" if finish_reason == "length" else "completed",
                 type="message",
                 content=[ResponseOutputText(type="output_text", text=text, annotations=[])],
+                phase=current["phase"],
             )
         else:  # function_call
             item_id, args = current["id"], current["args"]
@@ -623,16 +648,17 @@ async def responses_stream_generator(
             elif isinstance(ev, ContentDelta):
                 if ev.text == "":
                     continue
-                if current is None or current["kind"] != "message":
+                if current is None or current["kind"] != "message" or current["phase"] != ev.phase:
                     for f in close_current():
                         yield f
                     item_id = f"msg_{uuid.uuid4().hex}"
-                    current = {"kind": "message", "id": item_id, "text": ""}
+                    current = {"kind": "message", "id": item_id, "text": "", "phase": ev.phase}
                     yield _sse(ResponseOutputItemAddedEvent(
                         type="response.output_item.added", sequence_number=seq.next(),
                         output_index=output_index,
                         item=ResponseOutputMessage(
                             id=item_id, role="assistant", status="in_progress", type="message", content=[],
+                            phase=ev.phase,
                         ),
                     ))
                     yield _sse(ResponseContentPartAddedEvent(

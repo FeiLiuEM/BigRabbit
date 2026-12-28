@@ -5,9 +5,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from bigrabbit.core import Batch
+from bigrabbit.core import Batch, Req
 
-from bigrabbit.engine.forward import ForwardInput
+from bigrabbit.engine.forward import ForwardInput, prefill_tiles
 
 if TYPE_CHECKING:
     from bigrabbit.engine.engine import Engine
@@ -209,6 +209,10 @@ class LayeredExecutionAdapter:
     def _prefill_rows(batch: Batch) -> int:
         return sum(req.extend_len for req in batch.prefill_reqs)
 
+    def tile_ranges(self, reqs: list[Req], max_rows: int):
+        config = self._engine.config
+        return prefill_tiles(reqs, max_rows, config.page_size if config.cache_type == "hybrid_radix" else 1)
+
     def uses_prefill_tiles(
         self,
         batch: Batch,
@@ -384,10 +388,8 @@ class LayeredExecutionAdapter:
         tiles: list[_LayeredPrefillTile] = []
         # Each tile view shares its request's capture list and re-records where the captures
         # inside its own rows land; the whole-wave metadata never executes.
-        from bigrabbit.engine.forward import prefill_tiles
-
         row_start = 0
-        for ranges in prefill_tiles(source.reqs, max_rows):
+        for ranges in self.tile_ranges(source.reqs, max_rows):
             tile_reqs, terminal = [], []
             rows = 0
             for index, start, end in ranges:
@@ -585,9 +587,7 @@ class LayeredExecutionAdapter:
                  if isinstance(state, _TiledPrefillState) else [(prefill_input.batch, state)])
         for batch, tile_state in tiles:
             with self._engine.ctx.forward_batch(batch):
-                self._engine.embed_images(batch)
                 mtp.advance(batch, self._engine.model.layer_group_features(tile_state))
-                batch.mm_embeds = None
             yield batch
 
     def finish_prefill_wave(

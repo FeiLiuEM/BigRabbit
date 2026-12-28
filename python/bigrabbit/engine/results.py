@@ -69,6 +69,7 @@ class Results:
         decoder = batches.speculative
         self.windows = decoder.windows if decoder is not None else WindowStats(batches.engine)
         self.retiring: set[Req] = set()
+        self.wrong_states: set[Req] = set()  # ended requests whose state was not rolled back
         self.served = False
         self.output_tokens = 0  # retained after stop rules, acceptance and failed-step rollback
         self.requests: dict[int, dict] = {}  # uid -> its engine record while it runs
@@ -151,8 +152,9 @@ class Results:
         if req.table_idx in self.cache.speculative_ends:
             self.cache.release_speculative(req, 0)
         self.cache.lend_due = True
-        self.cache.cache_req(req, finished=True,
-                             live_state=not (req.aborted and req in self.batches.pending))
+        self.cache.cache_req(req, finished=True, live_state=req not in self.wrong_states
+                             and not (req.aborted and req in self.batches.pending))
+        self.wrong_states.discard(req)
         self.batches.table.free(req.table_idx)
         req.table_idx = -1
 
@@ -183,8 +185,8 @@ class Results:
                     rollback[i] = True
             decoder.emitted_tokens += sum(retained)
             decoder.observe(batch, output, accepted, retained, rollback)
-        if output.speculative_state is not None:
-            output.speculative_state.commit(retained, rollback=rollback)
+        if output.speculative_state is not None and output.speculative_state.commit(retained, rollback=rollback):
+            self.wrong_states.update(req for req, back in zip(batch.reqs, rollback) if back)
         self._record(result)
 
         with self.cache.lazy_free_region():

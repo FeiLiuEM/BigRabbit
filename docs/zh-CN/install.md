@@ -2,6 +2,8 @@
 
 [English](../install.md) | **简体中文** · [文档目录](README.md)
 
+Windows 11 用户请先看 [PowerShell 一键安装与 WSL2 指南](windows.md)。下方 Linux 命令请在 Ubuntu 终端运行。
+
 | 安装方式 | 编译时机 |
 | --- | --- |
 | [使用发布包安装](#使用-installsh-安装) | 自动下载运行时和预编译内核，首次启动时按显卡选择内核。 |

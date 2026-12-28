@@ -18,6 +18,8 @@ br <command> [args]
 | `br launch` | Configure and launch a coding agent against a server |
 | `br checkpoint` | Convert a Hugging Face checkpoint to the BRW fast-load format |
 | `br bench bw` | Measure CPU vs PCIe bandwidth to choose the MoE backend |
+| `br serve --video` | Keep a single-GPU video worker running for repeated HTTP requests |
+| `br video`, `br generate` | Generate MP4 or WebM with Wan2.1 or MiniMax-H3 on one GPU |
 
 `br --version` prints the installed version. Every command supports `--help`.
 
@@ -116,6 +118,9 @@ br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit --speculative-method 
 | `--served-model-name` | basename of `--model` | Model id reported by `/v1/models` |
 | `--model-source` | huggingface | Where a repo id is downloaded from: `huggingface` or `modelscope` |
 | `--dtype` | auto | Activation and weight dtype: `auto`, `bfloat16`, `float16`, `float32`. Native MTP needs `bfloat16`: with another resolved dtype (also `auto` on an FP16 checkpoint) startup fails until you pass `--dtype bfloat16` or `--speculative-method none` |
+| `--stream-backend {pinned,disk}` | pinned | Source for streamed layers. The disk backend reads the selected matrices from safetensors each forward and requires a positive `--stream-layers`. |
+| `--stream-layers N` | 0 | Stream the last N dense Qwen3.5 decoder layers on each forward. Requires a single GPU, unquantized BF16 safetensors, BF16 compute, `--dense-quant auto`, speculative decoding off and `--cuda-graph-max-bs 0`. See [dense streaming](engine.md#dense-layer-streaming). |
+| `--dense-split` | auto | Run a dense GGUF model on a GPU too small for it: part of every feed-forward stays in pinned host memory. `COPY+CPU`, for example `5+10`, counts groups of 256 channels per feed-forward: each step copies COPY groups to the GPU and has the CPU compute CPU groups. Steps with many tokens copy all of them; the row count comes from the CPU and PCIe speeds, measured at startup in about 5 s. `auto` moves only what the start is short of and nothing when the model fits. What it moves is on the GPU as well while requests leave room for it: whole layers leave when requests need the memory and return when it is free. A split set by hand stays in host memory. `0+0` turns it off. Requires a single GPU. Supported: [Muse Glimmer 1.5 GGUF](models.md#muse-glimmer-15-30b) |
 | `--dense-quant` | auto | Dense (non-expert) projections: `auto` is `fp8` for BF16 projections whose checkpoint reader applies the dense plan (the Qwen4-35B-A3B and Qwen3.8-Flash-Next Hugging Face checkpoints), else it follows the checkpoint (a BRW's recorded precision, a GGUF's file types); `bf16` keeps BF16, `fp8` stores FP8 E4M3 with a per-output-row scale and runs W8A16. Independent of the expert format. Run `br prepare-dense` before serving to compile and select kernels; `br serve` automatically prepares any missing choices ([install](install.md)) |
 | `--embedding-placement` | host when supported, else gpu | `host` keeps the input embedding table as its exact rows (BF16, or a GGUF's packed rows) in pinned host memory; the GPU still performs the lookup. It needs an ordinary BF16 or GGUF token embedding and an output head that is not tied to it; without one the default is gpu |
 | `--host-table-backend` | pinned | Qwen4 and Flash-Next per-layer embedding tables. `pinned` keeps rows in host memory. `disk` reads the rows each batch needs from the checkpoint |
@@ -132,14 +137,14 @@ br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit --speculative-method 
 | `--host` | 127.0.0.1 | Bind address |
 | `--port` | 1919 | Bind port |
 | `--gpu` | first GPU | GPU(s), comma-separated, one per TP rank: a UUID from `nvidia-smi -L` (a unique prefix is enough) or an `nvidia-smi` index |
-| `--tp-size`, `--tensor-parallel-size` | 1 | Tensor-parallel size. Qwen4-35B-A3B and Flash-Next support 1 and 2 |
+| `--tp-size`, `--tensor-parallel-size` | 1 | Tensor-parallel size. Qwen4-35B-A3B, Flash-Next and Muse Glimmer 1.5 support 1 and 2 |
 | `--disable-pynccl` | PyNCCL on | Use torch's NCCL path for tensor-parallel communication |
-| `--max-running-requests` | auto | Independent ceiling for concurrent requests and their execution buffers. Startup can lower the automatic ceiling after graph capture to make room for prefill. It stays fixed during serving |
+| `--max-running-requests` | auto | Independent ceiling for concurrent requests and their execution buffers. The automatic ceiling is what memory allows, at most 64; room beyond it serves as prefix cache. Startup can lower the ceiling, an explicit one too, when memory cannot hold that many requests beside the CUDA graphs and prefill; the log gives the number. It stays fixed during serving |
 | `--max-output-tokens` | 32768 | Output budget for requests that omit one |
-| `--max-seq-len-override` | from checkpoint | Maximum sequence length, kept unchanged. Startup fails with a supported-length suggestion if the configured GPU/host cache cannot hold one full request |
+| `--max-seq-len-override` | from checkpoint | Maximum sequence length, kept unchanged. Startup fails with a supported-length suggestion if the configured GPU/host cache cannot hold one full request. Without this option, a model that does not fit at its own limit even with `--dense-split auto` gets the longest context that fits |
 | `--max-prefill-length`, `--max-extend-length` | 8192 | Prompt tokens per prefill tile: an upper bound; startup may fit a smaller tile |
 | `--num-tokenizer`, `--tokenizer-count` | 0 | Tokenizer processes; 0 shares the detokenizer process |
-| `--cuda-graph-max-bs`, `--graph` | max running requests | Largest ordinary decode batch captured as a CUDA graph; speculative graphs cover at most 32 requests. 0 disables graphs |
+| `--cuda-graph-max-bs`, `--graph` | max running requests | Largest decode batch captured as a CUDA graph. Speculative graphs are also limited by `--speculative-max-requests` and available GPU memory. Set to 0 to disable graphs |
 | `--decode-log-interval` | 40 | Print a scheduler status line every N decode steps |
 | `--cors-origins` | local Tauri/Vite origins | Comma-separated CORS allow-list; `''` disables, `*` allows any |
 | `--shell-mode` | off | Set by `br shell --model`; not needed directly |
@@ -164,12 +169,22 @@ br serve --model ... --tp-size 2 --gpu 0,1    # entry i is TP rank i
 |---|---|---|
 | `--batching-policy` | auto | `wave` runs every pending prompt as one wave through groups of resident expert layers; requests already generating ride along and decode together between waves. `legacy` runs each prompt before decode. `auto` picks `wave` when the expert backend supports it, else `legacy` |
 | `--prefill-layer-group-size` | 2 | Decoder layers per wave group, capped by what the expert cache holds |
-| `--speculative-method` | `mtp` when the checkpoint ships an MTP head, else off | `mtp` drafts with the checkpoint's native MTP layer, resident on the GPU; `none` turns speculative decoding off. Draft weights and state buffers count toward memory requirements; `/v1/models` reports the configured context limit |
-| `--speculative-num-steps` | 2 when drafting with MTP, else 0 | Draft tokens per round, 1–8; 0 turns speculation off |
+| `--speculative-method` | Adaptive [DFlash2](models.md#dflash2) when available on Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5. Otherwise `mtp` where available or off | `mtp` uses the checkpoint's native MTP layer on the GPU. `dflash` uses an external drafter. `none` disables drafting and skips the automatic download. Draft weights and state buffers count toward memory requirements. `/v1/models` reports the configured context limit |
+| `--speculative-draft-model-path` | Automatic for default DFlash2 | Required with explicit `--speculative-method dflash`. Pass a Hugging Face ID, a local safetensors directory or a DFlash GGUF file. Startup fails if the requested drafter cannot run |
+| `--dflash-control` | `adaptive` | Chooses the draft length by measured cost, including zero. [`fixed`](models.md#dflash2) requires both `--speculative-method dflash` and `--speculative-draft-model-path`, even on Glimmer |
+| `--model-dir` | Hugging Face cache | Where to look for and download companion weights |
+| `--local-files-only` | off | Use only local or cached drafter weights. For an offline launch, set `HF_HUB_OFFLINE=1`. |
+| `--speculative-num-steps` | 2 with MTP. With DFlash2, 4 if experts are offloaded, otherwise the drafter's block size minus one (up to 15). Without drafting, 0 | Maximum draft tokens per round, 1–8 or up to 15 with DFlash2. Set to 0 to disable drafting and skip the automatic download |
+| `--speculative-max-requests` | No separate limit for adaptive DFlash2, fixed DFlash2 on Glimmer or MTP with explicit `--speculative-num-steps`. Otherwise 16 with offloaded experts and 32 with resident experts | When more than this many requests decode together, the whole batch skips drafting until the count falls back within the limit |
 | `--speculative-phase` | outwave | With `wave`: `outwave` decodes autoregressively beside a prompt wave and speculates otherwise, `all` speculates in both, `inwave` only beside a wave. `legacy` accepts only `outwave` |
 | `--speculative-draft-vocab` | 151936 | MTP drafts over the first N token ids; verification still scores the whole vocabulary, so outputs are unchanged. Single GPU only |
 | `--mtp-experts` | `nvfp4` when supported, otherwise `source` | The Hugging Face draft can use `nvfp4`, `bf16`, or `source` to keep its stored expert precision. The official Qwen4 FP8 draft stores block-FP8 experts. GGUF drafts use `source` to keep the file’s packed weights. |
 | `--mtp-model` | none | The MTP layer's weights, served as given (any file). Without it, a GGUF model's MTP file is found in `MTP/` next to the model file or one directory up, by name suffix: `-experts-Q2_0`, then `-shared-Q8_0`, `-Q8_0`, `-shared-Q4_K_M`, `-Q4_K_M`, `-shared-BF16`, `-BF16`; a file with none of these is used only when nothing else matches. A picked Q8_0 file is converted to Q2_0 once (see [models.md](models.md)) |
+
+DFlash2 requires one GPU, BF16 activations and FlashInfer. The server looks for the [matching GGUF drafter](models.md#dflash2) beside the target model, then in the Hugging Face cache. If missing, it downloads only that file when online.
+
+On Qwen4-35B-A3B and Qwen3.8-Flash-Next, use `--speculative-method mtp` to select native MTP. If you omit the method, a positive `--speculative-num-steps` or an MTP-specific option also selects MTP.
+MTP and DFlash2 are supported without an experimental flag. Self-drafting still requires `BIGRABBIT_EXPERIMENTAL=1`.
 
 On supported GatedDeltaNet models, active speculative decoding also enables [ReplaySSM](replayssm.md), including when the MTP step count is omitted.
 
@@ -177,10 +192,10 @@ On supported GatedDeltaNet models, active speculative decoding also enables [Rep
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--concurrency-control` | aimd | How many requests decode together. `aimd` searches the target from decode throughput alone, on any model; `learn` fits a miss law of the expert cache and picks the target it predicts fastest (it gives way to AIMD with speculative decoding on, or when its expert prices cannot be measured); `off` keeps the default admission plan. With `aimd` or `learn` and no `--max-running-requests`, the request rows widen to what the shared runtime holds with 8K tokens of history each (at most 160), and every target is a captured CUDA graph batch size. Requests above the target wait in the queue or pause on the host; none is rejected |
+| `--concurrency-control` | `off` on Glimmer, `aimd` otherwise | How many requests decode together. With offloaded experts `aimd` searches the target from decode throughput alone, without them the target is fixed; `learn` fits a miss law of the expert cache and picks the target it predicts fastest (it gives way to AIMD with speculative decoding on, or when its expert prices cannot be measured); `off` keeps the default admission plan. With `aimd` or `learn` and no `--max-running-requests`, the request rows widen to what the shared runtime holds with 8K tokens of history each (at most 64), and every target is a captured CUDA graph batch size. Requests above the target wait in the queue or pause on the host; none is rejected |
 | `--prefill-ahead` | on | While prompts queue past the target, prefill some of them now, send their first token and park their state on the host, so they come back by a copy instead of a prefill. Prompts are tried for a park in arrival order: when the host refuses the first one's park, the prompts behind it are not tried in that pass. A park takes its host room when tried and never evicts a session's resume point; with the host full nothing is parked |
 
-Each component reports under `scheduling.concurrency` in [runtime statistics](monitoring.md). A strategy is a class registered in `bigrabbit.concurrency.TARGETS`; its name becomes a value of `--concurrency-control`.
+Without offloaded experts `aimd` keeps the largest graph batch size within the request rows as its target and tries no other; requests can still pause when memory runs short. Each component reports under `scheduling.concurrency` in [runtime statistics](monitoring.md). A strategy is a class registered in `bigrabbit.concurrency.TARGETS`; its name becomes a value of `--concurrency-control`.
 
 ### Memory and caches
 
@@ -189,11 +204,12 @@ Each component reports under `scheduling.concurrency` in [runtime statistics](mo
 | `--memory-ratio` | 0.9 | Fraction of pre-model free GPU memory available for resident weights and caches; graph, workspace and prefill execution room is reserved separately |
 | `--runtime-cache-gib` | auto | With automatic offloaded experts, cap the total common GPU cache per worker, including experts, KV, page and token tables, recurrent states/records and drafter history. Omitted: fill available cache memory after reserving execution space. With an explicit expert cache, this limits request state beside those experts. |
 | `--page-size` | 1 | KV page size; Flash-Next's attention resolves it to 64 |
-| `--kv-dtype` | auto | KV encoding: `auto` is `int8` where the model's KV pool stores it (Qwen4-35B-A3B and Qwen3.8-Flash-Next) and the native format otherwise (GLM-5.3: BF16); `bf16`, or `int8` with one BF16 scale per token and KV head |
-| `--kv-placement` | auto | With host KV available, `auto` chooses `overflow` for Qwen4 and `tiered` for Qwen3.8-Flash-Next. Otherwise it chooses `gpu`. Explicit `overflow` and `tiered` require pool support and a nonzero host budget. |
+| `--kv-dtype` | auto | KV encoding: `auto` is `int8` where the model's KV pool stores it (Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5) and the native format otherwise (GLM-5.3: BF16); `bf16`, or `int8` with one BF16 scale per token and KV head |
+| `--kv-placement` | auto | Selects `kv-hybrid` for pools that support it with a nonzero host budget, otherwise `gpu`. All three `kv-*` modes require host KV support and a nonzero budget. |
+| `--kv-soft-limit` | 16384 | Preferred GPU KV tokens per active request, rounded up to a page. Applies only when the effective placement is `kv-hybrid`. |
 | `--attention-backend`, `--attn` | auto | Leave on `auto`; Flash-Next uses `qsa_sparse` |
 | `--cache-type` | radix | `radix` reuses shared prompt prefixes (including linear-attention states); `naive` disables reuse |
-| `--prefix-cache-host-gib` | auto: 10% of the host memory available once weights, experts and host tables are loaded, at most 32 GiB (the smallest over TP ranks) | Pinned host GiB per worker shared by cached prefixes, paused requests and tiered KV. Set to 0 to disable the host tier. |
+| `--prefix-cache-host-gib` | auto: 10% of the host memory available once weights, experts and host tables are loaded, at most 32 GiB (the smallest over TP ranks) | Pinned host GiB per worker shared by cached prefixes, paused requests and active host KV. Set to 0 to disable the host tier. |
 | `--prefix-cache-policy` | baseline | Where linear-attention states are kept: `baseline` near each prompt end, `continuation` at each round's prompt and committed ends and at observed fork points |
 | `--enable-special-token-ckpt` | off | Keep a reuse point right after the tool-call opener token, so a client that rewrites a tool call only invalidates the call body |
 
@@ -204,31 +220,50 @@ does not automatically enlarge captured graphs or execution buffers. See
 [memory accounting](monitoring.md#shared-gpu-memory-accounting) for physical occupancy and
 expert residency.
 
-Automatic memory sizing never shortens the context, whether its length comes from the
-checkpoint or `--max-seq-len-override`. The configured budgets must hold a complete
+Automatic memory sizing never shortens a context set with `--max-seq-len-override`. It
+shortens the checkpoint's own only for a model that `--dense-split auto` cannot fit
+otherwise, and logs the length it chose. With a given `--runtime-cache-gib` nothing is
+shortened: if the budget does not hold the checkpoint's own length, the start ends with an
+error that names the longest context that fits. The configured budgets must hold a complete
 request, including the draft history and window needed to pause it. Capacity errors
 report the supported length.
 
-If a single GPU runs out of memory during text prefill or decode and the engine
-can safely release the batch, only that batch fails. Clients receive HTTP 503
-or a terminal error event if streaming has started. Discard partial output.
-The server continues with other requests and does not retry the failed batch.
+With `--kv-placement gpu`, requests take memory in a fixed order: first from experts or
+feed-forward layers that are on the GPU only while there is room, then from cached prefixes
+no request uses, then by pausing the newest request. With `--prefix-cache-host-gib 0`, cached
+prefixes stay on the GPU and can keep feed-forward layers away until later requests replace them.
 
-With `overflow`, active KV stays on the GPU. A prefix hit restores the required
-pages to the GPU. Concurrent requests can wait or pause under memory pressure.
-A request that exceeds device capacity can run alone using host history.
+On a single GPU, a recoverable prefill OOM fails the prompts in that batch.
+In wave mode, streams that joined the batch to decode stay connected. The
+engine rebuilds their state one at a time from cached prefixes and committed
+tokens, then resumes generation without sending previous tokens again.
+A long history can cause a noticeable pause. If a rebuild also runs out of
+memory, only that request fails.
 
-Use `--kv-placement tiered` to let concurrent requests read host KV, for example
-when several long documents compete for GPU memory. A single reader can reuse
-GPU pages across requests. When a second reader joins or memory runs short,
-the pool can release complete pages with host backups. The index, writable
-tails and recurrent state stay on the GPU. After
-concurrency drops, released pages stay on the host. Reading over PCIe can slow
-subsequent replies, especially when requests share the same document.
+A failed request receives HTTP 503 or a terminal error event if streaming
+has started. Discard its partial output. Decode-only batches retain their
+existing batch-level failure behavior.
 
-Use `--kv-placement gpu` if every active context must fit on the device.
-All three settings preserve the host prefix cache when enabled.
+Qwen4 and Qwen3.8-Flash-Next use `kv-hybrid` by default when host KV is
+available. Concurrent requests can keep complete pages on the GPU. Under pressure
+the pool prefers to release backed pages above the per-request allowance before
+recalling memory lent to experts. A shared page stays protected as long as any
+reader needs it within its allowance. Even protected pages can leave the GPU
+when space runs out. The allowance reserves no memory and limits no context.
 
+Use `--kv-placement kv-gpu-first` to restore active history to the GPU. Requests
+may wait or pause. A single request that outgrows the GPU can read host history.
+Use `--kv-placement kv-cpu-offload` to release backed pages when a second
+reader joins or memory runs short. Host reads can cost decode throughput.
+The GPU still computes attention. Indexes and writable tails stay on the device.
+
+Use `--kv-placement gpu` to require all active KV to fit on the device.
+All placements preserve the host prefix cache when enabled. To migrate a launch
+command, replace `overflow` with `kv-gpu-first`, `tiered` with `kv-cpu-offload`,
+and the development value `soft` with `kv-hybrid`. Old values are rejected.
+
+`/v1/cache/status` reports the rounded allowance in
+`prefix_cache.runtime.kv_soft_limit_pages` for `kv-hybrid`.
 `/v1/stats` reports requested and effective `kv_placement`. For a host-capable pool,
 `prefix_cache.runtime.kv_host_reader` reports whether any active request has history
 on the host. The change in `kv_host_read_bytes` measures the actual logical KV bytes
@@ -239,7 +274,7 @@ read by that worker. Prefix hits alone do not identify where the payload lives.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--moe-backend` | auto | `offload` keeps experts in host memory behind a GPU expert cache and streams misses over PCIe; `hybrid` also computes some misses on the CPU; `cpu` computes all experts on the CPU; `fused` keeps every expert on the GPU. `auto` picks `hybrid` when the `br bench bw` profile recommends it (measured at startup when missing), else `offload` |
-| `--nvfp4-backend` | triton | NVFP4 expert kernels: `triton`, `marlin`, `flashinfer`, or `auto` (by GPU) |
+| `--nvfp4-backend` | native weights | Uses grouped CUDA where supported, otherwise Triton. `auto` also considers Marlin and FlashInfer by GPU and model shape. Set `triton`, `marlin`, or `flashinfer` to force one backend. CPU expert execution and NVFP4 MTP require native weights. A BRW checkpoint fixes the weight layout. |
 | `--moe-cache-auto` | on | Share the common physical cache with request state. Requests can reclaim additional expert slots |
 | `--moe-cache-size` | — | Fixed number of expert slots, for experiments that need a fixed cache geometry |
 | `--moe-cache-rate` | — | Fixed fraction of all experts to cache |
@@ -257,8 +292,8 @@ read by that worker. Prefix hits alone do not identify where the payload lives.
 |---|---|---|
 | `--sampling-defaults` | model | Fill unspecified sampling parameters from the checkpoint's `generation_config.json`; `none` uses framework defaults |
 | `--tool-call-parser` | auto | Tool-call format; Flash-Next resolves to `qwen3_coder` |
-| `--reasoning-parser` | auto | Splits reasoning into `reasoning_content`; Flash-Next resolves to `qwen3`; `off` disables |
-| `--thinking-budget-ratio` | 0.75 | By default, output caps of 2,048 tokens or more reserve 25% for the answer. Caps of 1,024–2,047 reserve 512 tokens. Smaller caps have no automatic thinking limit. The end-of-thinking text counts toward output. Set `thinking_budget` in chat or completion requests to override the limit in tokens, or to 0 to disable it. |
+| `--reasoning-parser` | auto | Splits reasoning into `reasoning_content`; Flash-Next resolves to `qwen3`; `off` disables. Muse Glimmer 1.5 accepts only `auto` and `off`, and `off` omits its reasoning from replies |
+| `--thinking-budget-ratio` | 0.75 | [Muse Glimmer 1.5](models.md#reasoning-and-tool-calls) applies this share to all output caps, including short replies. The transition to the answer uses six tokens from the remaining space. Other models reserve 25% by default at caps of 2,048 or more, 512 tokens at 1,024–2,047 and nothing below 1,024. Set the ratio to 0 to disable automatic limits. A chat or completion request can override the ratio with `thinking_budget` in tokens. |
 | `--enable-cache-report` / `--no-enable-cache-report` | on | Report prefix-cache hits in each response's usage block, a miss as an explicit 0 (on `/v1/messages`, `input_tokens` then excludes the cached prefix); see [usage](monitoring.md#cache-hits-in-response-usage). Reporting only: reuse is the same either way |
 
 The server returns HTTP 400 and names the parameter for these unsupported options.
@@ -452,6 +487,205 @@ on and the worker count (`--cpu-threads`, which `br serve` reads as `--moe-cpu-t
 server with another CPU pool ignores the profile with a warning and measures again at
 startup, for `--moe-backend auto` and for `hybrid` with `--moe-hybrid-max-fetch -1`. If that
 measurement fails, `--moe-hybrid-max-fetch -1` uses a fixed cap of 1.
+
+## br serve --video
+
+Install the [video extra](install.md#video-generation) and point the server at
+one local Wan2.1 or MiniMax-H3 snapshot. BigRabbit checks the component files
+and weight shards before starting the GPU worker. Put `--video` directly after
+`serve`. The example keeps up to two CUDA graphs for alternating layouts.
+
+```bash
+br serve --video --model /models/MiniMax-H3 --gpu 0 \
+  --execution streamed-graph --graph-cache-size 2 --port 8000
+```
+
+From another terminal, send a request and save the MP4 and response headers.
+
+```bash
+curl --fail -D headers.txt -o clip.mp4 http://127.0.0.1:8000/v1/videos \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Rain falls on a tin roof.","width":832,"height":480,"frames":124,"steps":50,"seed":42}'
+```
+
+The JSON body accepts a required prompt and optional dimensions, frames,
+steps and seed with the same defaults as `br video`. Supply width and height
+together. Select `"output_format": "webm"` to receive `video/webm`. The default
+is `"mp4"` and `video/mp4`. Set `--vae-dtype`, `--disable-tf32`, `--noise-file`
+and `--validate-schedule` on the server command line only. These options apply
+to every request on that worker. Keep the reference files unchanged for its
+lifetime. See [persistent comparisons](../benchmarks/video/README.md#compare-persistent-requests-with-shared-inputs).
+
+Use `GET /health` to see the number of pending requests. The server
+runs one request at a time. `--max-pending` defaults to two including the
+running request. Further requests receive HTTP 429. If a client disconnects
+while waiting, the server drops its queued request. A running request keeps
+its slot until generation finishes. Keep the default `--host 127.0.0.1` for local access.
+
+Use `--execution streamed-disk` for a checkpoint larger than host RAM.
+For Wan and H3, the worker streams both the DiT and text encoder from
+safetensors through two pinned buffers. It frees the two GPU slots before
+decoding.
+Mechanical hard drives can work, but slower reads may stall the GPU.
+Linux uses direct reads when the filesystem and tensor dtypes allow them.
+Other paths use buffered reads. To reuse DiT weights across steps and
+requests, set `BR_VIDEO_CACHE_MIB` before starting the worker. The default
+is 0. For example, 8192 reserves up to 8 GiB of additional pinned host
+memory per worker. The cache favors the first block, then spreads its
+remaining space across the stack. For checkpoints that require conversion,
+such as FP32 Wan weights loaded as BF16, the cache holds the converted
+values. A partial tensor hit skips conversion of the cached prefix. Fully
+cached tensors need no further reads. Leave room for staging, decoding and
+the operating system. Keep the checkpoint unchanged while serving.
+This mode does not replay CUDA graphs. Wan encodes the prompt and the empty
+guidance prompt in one pass. Legacy Wan text encoders
+stored as PyTorch `.bin` files still load in full on the GPU.
+
+**Choosing a mode.** Start with `streamed-cyclic` (default) for changing
+resolutions, frame counts or prompt lengths. It avoids graph warmup and capture
+delay on each new layout. Try `streamed-graph` for repeated layouts and check
+the `X-BigRabbit-Metrics` response header for `graph_cache_hit`, `graph_captures`
+and `graph_replays`. `--graph-cache-size` defaults to one. Larger caches can
+reduce evictions at the cost of VRAM. `streamed-eager` disables cross-forward
+prefetch. See [cache behavior](engine.md#persistent-video-serving).
+
+Both video commands compile diffusion transformer (DiT) blocks with
+dynamic shapes by default. Set `--compile-mode` when starting the worker.
+The first request can take longer, and new shapes may trigger recompilation.
+
+| Mode | PyTorch setting | Behavior |
+|---|---|---|
+| `dynamic` (default) | `dynamic=True` | Try to reuse kernels across shapes from the first call. |
+| `static` | `dynamic=False` | Specialize kernels for each shape. |
+| `auto` | `dynamic=None` | Let PyTorch generalize after shape changes. This can change repeated outputs after switching resolutions. |
+
+`--no-compile-dit` disables compilation regardless of mode. Metrics report
+`compile_dit` and the active `compile_mode` (null when disabled). CUDA graph
+replay is independent.
+
+## br video
+
+`br generate` is an alias. Install the [video extra](install.md#video-generation)
+and supply a local [Wan2.1](models.md#wan21-video) or
+[MiniMax-H3](models.md#minimax-h3-video) snapshot. Each command runs offline,
+writes one MP4 or WebM file and prints its absolute path.
+
+```bash
+br generate --model /models/Wan2.1-T2V-14B-Diffusers --prompt "A red car follows a lake road" \
+  --width 832 --height 480 --frames 81 --steps 50 --seed 42 --dtype bf16 \
+  --execution streamed-graph --metrics run.json --output lake.mp4
+
+br video --model /models/MiniMax-H3 --gpu 0 --prompt "Rain falls on a tin roof beside a quiet lake." \
+  --seed 42 --steps 50 --output rain.mp4
+```
+
+| Flag | Meaning |
+|---|---|
+| `--model` | Local snapshot directory (required) |
+| `--prompt` | Non-empty text (required) |
+| `--output` | File ending in `.mp4` or `.webm` in an existing directory (required) |
+| `--gpu` | One GPU UUID or `nvidia-smi` index, defaulting to the first visible GPU |
+| `--seed` | Noise seed, default 42 |
+| `--steps` | At least 2, default 50. H3 includes the endpoint. Wan uses two predictions per step for guidance. |
+| `--width`, `--height` | Pass both or neither. Defaults and alignment depend on the model. |
+| `--frames` | Defaults to 81 for Wan and 124 for H3 |
+| `--dtype` | BF16 with model-specific precision exceptions |
+| `--compile-mode` | DiT shape policy. Choose `dynamic` (default), `static` or `auto`. |
+| `--compile-dit` / `--no-compile-dit` | Compile DiT blocks with PyTorch (default on). Fused operations can change rounding. |
+| `--vae-dtype` | Override decoder precision with `bf16` or `fp32`. Defaults to BF16 for H3 and FP32 for Wan. |
+| `--disable-tf32` | Disable TF32 for CUDA matrix multiplication and cuDNN convolutions |
+| `--noise-file` | Initial noise from a [NumPy archive](../benchmarks/video/README.md#compare-with-shared-inputs) |
+| `--validate-schedule` | Compare sigma values with a reference NumPy archive before denoising |
+| `--execution` | Defaults to `streamed-cyclic`. See the [execution modes](../benchmarks/video/README.md). |
+| `--metrics` | Optional separate JSON file with stage timings, memory peaks, actual model call count and fallback details |
+
+A failed stage exits nonzero. Graph fallback emits a warning and records the
+actual mode.
+
+### Progressive video preview
+
+Previews are off by default. To see motion while denoising, download the matching
+decoder once, [TAEH3 for MiniMax-H3](https://huggingface.co/OzzyGT/taeh3/blob/main/taeh3.safetensors)
+or [TAEW2.1 for Wan 2.1](https://github.com/madebyollin/taehv/blob/9055eee0391548d1787938d040a161cbe396bf98/taew2_1.pth).
+Use a new preview path for each request. Reopen it for each update.
+
+```bash
+OMP_NUM_THREADS=4 br video --model /models/MiniMax-H3 --prompt "A pelican rides a bicycle" \
+  --preview-decoder /models/taeh3.safetensors --preview latest.mp4 --preview-every 2 --output final.mp4
+```
+
+The CPU decodes a rough prediction into a silent, low-resolution MP4 and replaces
+the preview file atomically. The final video still uses the full decoder.
+`--preview-every` counts video updates (default 1, H3 has 49 updates at 50 steps).
+If both CPU slots are busy, the worker skips the update. The request waits for
+accepted previews to finish. Set `OMP_NUM_THREADS` to suit your CPU.
+
+For `br serve --video`, configure `--preview-decoder` on the server. Opt in on
+each POST to `/v1/videos` with a fresh random `preview_id` (16–64 letters,
+digits, underscores or hyphens) and optionally `preview_every`. While the POST
+runs, poll `GET /v1/videos/{preview_id}/preview`. A 202 means pending, a 200
+returns the latest MP4 and `X-Preview-Step`, and a 404 means unknown or expired.
+The POST returns the final video as usual. IDs expire 30 seconds after success
+or immediately on error or disconnect. Duplicate live IDs return 409. The
+server retains up to twice `--max-pending` entries, each at most 4 MiB.
+
+Both commands accept `--preview-buffer-mib` (default 16 per slot). The first
+preview allocates one GPU slot and two pinned host slots for the worker lifetime.
+The CPU decoder and its working memory are additional. If the latent exceeds a
+slot, generation continues without previews. Check the `preview` field in
+metrics for counts and errors.
+
+### Asynchronous video jobs
+
+With `br serve --video`, POST the same request to `/v1/video-jobs` to receive
+a job ID immediately. Disconnecting leaves the job running. GET that path to
+list jobs or append `/{id}` for status. Submitted updates can be ahead of the GPU.
+PATCH the job with `{"priority": 1}` to move it ahead of queued jobs with lower
+priority (default 0, FIFO for ties). DELETE cancels it. Active cancellation waits
+for a safe boundary and outstanding GPU work. GET `/{id}/content` under the same
+path to download the result. Keep the service local. Clients share the queue.
+The worker retains up to 32 terminal jobs and 512 MiB of results for 30 minutes.
+A restart clears jobs. Blocking requests still use `/v1/videos`.
+Invalid dimensions or a missing required preview decoder return HTTP 422 even
+when the queue is full. For HTTP 429, check that the batch fits the configured
+capacity before retrying when space frees up.
+
+Set `"stop_after": 10` on an async job to pause after exactly ten updates.
+Choose a value below the total (H3 uses steps minus one). For a live pause,
+POST `/v1/video-jobs/{id}/pause`. Poll until `paused` and check `paused_at`.
+Work already queued on the GPU can delay a live pause. If the last update
+has already been submitted, the job finishes. POST `/v1/video-jobs/{id}/resume`
+to enqueue the remaining updates with the original inputs. A job that has
+never paused returns 409 on resume. Repeating a successful resume while the
+job is queued or running does not enqueue it twice. The metrics header covers
+only the final run after a pause. DELETE discards the checkpoint.
+The server reserves up to eight 128 MiB CPU slots. A paused
+job expires after 30 minutes and frees the worker immediately.
+
+### Compare video candidates
+
+Start the server with `--preview-decoder` and open `http://127.0.0.1:8000/video`.
+Use one prompt per line and comma-separated seeds. The worker runs each
+combination serially and keeps the noisy state on CPU while you compare
+silent previews. Resume individual takes or choose **Keep only this** to
+discard the other candidates. Refreshing the page reconnects to the queue.
+
+For four takes use `--max-pending 4` or higher. For example, POST to
+`/v1/video-groups` with the following JSON.
+
+```json
+{"prompts":["A pelican rides a bicycle"],"seeds":[41,42,43,44],"steps":50,"stop_after":10}
+```
+
+The response contains the group ID and jobs in prompt order, then seed order.
+The whole group must fit the available queue, preview and checkpoint slots
+(up to eight takes). Rejected groups leave the queue and existing results intact.
+Poll `GET /v1/video-jobs` until each take is paused at
+the selected update. Check `review_ready` before fetching the MP4 with
+`candidate.preview_id`. A failed preview leaves the checkpoint resumable.
+If you pause a take again later, the page shows the original preview and its update number.
+POST `{"keep":["JOB_ID"]}` to `/v1/video-groups/{group}/select` to resume
+the listed jobs and discard the rest. An empty list discards the entire group.
 
 ## Environment variables
 

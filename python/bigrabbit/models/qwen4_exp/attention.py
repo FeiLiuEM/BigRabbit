@@ -64,14 +64,15 @@ class Qwen4ExpIndexer(BaseOP):
         self.q_layernorm = GemmaPlusOneRMSNorm(self.head_dim, eps=self.eps)
         self.k_layernorm = GemmaPlusOneRMSNorm(self.head_dim, eps=self.eps)
         # The backend reuses this table; allocate it before the runtime measures free memory.
+        # The cache keys on the argument order, so it must match the backend's call.
         rotary = config.rotary_config
         get_rope(
             head_dim=self.head_dim,
             rotary_dim=rotary.rotary_dim,
-            mrope_section=getattr(rotary, "mrope_section", None),
             max_position=rotary.max_position,
             base=rotary.base,
             rope_scaling=tuple(rotary.scaling.items()) if rotary.scaling else None,
+            mrope_section=getattr(rotary, "mrope_section", None),
         )
 
     def forward(self, x: torch.Tensor) -> QSAIndexerInputs:
@@ -143,6 +144,10 @@ class Qwen4ExpAttention(BaseOP):
     @nvtx_annotate("QSA")
     def forward(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
         backend = get_global_ctx().attn_backend
+        if (x.is_cuda and (not batch.uses_extend_path or batch.is_speculative_verify)
+                and hasattr(backend, "qsa_preselect")):
+            attend = backend.qsa_preselect(lambda: self.indexer.forward(x), self.layer_id, batch)
+            return self._attend(x, batch.get_attn_positions(), attend, True)
         return self.attend(x, batch.get_attn_positions(), lambda q, k, v, index: backend.qsa_forward(
             q, k, v, index, self.layer_id, batch))
 
@@ -151,6 +156,13 @@ class Qwen4ExpAttention(BaseOP):
         """``keys=False`` (``split`` only): ``attend`` reads just the query, as a draft step
         over a history its round's first step stored and selected, so K, V and the index keys
         are not computed."""
+        def indexed(q, k, v):
+            return attend(q, k, v, self.indexer.forward(x) if keys else None)
+
+        return self._attend(x, positions, indexed, keys)
+
+    def _attend(self, x: torch.Tensor, positions: torch.Tensor,
+                attend: Callable[..., torch.Tensor], keys: bool) -> torch.Tensor:
         if hasattr(self, "qkv_proj"):
             qg, k, v = self.qkv_proj.forward(x).split(self._qkv_split, dim=-1)
         else:
@@ -161,13 +173,13 @@ class Qwen4ExpAttention(BaseOP):
         gate = qg[..., self.head_dim :].reshape(-1, self.qo_attn_dim)
         self.q_norm.forward_inplace(q)
         if k is None:  # the rope kernel rotates a key too; this one is a throwaway single head
-            k, index = q.new_empty(q.shape[0], self.head_dim), None
+            k = q.new_empty(q.shape[0], self.head_dim)
         else:
             k = k.contiguous().view(-1, self.num_kv, self.head_dim)
             self.k_norm.forward_inplace(k)
-            k, v, index = k.view(-1, self.kv_attn_dim), v.contiguous(), self.indexer.forward(x)
+            k, v = k.view(-1, self.kv_attn_dim), v.contiguous()
         q, k = self.rotary.forward(positions, q.view(-1, self.qo_attn_dim), k)
-        o = attend(q.view(-1, self.num_q, self.head_dim), k, v, index)
+        o = attend(q.view(-1, self.num_q, self.head_dim), k, v)
         return self.o_proj.forward(o.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate))
 
     def write_history(self, x: torch.Tensor, positions: torch.Tensor,

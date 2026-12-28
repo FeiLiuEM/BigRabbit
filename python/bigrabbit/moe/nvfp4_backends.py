@@ -12,9 +12,8 @@ marlin      sm_80 .. sm_99              vLLM ``fused_marlin_moe`` (W4A16
                                         dequant-in-kernel); Marlin-tiled weights
 b12x        sm_120+ and CUDA>=13        ``flashinfer`` SM12x CuTe-DSL MoE (W4A16);
                                         b12x-packed weights
-triton      anything (fallback)         BigRabbit's own Triton kernels; the native
-                                        row-major ModelOpt layout (used on sm_120 +
-                                        CUDA 12.x, where b12x cannot run)
+triton      anything (fallback)         Native ModelOpt rows, used by Triton and
+                                        optionally the grouped CUDA kernels
 ==========  ==========================  =============================================
 
 The Marlin kernels come from vLLM (not sgl-kernel) deliberately: vLLM ships the
@@ -63,6 +62,44 @@ _POST_NVFP4_BANKS = ("gate_up_packed", "gate_up_scale", "down_packed", "down_sca
 # ---------------------------------------------------------------------------
 
 
+_NVFP4_LAYOUTS = {"triton": "nvfp4", "marlin": "nvfp4_marlin", "flashinfer": "nvfp4_b12x"}
+
+
+def forced_nvfp4_format(requested: str | None) -> str | None:
+    return _NVFP4_LAYOUTS.get((requested or "").strip().lower())
+
+
+def supports_nvfp4_format(requested: str | None, layout: str | None) -> bool:
+    required = forced_nvfp4_format(requested)
+    return required is None or layout not in _NVFP4_LAYOUTS.values() or required == layout
+
+
+def check_nvfp4_format(requested: str | None, layout: str | None, source: str) -> None:
+    if not supports_nvfp4_format(requested, layout):
+        required = forced_nvfp4_format(requested)
+        raise ValueError(f"--nvfp4-backend {requested} requires {required} weights, "
+                         f"but {source} uses {layout}. Omit --nvfp4-backend or use auto.")
+
+
+def grouped_layout(dtype, down_packed, gate_up_global, down_global) -> bool:
+    # The grouped CUDA kernel reads contiguous half gains and whole 64-lane tiles.
+    return (dtype == torch.bfloat16
+            and down_packed.shape[-2] % 64 == 0 and down_packed.shape[-1] % 32 == 0
+            and gate_up_global.dtype == down_global.dtype == torch.float16
+            and gate_up_global.stride(1) == down_global.stride(1) == 1)
+
+
+def grouped_limits(device: torch.device) -> tuple[int, int]:
+    """Maximum projection blocks and routes worth overlapping with expert copies."""
+    if device.type == "cuda" and torch.version.cuda is not None:
+        arch = torch.cuda.get_device_capability(device)
+        if arch == (8, 9):
+            return 32, 1024
+        if arch == (12, 0):
+            return 384, 2048
+    return 0, 0
+
+
 def _donor_symbols_ok(backend: str) -> bool:
     """Probe the exact donor symbols the pack/forward paths below use.
 
@@ -101,7 +138,7 @@ def _donor_symbols_ok(backend: str) -> bool:
     except Exception as exc:
         logger.warning(
             f"NVFP4 {backend} backend is installed but unusable ({exc!r}); "
-            "falling back to the Triton inline-dequant backend"
+            "falling back to native NVFP4 kernels"
         )
         return False
     return True
@@ -196,16 +233,16 @@ def select_nvfp4_backend(
     ``requested`` is the ``--nvfp4-backend`` choice; a forced backend fails loudly (never
     silently degrades) when it cannot run on this hardware/toolkit:
 
-    * ``auto`` (default) -- capability pick: ``marlin`` on sm_80-99 (+ vLLM), flashinfer
+    * ``auto`` -- capability pick: ``marlin`` on sm_80-99 (+ vLLM), flashinfer
       ``b12x`` on sm_120+ (CUDA>=13 driver) when the MoE is wide enough that its tensor cores
       beat Triton at single-stream M=1 decode (``intermediate_size >= _b12x_min_intermediate()``),
-      else the portable Triton inline-dequant GEMV.
+      else the native layout, which also permits grouped CUDA kernels.
     * ``marlin`` / ``flashinfer`` / ``triton`` -- force that backend (and its bank layout),
       raising if it cannot run rather than degrading.
 
     ``activation`` is the model's routed-expert activation: the borrowed marlin/b12x
     kernels hard-code silu (their fused epilogue), so any other activation (MiniMax-M3's
-    ``swigluoai``) resolves ``auto`` to the Triton kernels -- which dispatch the
+    ``swigluoai``) resolves ``auto`` to the native kernels -- which dispatch the
     activation as a separate elementwise op -- and rejects a forced marlin/flashinfer.
     A non-None ``activation_limit`` (GLM's clipped SiLU) counts the same: those
     epilogues cannot clip.
@@ -216,7 +253,7 @@ def select_nvfp4_backend(
     import importlib.util
 
     requested = (requested or "auto").strip().lower()
-    if requested not in ("auto", "marlin", "flashinfer", "triton"):
+    if requested != "auto" and requested not in _NVFP4_LAYOUTS:
         raise ValueError(
             f"bad --nvfp4-backend={requested!r}; expected auto, marlin, flashinfer or triton"
         )
@@ -234,7 +271,7 @@ def select_nvfp4_backend(
             )
         logger.info(
             f"NVFP4 auto backend: routed experts use {expert_act}, which only the "
-            "Triton kernels support; using the Triton inline-dequant kernels"
+            "native NVFP4 kernels support"
         )
         return "triton"
     # Both projections must fit a Marlin (K, N) tile: (64, 128) or (128, 64).
@@ -282,14 +319,14 @@ def select_nvfp4_backend(
                 return "b12x"
             logger.info(
                 f"NVFP4 auto backend: b12x is runnable but moe_intermediate_size="
-                f"{intermediate_size} < {thr}; using the Triton decode kernels "
+                f"{intermediate_size} < {thr}; using native NVFP4 kernels "
                 "(faster at single-stream M=1 decode for small-I MoE; set "
                 "--nvfp4-backend flashinfer to force b12x for batched throughput)"
             )
             return "triton"
         logger.info(
             f"NVFP4 auto backend: flashinfer b12x unavailable ({reason}); "
-            "using the Triton inline-dequant decode kernels"
+            "using native NVFP4 kernels"
         )
     return "triton"  # sm_100/103, b12x unusable, or the donor package is missing
 
@@ -802,6 +839,11 @@ def b12x_fused_experts(
 
 
 __all__ = [
+    "check_nvfp4_format",
+    "supports_nvfp4_format",
+    "forced_nvfp4_format",
+    "grouped_layout",
+    "grouped_limits",
     "select_nvfp4_backend",
     "marlin_repack_layer",
     "marlin_repack_sources_inplace",

@@ -909,13 +909,14 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
-template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, typename dst_t>
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool split, typename dst_t>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, dst_t * __restrict__ dst, float * __restrict__ tmp_fixup,
         const float * __restrict__ y_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop) {
+        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop,
+        const ggml_cuda_tail tail, const int row_x) {
 
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
     constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
@@ -946,7 +947,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+        const bool in_tail = split && kb0 >= tail.start;
+        load_tiles(in_tail ? tail.x : x, tile_x, (in_tail ? row_x*tail.stride : offset_x) + kb0, tile_x_max_i, in_tail ? tail.stride : stride_row_x);
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
@@ -1003,7 +1005,8 @@ static __device__ __forceinline__ void mmq_flat_tile(const int2 * __restrict__ t
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, typename dst_t>
+// BigRabbit: only the split kernels read tail, so the others run the same instructions as without it
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, typename dst_t, bool split>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -1012,7 +1015,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntx) {
+        const uint3 ntx, const ggml_cuda_tail tail) {
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT) {
@@ -1107,10 +1110,10 @@ static __global__ void mul_mat_q(
         const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
         constexpr bool fixup = false;
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, split>
             (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
+             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, tail, it*I);
         return;
     }
 
@@ -1202,10 +1205,10 @@ static __global__ void mul_mat_q(
         const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, split>
             (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
+             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, tail, it*I);
 
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -1287,10 +1290,46 @@ static __global__ void mul_mat_q(
     const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
-    mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
+    mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, split>
         (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
          stride_row_x, ncols_y, stride_col_dst,
-         tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
+         tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, tail, it*I);
+}
+
+// With fewer output tiles than SMs, many stream-K blocks can contribute to one tile.
+// Visit only the blocks which produced data, in the same reverse order as the fixup,
+// and write bf16 directly. The block that finished the tile already wrote its sum to dst.
+static __global__ void mmq_merge_dense_bf16(
+        const float * __restrict__ dst, const float * __restrict__ partial, nv_bfloat16 * __restrict__ out,
+        int rows, int cols, int stride, int I, int J, int steps, int blocks, uint3 total_steps) {
+    const int tile = blockIdx.z * gridDim.y + blockIdx.y;
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = blockIdx.z * I + k % I;
+    const int j = blockIdx.y * J + k / I;
+    if (k >= I * J || i >= rows || j >= cols) {
+        return;
+    }
+
+    // Block b starts at floor(b * total_steps / blocks), so step s (1-based)
+    // belongs to floor((s * blocks - 1) / total_steps).
+    const int end = (tile + 1) * steps;
+    float sum = 0.0f;
+    if (total_steps.z < blocks) {
+        // Some blocks are empty. Each step has a separate producer.
+#pragma unroll 8
+        for (int s = end - 1; s > end - steps; --s) {
+            const int b = fastdiv(s * blocks - 1, total_steps);
+            sum += partial[b * (I * J) + k];
+        }
+    } else {
+        const int first = fastdiv((end - steps + 1) * blocks - 1, total_steps);
+        const int last  = fastdiv(end * blocks - 1, total_steps);
+#pragma unroll 8
+        for (int b = last - 1; b >= first; --b) {
+            sum += partial[b * (I * J) + k];
+        }
+    }
+    out[j * stride + i] = mmq_cast<nv_bfloat16>(dst[j * stride + i] + sum);
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
@@ -1451,6 +1490,7 @@ struct mmq_args {
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     const int2 * tile_map = nullptr; // Flat MoE grid: the (expert, column tile) of each of the ntx_flat grid columns.
     int ntx_flat = 0;
+    ggml_cuda_tail tail;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -1493,16 +1533,26 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
 
-    const auto run = [&](auto * dst, const dim3 & block_nums, float * tmp_fixup) {
+    const auto run_kernel = [&](auto split_t, auto * dst, const dim3 & block_nums, float * tmp_fixup) {
         using dst_t = std::remove_pointer_t<decltype(dst)>;
-        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, false, prec_src1, dst_t>), nbytes_shared);
-        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J,  true, prec_src1, dst_t>), nbytes_shared);
-        mul_mat_q<type, J, fallback, prec_src1, dst_t><<<block_nums, block_dims, nbytes_shared, stream>>>
+        constexpr bool split = decltype(split_t)::value;
+        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, false, prec_src1, dst_t, split>), nbytes_shared);
+        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J,  true, prec_src1, dst_t, split>), nbytes_shared);
+        mul_mat_q<type, J, fallback, prec_src1, dst_t, split><<<block_nums, block_dims, nbytes_shared, stream>>>
             (args.x, args.y, args.ids_dst, args.expert_bounds, args.tile_map, dst, tmp_fixup, args.y_scale,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd);
+             ntx_fd, args.tail);
+    };
+    const auto run = [&](auto * dst, const dim3 & block_nums, float * tmp_fixup) {
+        if constexpr (ggml_cuda_has_split_kernels(type)) {
+            if (args.tail.x) {
+                run_kernel(std::true_type{}, dst, block_nums, tmp_fixup);
+                return;
+            }
+        }
+        run_kernel(std::false_type{}, dst, block_nums, tmp_fixup);
     };
 
     // BigRabbit: the fixup kernel adds partial sums into an fp32 dst, so a bf16 dst that needs it is computed in fp32 first.
@@ -1532,6 +1582,17 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
         if (fixup) {
             CUDA_CHECK(cudaGetLastError());
+            if (GGML_CUDA_CC_IS_NVIDIA(cc) && args.dst.type == GGML_TYPE_BF16 &&
+                    !args.ids_dst && ntzw == 1 && args.ncols_x % config.K_vram == 0) {
+                const int steps = args.ncols_x / config.K_vram;
+                constexpr int threads = 256;
+                const int cols = std::min<int>(J, args.ncols_dst);
+                const dim3 grid((config.I * cols + threads - 1) / threads, ntx, nty);
+                mmq_merge_dense_bf16<<<grid, threads, 0, stream>>>(
+                    dst_float, tmp_fixup, (nv_bfloat16 *) args.dst.p, args.nrows_x, args.ncols_dst, args.nrows_dst,
+                    config.I, J, steps, block_nums.x, init_fastdiv_values(ntx * nty * steps));
+                return;
+            }
             const dim3 block_nums_fixup(block_nums.x, config.I/warp_size, 1);
             const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
             mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
@@ -1562,7 +1623,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
     // The fixup kernel does not read tile_map, so a flat MoE grid always runs one tile per block.
-    const dim3 block_nums_stream_k(args.tile_map || (GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90) ? ntiles_dst : nsm, 1, 1);
+    // A single K step belongs to one block. Splitting the grid adds a fixup with nothing to merge.
+    const bool single_step = type == GGML_TYPE_Q8_0 && args.ncols_x == config.K_vram;
+    const bool whole_tiles = args.tile_map || (GGML_CUDA_CC_IS_NVIDIA(cc) && (single_step || tiles_efficiency_percent >= 90));
+    const dim3 block_nums_stream_k(whole_tiles ? ntiles_dst : nsm, 1, 1);
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
@@ -1683,9 +1747,9 @@ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
 
 // -------------------------------------------------------------------------------------------------------------------------
 
-// BigRabbit: under ids, ncols_max > 0 bounds the tokens any one expert gets and sizes the tile grid; otherwise the grid is flat, see ggml_cuda_launch_mm_ids_tile_map
+// BigRabbit: under ids, ncols_max > 0 bounds the tokens any one expert gets and sizes the tile grid; otherwise the grid is flat, see ggml_cuda_launch_mm_ids_tile_map; src0_tail holds the last block columns of src0
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        int64_t ncols_max = -1, bool inactive_ids = false, int64_t tile_experts = 0);
+        int64_t ncols_max = -1, bool inactive_ids = false, int64_t tile_experts = 0, const ggml_tensor * src0_tail = nullptr);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);

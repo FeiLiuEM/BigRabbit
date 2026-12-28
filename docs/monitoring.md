@@ -47,10 +47,14 @@ fields are `null` and counters are 0.
 | `cuda_graph` | object | `enabled`; replays per graph phase (`target_decode`, `draft`, `verify`, `commit`); `speculative_eager` counts of speculative forwards that ran without a graph; `replay_shapes[]` (`phase`, `batch_size`, `query_tokens`, `physical_query_tokens`, `replays`); `capture_seconds`; `extra_reserved_bytes` held by the captured graphs. | Always |
 | `gdn_replayssm` | object | Experimental ReplaySSM drafter state: `active` plus token and flush counters. | Always; `active` is true only when `--speculative-num-steps` is given explicitly, otherwise false with counters at 0 |
 | `execution.requested` | object | What the command line asked for: `batching_policy`, `speculative_method`, `speculative_num_steps`, `speculative_draft_model_path`, `mtp_experts`, `speculative_phase`, `dense_quant`, `embedding_placement`, `kv_dtype`, `kv_placement`. | Always |
-| `execution.effective` | object or null | What the worker resolved: `moe_backend` (null for dense models), `moe_hybrid_fetch_fraction` (the split of many misses), `moe_hybrid_fetch_costs_us` (the benched fixed and per-expert µs of a fetch, `c_pcie`/`t_pcie`, and of a CPU miss, `c_cpu`/`t_cpu`; at TP > 1 the mean over the ranks, which all use it), `batching_policy`, `dense_quant` (`gguf` for a GGUF model: the projections run in the types the file stores per tensor, Q8_0, Q4_K, ...), `embedding_placement`, `kv_dtype`, `kv_placement`, `drafter`, `mtp_experts` (null unless MTP drafts), `speculative_num_steps`, `speculative_phase` (null without speculation), `thinking_budget_ratio` (null without a reasoning parser), `cuda_graph.batch_sizes`, `cuda_graph.speculative`. | Ready; null before |
+| `execution.effective` | object or null | What the worker resolved: `moe_backend` (null for dense models), `moe_hybrid_fetch_fraction` (the split of many misses), `moe_hybrid_fetch_costs_us` (the benched fixed and per-expert µs of a fetch, `c_pcie`/`t_pcie`, and of a CPU miss, `c_cpu`/`t_cpu`; at TP > 1 the mean over the ranks, which all use it), `batching_policy`, `dense_quant` (`gguf` for a GGUF model: the projections run in the types the file stores per tensor, Q8_0, Q4_K, ...), `embedding_placement`, `kv_dtype`, `kv_placement`, `drafter`, `mtp_experts` (null unless MTP drafts), `speculative_num_steps`, `speculative_phase` (null without speculation), `thinking_budget_ratio` (null without a reasoning parser or segmented replies), `cuda_graph.batch_sizes`, `cuda_graph.speculative`. | Ready; null before |
 | `cuda_graph.hybrid_replay[]` | list | One entry per eligible single-request target graph. `phase` and `rows` identify it. `comparisons` counts completed trials. `selected` gives the last winner (`mixed` or `fetch_all`) or `measuring` before the first decision. | Ready |
+| `execution.effective.speculative_max_requests` | int or null | Stop drafting above this many simultaneous decode requests. Null means no separate limit or drafting is off. Check `speculative.enabled` to distinguish them. | Ready |
+| `execution.effective.cuda_graph.speculative_max_bs` | int | Largest batch covered by speculative CUDA graphs. Zero means no speculative graphs. Larger batches can still draft and verify without graphs. | Ready |
 | `execution.effective.moe_hybrid_fetch_costs_us` | object | `by_pool` lists PCIe fixed, PCIe per expert, CPU fixed and CPU per expert costs during overlap. `standalone_by_pool` lists the two standalone unit costs. `t_cpu_by_rows_by_pool` covers 1–8 rows per expert. When layouts share a pool, the pool shows its first layout and `by_layout` gives the prices and layer IDs for each. | Priced hybrid |
 | `execution.fallback_reasons[]` | list | One `{feature, reason, detail}` per automatic choice that fell back from the requested setting. | Always; `[]` when nothing fell back |
+| `execution.resources.dense_stream` | object | With `--stream-layers`, reports the streamed layer count (`layers`), pinned bytes (`host_bytes`, staging buffers only for the disk backend) and GPU slot bytes (`device_bytes`). | Ready |
+| `execution.resources.dense_split` | object | With part of the feed-forwards in host memory (`--dense-split`): groups of 256 channels per feed-forward (`groups`), of them copied to the GPU in each step (`copy`) and computed by the CPU (`cpu`), the tokens per step from which all are copied (`copy_rows`), what the start was short of (`short_bytes`, 0 for a split set by hand), the context in use (`context_tokens`) and the model's own limit (`model_context_tokens`), pinned bytes (`host_bytes`), GPU slot bytes (`device_bytes`) and the measured `speeds` in GB/s. | Ready |
 | `execution.resources` | object or null | Buffers held now: `host_tables` (`rank`, `requested_backend`, `effective_backend`, `fallback_reason`, `resident_value_bytes`, `tables[]`), `speculative_graph_reserved_bytes`, `cuda_graph_device_bytes`, `cpu_executor_pinned_io_bytes`, `expert_kernels` (null unless the expert kernel reports). | Ready |
 | `speculative.enabled` | bool | Whether speculative decoding is on (`execution.effective.speculative_num_steps > 0`). | Always |
 | `speculative.max_draft_steps` | int | Draft tokens proposed per step. | Always; 0 when off |
@@ -59,15 +63,15 @@ fields are `null` and counters are 0.
 | `speculative.verify_steps`, `.verify_positions`, `.verify_physical_positions` | int | Verification forwards, verified positions, and the padded positions they ran as. | Always |
 | `speculative.verify_rounds`, `.verify_requests` | object | `inwave`/`outwave` counts of verification rounds and of requests they covered. | Always |
 | `speculative.fallback_requests` | object | Decode requests that ran autoregressively instead of speculating, by reason. | Always |
-| `speculative.clipped_requests` | object | Requests that speculated with a shorter draft: `tail` (their own output ended) or `capacity`. | Ready |
+| `speculative.clipped_requests` | object | Counts of shorter drafts by cause. `tail` means the output cap, `capacity` a resource limit and `thinking_budget` the point where the model may need to switch to its answer. | Ready |
 | `speculative.state_slot_stops` | int | Speculative steps stopped for lack of a linear-attention state slot. | Ready |
 | `speculative.windows` | object | Decode windows by batch size, each with `ar` and `draft` subtotals: timing (`gpu_ms`, `wall_ms`, `completion_ms`), rows and tokens, and MoE expert rows `expert_active`, `expert_misses`, `expert_fetched` (copied over PCIe before the GEMM) and `expert_admitted` (computed on the CPU, then copied in for the next step). `expert_supplied` equals `expert_misses`; hybrid diagnostic counters `expert_replaced_recent` and `expert_missed_again` are defined below. | Always |
-| `speculative.draft_length_histogram[]` | list of int | Index `n` counts steps that accepted `n` drafts; length `max_draft_steps + 1`. | Always |
+| `speculative.draft_length_histogram[]` | list of int | Index `n` counts the rounds of single requests that proposed `n` drafts, accepted or not; length `max_draft_steps + 1`. | Always |
 | `scheduling` | object or null | Includes `policy.requested`/`policy.effective`, `waves` completed, `rides` (decode groups that joined a wave), `last_wave` shape, and the counters below. | `wave` batching, a concurrency strategy or prefill ahead (the defaults); null otherwise |
 | `scheduling.prefetch_attempts`, `.prefetch_successes`, `.prefetch_skipped_capacity` | int | One attempt per transition between expert groups, regardless of tile count. Counts successful prefetches and transitions where the two groups could not fit together. | Wave batching |
 | `scheduling.last_wave.prefetch` | bool | True once at least one next group has been prefetched in this wave. | After the first wave opens |
-| `scheduling.concurrency.aimd` | object | AIMD: `target`, `origin` (the target a try is judged against), `phase` (`probe` or `climb`), `rounds`, `halvings`, `paused`, `history` (the last 32 tries `{phase, origin, tried, before, tokens_per_s, after, won}` and events `{event, target, next}`). See [concurrency control](cli.md). | `--concurrency-control aimd` |
-| `scheduling.concurrency.learn` | object | The learner: `phase` (`start`, `init`, `follow`), `k_b`, `k_a`, `first_round`, `rounds`, `target`, `paused`, `reverts`, `reason`, `beyond_tolerance`, `deviations`, `last_round`, `prices` (`miss_ms`, `read_ms`), `alpha`, `beta`, `samples`, `base`, `ms_per_token`, `banned`, `noise`. | `--concurrency-control learn` |
+| `scheduling.concurrency.aimd` | object | AIMD: `target`, `origin` (the settled limit, which a try that wins replaces; differs from `target` only during a try; in `history`, what ran before the try), `phase` (`probe`, `climb` or `fixed`), `rounds`, `halvings`, `paused`, `history` (the last 32 tries `{phase, origin, tried, before, tokens_per_s, after, won}` and events `{event, target, next}`). See [concurrency control](cli.md). | `--concurrency-control aimd` |
+| `scheduling.concurrency.learn` | object | The learner: `phase` (`start`, `follow`), `rounds`, `target`, `paused`, `reason`, `beyond_tolerance`, `deviations`, `last_round`, `prices` (`miss_ms`, `read_ms`), `alpha`, `beta`, `samples`, `base`, `ms_per_token`. | `--concurrency-control learn` |
 | `scheduling.concurrency.prefill_ahead` | object | `asks`, `prefetched` (prompts parked on the host), `prefetch_restored`, `prefetch_lost`, `parked` (parked now), `last_park_s`. | `--prefill-ahead on` |
 | `scheduling.concurrency.switched` | list | `{from, to, reason}` for each strategy AIMD replaced. | After a replacement |
 | `engine` | object or null | The scheduler's cumulative engine counters, sent about once a second while it works and once when it goes idle; see [Engine output and phase rates](#engine-output-and-phase-rates). The same report refreshes `speculative`, `cuda_graph`, `gdn_replayssm`, `shared_pool` and `vram_bytes`, which otherwise move only with generation replies, so they keep moving while Safety holds a turn. `sample_time_s` (same monotonic clock as the top-level `sample_time_s`), `sample_age_s` (top-level `sample_time_s` minus it), `output_tokens_total`, `held_tokens` (not cumulative: output the delivery gate holds back right now from requests still running, retained but not yet released; 0 without an active Safety policy), `wave_prefill_rows_total`, `wave_seconds_total`, `decode_tokens_total`, `rider_tokens_total`, `decode_seconds_total`. `safety` is null without a Safety plan, else what the monitor's commits cost the scheduler: `commits_total`, `commit_ms_total` and its phases `drain_ms_total` (delivering and routing the observed rows), `rows_ms_total`, `attention_ms_total` (page masses), `score_ms_total` (probes) and `policy_ms_total` (policies and reports). Divide a counter's growth by the growth of `commits_total` for the time per round. | Null (missing, not zero) until the first engine report reaches the server, which can be as late as the first generation request |
@@ -134,6 +138,11 @@ usable expert slots are `expert_owned_slots + expert_lent_slots - prefill_claime
 and held bytes likewise less `prefill_claimed_bytes`. `expert_address_slots` is reserved
 address capacity, not physical residency. Use these counters and the rank snapshots
 for changing residency; `geometry.experts` is a startup/rebuild snapshot.
+
+With `--dense-split auto` on a GPU too small for the model, these fields describe the
+feed-forwards instead: `weight_layers` is their number, `weight_lent_layers` how many are
+completely on the GPU now and `weight_lent_bytes` the memory this takes. `weight_loans` and
+`weight_recalls` count how often layers returned or left. One such event can move several layers.
 
 In `prefix_cache.runtime.components`, `page_table` and `token_pool` report reserved
 virtual addresses in `address_bytes` and physical blocks in `held_bytes`. At one million
@@ -540,13 +549,16 @@ bodies; it is not a durable store of these completion records.
 With automatic expert slots, prefill shares a fixed set of slots with experts.
 At startup a full tile measures whole allocator segments. After matching the
 prompt prefix, admission reserves space for the uncached rows, any concurrent
-decode rows, KV and request state together. Extra space comes from idle blocks
-and then from optional expert slots. If the batch still won't fit, admission
-tries a smaller chunk. Completed batches release unused blocks even when
+decode rows, KV and request state together. With `kv-hybrid`, the allocator uses
+idle blocks, then reclaims backed history beyond the readers' allowances before
+recalling extra expert slots. If space is still short it can evict cold prefixes
+and release backed pages within the allowances. Admission can retry with a
+smaller chunk. Completed batches release unused blocks even when
 another prompt is waiting. Each expert pool keeps its execution minimum.
 
 `GET /v1/cache/status` reports both in `prefix_cache.runtime`.
 
+- `oom_requeued` counts decoding requests queued for recomputation after a prefill OOM. A single failed wave can add several requests. The count includes replays that later fail or are cancelled.
 - `prefill_reserved_slots` counts slots available to the fixed arena.
   `prefill_claimed_slots`, `prefill_claimed_per_pool` and `prefill_claimed_bytes`
   track current use. `prefill_claims` and `prefill_returns` count handovers.

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Callable
 
 import torch
 
-from bigrabbit.core import Batch
+from bigrabbit.core import Batch, Req
 from bigrabbit.distributed import DistributedCommunicator
 from bigrabbit.engine import ForwardOutput
 from bigrabbit.engine.sample import make_device_tensor
@@ -72,14 +72,34 @@ class _Commit:
         for part in self.parts:
             part.commit_device(retained, mask)
 
-    def commit(self, retained, rollback) -> None:
+    def commit(self, retained, rollback) -> bool:
+        """True without the memory to roll back: those requests have ended, but their states are
+        wrong for the prefix cache, the only one that would still read them."""
+        wrong, engine = False, self.owner.engine
         if any(rollback):
-            self.commit_device(make_device_tensor(retained, torch.int32, self.owner.engine.device),
-                               make_device_tensor(rollback, torch.bool, self.owner.engine.device))
+            if self.target is not None:
+                # Drain rereads execution-stream indices after the next round has launched.
+                stream = torch.cuda.current_stream(engine.device)
+                for tensor in self.target.commit_buffers:
+                    tensor.record_stream(stream)
+            try:
+                self.commit_device(make_device_tensor(retained, torch.int32, engine.device),
+                                   make_device_tensor(rollback, torch.bool, engine.device))
+            except (torch.OutOfMemoryError, MemoryError) as exc:
+                if not engine.can_recover_oom(exc):
+                    raise
+                wrong = True
         for part in self.parts:
             part.finish(retained)
         if self.release is not None:
             self.release()
+        return wrong
+
+
+def _at_budget(req: Req, drafts: int) -> bool:
+    """A round emits one target token after the drafts."""
+    return (req.draft_until is not None and req.draft_until < req.max_device_len
+            and req.device_len + drafts + 1 == req.draft_until)
 
 
 class SpeculativeDecoder:
@@ -122,7 +142,7 @@ class SpeculativeDecoder:
         self.verify_requests = {"inwave": 0, "outwave": 0}
         # Decode requests that ran AR instead of SD, by reason.
         self.fallback_requests: dict[str, int] = {}
-        # Requests that ran SD with a shorter draft: cut by their own output tail or by a resource.
+        # Requests that ran SD with a shorter draft, by the limit that shortened it.
         self.clipped_requests = {"tail": 0, "capacity": 0}
         self.state_slot_stops = 0
         self.draft_length_histogram = [0] * (engine.config.speculative_num_steps + 1)
@@ -170,6 +190,7 @@ class SpeculativeDecoder:
             if cache.swa_available_size < batch.size * config.speculative_num_steps:
                 cache.maybe_free_swa_out_of_window(batch.reqs, force=True)
             windows = cache.swa_available_size
+        steps = config.draft_steps(batch.size)
         lengths = []
         kv_short = False
         for req, reserved in zip(batch.reqs, batch.speculative_reserved_ends
@@ -179,7 +200,10 @@ class SpeculativeDecoder:
             if windows is not None:
                 capacity = min(capacity, (first_page + windows // page_size) * page_size - req.device_len)
             # A request ending its thinking takes one forced token per step.
-            wanted = 0 if forcing(req) else max(0, min(config.speculative_num_steps, req.remain_len - 1, budget))
+            remaining = req.remain_len
+            if req.draft_until is not None:
+                remaining = min(remaining, req.draft_until - req.device_len)
+            wanted = 0 if forcing(req) else max(0, min(steps, remaining - 1, budget))
             length = max(0, min(wanted, capacity))
             kv_short |= length < wanted
             lengths.append(length)
@@ -203,7 +227,7 @@ class SpeculativeDecoder:
         """Draft lengths of the round this batch would run here, None for AR: from the phase
         and the output tails only, reserving nothing. Admission may still shorten or refuse
         it for capacity."""
-        steps = self.engine.config.speculative_num_steps
+        steps = self.engine.config.draft_steps(batch.size)
         lengths = [min(steps, req.remain_len - 1) for req in batch.reqs]
         if not self.allows(in_wave) or not any(lengths):
             return None
@@ -236,9 +260,9 @@ class SpeculativeDecoder:
     def forward(self, forward_input: ForwardInput) -> ForwardOutput | None:
         """One decode step outside a prefill wave: SD when allowed, else AR."""
         batch = forward_input.batch
-        waiting_ar = (self.control is not None and self.control.waiting is not None
-                      and self.control.waiting[1] == 0)
-        if waiting_ar and batch.speculative_anchor_device is not None:
+        ar = (not self.engine.config.draft_steps(batch.size) or self.control is not None
+              and self.control.waiting is not None and self.control.waiting[1] == 0)
+        if ar and batch.speculative_anchor_device is not None:
             # Retire an unprofitable drafter on the ordinary AR path.
             return None
         window = self.windows.begin(batch.size)
@@ -287,13 +311,14 @@ class SpeculativeDecoder:
 
     def admit(self, batch: Batch, window: Window) -> list[int] | None:
         """Admit each request's legal draft length before writing provisional state."""
-        steps = self.engine.config.speculative_num_steps
+        steps = self.engine.config.draft_steps(batch.size)
         lengths, kv_short = self._draft_lengths(batch)
         limited = self.cache.limit_speculation(lengths)
         if any(lengths) and not any(limited):
             self.state_slot_stops += 1
         if not any(lengths):
-            reason = "kv_capacity" if kv_short else "thinking_budget" if any(map(forcing, batch.reqs)) else "tail"
+            reason = ("request_limit" if not steps else "kv_capacity" if kv_short else
+                      "thinking_budget" if any(forcing(req) or _at_budget(req, 0) for req in batch.reqs) else "tail")
         elif not any(limited):
             reason = "state_capacity"
         else:
@@ -326,7 +351,8 @@ class SpeculativeDecoder:
             if forcing(req):
                 continue
             if length < min(steps, req.remain_len - 1):
-                self.clipped_requests["capacity"] += 1
+                reason = "thinking_budget" if _at_budget(req, length) else "capacity"
+                self.clipped_requests[reason] = self.clipped_requests.get(reason, 0) + 1
             elif length < steps:
                 self.clipped_requests["tail"] += 1
         return lengths
@@ -378,6 +404,40 @@ class SpeculativeDecoder:
             self.uncommitted.commit([0] * window.size, [])
             self.uncommitted = None
 
+    def _prepare_query(self, batch, verify, draft, window):
+        lengths = draft.lengths
+        if batch.size == 1 and lengths[0] and self.comm is None and draft.probabilities is None:
+            from bigrabbit.kernel.triton.verify_one import prepare_one
+
+            graphs = self.engine.graph_runner.speculative
+            defer = (not window.in_wave and draft.history is None and not self.drafter.uses_target_state
+                     and self.engine.ctx.observer is None and graphs is not None and graphs.by_rows
+                     and graphs.covers_verify(1, lengths[0] + 1))
+            return prepare_one(verify, batch.query_lengths_device, draft, self.engine,
+                               self.table.token_pool, P_MIN, defer=defer)
+
+        active = (torch.ones(batch.size, dtype=torch.int32, device=self.engine.device)
+                  if batch.query_lengths_device is None else (batch.query_lengths_device > 0).int())
+        if any(lengths):
+            caps = make_device_tensor(lengths, torch.int32, self.engine.device)
+            kept = (draft.confidence >= P_MIN).to(torch.int32).cumprod(1).sum(1)
+            kept = torch.minimum(kept, caps).to(torch.int32)
+            if self.comm is not None:
+                self.comm.broadcast(kept)
+        else:
+            kept = torch.zeros_like(active)
+        limits = make_device_tensor([req.max_device_len for req in batch.reqs], torch.int32, self.engine.device)
+        remaining = (limits - batch.query_starts_device - 1).clamp_min(0)
+        counts = torch.minimum(kept + 1, remaining) * active
+        if draft.probabilities is not None:
+            kept = (counts - 1).clamp_min(0)
+            positions = torch.arange(draft.probabilities.shape[1], device=self.engine.device)
+            draft.probabilities.masked_fill_(positions[None, :, None] >= kept[:, None, None], 0)
+
+        verify.query_lengths_device = counts
+        verify.query_indptr_device = torch.cat((counts.new_zeros(1), counts.cumsum(0, dtype=torch.int32)))
+        verify.query_rows = torch.stack((batch.query_starts_device, counts)).tolist()
+
     def start(self, batch: Batch, lengths: list[int], *, window: Window) -> SpeculativeRound:
         """Draft the admitted lengths and prepare the verification batch."""
         self.ar_input = None
@@ -388,8 +448,6 @@ class SpeculativeDecoder:
         if batch.query_starts_device is None:
             batch.query_starts_device = make_device_tensor(
                 [start - 1 for start in starts], torch.int32, self.engine.device)
-        active = (torch.ones(batch.size, dtype=torch.int32, device=self.engine.device)
-                  if batch.query_lengths_device is None else (batch.query_lengths_device > 0).int())
         # The views a shared runtime reserved the draft pages for at admission.
         views = self.draft_views or [copy(req) for req in batch.reqs]
         state = self.cache.begin_speculation(
@@ -409,41 +467,36 @@ class SpeculativeDecoder:
         if self.control is not None:
             self.control.mark(window)
         lengths = draft.lengths
-        if any(lengths):
-            caps = make_device_tensor(lengths, torch.int32, self.engine.device)
-            kept = (draft.confidence >= P_MIN).to(torch.int32).cumprod(1).sum(1)
-            kept = torch.minimum(kept, caps).to(torch.int32)
-            if self.comm is not None:
-                self.comm.broadcast(kept)
-        else:
-            kept = torch.zeros_like(active)
-        limits = make_device_tensor([req.max_device_len for req in batch.reqs], torch.int32, self.engine.device)
-        remaining = (limits - batch.query_starts_device - 1).clamp_min(0)
-        counts = torch.minimum(kept + 1, remaining) * active
-        if draft.probabilities is not None:
-            kept = (counts - 1).clamp_min(0)
-            positions = torch.arange(draft.probabilities.shape[1], device=self.engine.device)
-            draft.probabilities.masked_fill_(positions[None, :, None] >= kept[:, None, None], 0)
-
-        # The verify batch holds only the positions the gate kept: reading the kept counts here
-        # (the round's one wait on the device) sizes it, and picks its graph, by the real rows.
-        query_rows = torch.stack((batch.query_starts_device, counts)).tolist()
-        kept_lengths = [max(count - 1, 0) for count in query_rows[1]]
+        verify = Batch(views, is_speculative_verify=True, replay_shapes=window.replay_shapes,
+                       query_starts_device=batch.query_starts_device)
+        pending = self._prepare_query(batch, verify, draft, window)
+        # Row-packed graphs take active lengths from the device. Queue metadata for
+        # the admitted span before waiting for the host's exact graph width.
+        kept_lengths = lengths if pending else [max(count - 1, 0) for count in verify.query_rows[1]]
         # Target attention overwrites every provisional query, layer by layer,
         # while retaining only the already verified prefix before the round.
         for req, start, length in zip(views, starts, kept_lengths, strict=True):
             req.cached_len, req.device_len = start - 1, start + length
-        verify = Batch(views, is_speculative_verify=True,
-                       replay_shapes=window.replay_shapes,
-                       query_starts_device=batch.query_starts_device,
-                       query_lengths_device=counts, query_rows=query_rows,
-                       query_indptr_device=torch.cat((torch.zeros(1, dtype=torch.int32, device=counts.device),
-                                                      counts.cumsum(0, dtype=torch.int32))))
         if state is not None:
             state.prepare_verify(verify, kept_lengths)
         verify.padded_reqs = verify.reqs
         verify_input = self.prepare(verify)
-        verify.input_ids = self.table.token_pool[verify_input.input_tuple]
+        if pending:
+            self.engine.graph_runner.speculative.stage_verify(verify)
+            shape, copied = pending
+            copied.synchronize()
+            verify.query_rows = shape.tolist()
+            width = max(1, verify.query_rows[1][0])
+            if width < verify.positions.numel():
+                views[0].device_len = starts[0] - 1 + width
+                verify.positions = verify.positions[:width]
+                verify.out_loc = verify.out_loc[:width]
+                verify.input_ids = verify.input_ids[:width]
+                verify.query_requests_device = verify.query_requests_device[:width]
+                if verify.mrope_positions is not None:
+                    verify.mrope_positions = verify.mrope_positions[:, :width]
+        if verify_input.input_tuple is not None:
+            verify.input_ids = self.table.token_pool[verify_input.input_tuple]
         if draft.history is not None:
             draft.history.verify = verify  # its real streams are the history's inputs
         return SpeculativeRound(batch, verify, draft.tokens, draft.probabilities,
@@ -492,6 +545,7 @@ class SpeculativeDecoder:
             probabilities = sampler.probabilities(logits, args)
             p = probabilities.new_zeros(size * width + 1, probabilities.shape[1])
             p.index_copy_(0, slots, probabilities)
+            del probabilities
             p = p[:-1].view(size, width, -1)
             q = round_.draft_probs
             candidates = proposals[:, :-1].long()
@@ -504,7 +558,7 @@ class SpeculativeDecoder:
             requests = torch.arange(size, device=device)
             correction = p[requests, accepted]
             if q is not None:
-                correction = (correction - q[requests, accepted]).clamp_min_(0)
+                correction.sub_(q[requests, accepted]).clamp_min_(0)
             # Inactive requests have no distribution and will commit no output.
             correction[:, 0] += (counts == 0).to(correction.dtype)
             token = torch.multinomial(correction, 1, generator=self.generator).to(torch.int32)

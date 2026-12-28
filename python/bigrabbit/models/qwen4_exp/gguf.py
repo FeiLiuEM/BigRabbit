@@ -111,13 +111,13 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
     vision = getattr(shim, "vision_config", None)
     if vision is not None:
         text.rope_parameters["mrope_section"] = kv("rope.dimension_sections")[:3]
-    hf_like = SimpleNamespace(text_config=text, model_type="qwen4_exp", architectures=list(shim.architectures),
+    # Both families use qwen4exp in GGUF. The pre-tokenizer identifies the variant.
+    model_type = "qwen4_moe" if md.get("tokenizer.ggml.pre") == "qwen4" else "qwen4_exp"
+    hf_like = SimpleNamespace(text_config=text, model_type=model_type, architectures=list(shim.architectures),
                               vision_config=vision, image_token_id=getattr(shim, "image_token_id", None),
                               mmproj_path=shim.mmproj_path)
     config = parse_config(hf_like, expert_quant="gguf")
-    # Both families use qwen4exp in GGUF. The pre-tokenizer identifies the variant.
-    placement = "overflow" if md.get("tokenizer.ggml.pre") == "qwen4" else config.preferred_kv_placement
-    return replace(config, preferred_kv_placement=placement, dense_quant="gguf", lm_head_quant="gguf",
+    return replace(config, dense_quant="gguf", lm_head_quant="gguf",
                    qwen4_args=replace(config.qwen4_args, gguf_path=path, gdn_out_heads_tiled=True,
                                       moe_tp_sum_dtype=torch.float32))
 

@@ -31,6 +31,7 @@ start with active review.
 
 For Flash-Next UD-IQ3_XXS, use the [four-shard release](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/681a69fde6ae9334a7f9405718a21fd4c85dc79a/UD-IQ3_XXS).
 The three-shard release has a different tensor layout and needs its own plan.
+[Muse Glimmer 1.5](models.md#muse-glimmer-15-30b) has no plan yet and needs `--safety-config off`.
 
 ```bash
 br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit

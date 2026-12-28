@@ -37,6 +37,8 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #define CPU_MOE_HAS_AFFINITY 1
 #else
 #define CPU_MOE_HAS_AFFINITY 0
@@ -1304,6 +1306,7 @@ struct CpuMoeExecutor {
   // group g = expert grp_expert[g], members (route r = tok*top_k+k, routing order)
   // grp_member[grp_start[g] .. grp_start[g+1]).
   static constexpr int kGroupTile = 8;
+  static_assert(kGroupTile <= BR_GGML_DOT_ROWS);
   bool nv_multi_avx2 = false;  // grouped path uses the shared-decode AVX2 multi-row dot
   bool grouped = false;        // current task runs the grouped pass1/pass2
   std::vector<int> grp_expert, grp_start, grp_member, grp_cursor, expert_slot;
@@ -1368,18 +1371,31 @@ struct CpuMoeExecutor {
   std::atomic<bool> spin_wait{false};
   bool coord_pinned = false;
 
-  alignas(64) std::atomic<int64_t> input_prep_next{0};
-  std::atomic<int64_t> p1_next{0};
-  std::atomic<int64_t> p2_next{0};
-  std::atomic<int64_t> prt_next{0};  // ds_fp4 intermediate fp8 round-trip phase
-  int64_t input_prep_total = 0, p1_total = 0, p2_total = 0, prt_total = 0;
+  // A phase of the current task ends when all its pieces are done, whoever did them: a worker that
+  // loses its core before it claims a piece holds up nobody, and one that returns after the task
+  // finds another generation in `next` and claims nothing.
+  struct Phase {
+    std::atomic<uint64_t> next{0};  // low 32 bits of the generation, pieces not yet claimed
+    std::atomic<int64_t> left{0};   // pieces not yet done
+    int64_t total = 0;
+  };
+  enum { INPUT_PREP, PASS1, MIDDLE_PREP, PASS2, NUM_PHASES };
+  alignas(64) Phase phases[NUM_PHASES];
+  alignas(64) std::atomic<uint64_t> progress{0};  // low 32 bits of the generation, open phase
   int n_iblk = 0, n_hblk = 0;
-  std::atomic<int> done_count{0};
-  std::atomic<int> bar_count{0};
-  std::atomic<int> bar_sense{0};
 
   std::vector<MoeTask*> owned_tasks;  // persistent task descriptors (graph-stable)
   std::vector<int> core_ids;          // worker tid -> logical CPU to pin to (may be empty)
+  struct alignas(64) Place {
+    std::atomic<int> cpu{-1};
+    std::atomic<bool> busy{false};  // others wait for this thread now
+#if CPU_MOE_HAS_AFFINITY
+    int thread = 0;
+    clockid_t clock{};
+#endif
+  };
+  std::vector<Place> places;          // per worker, then the coordinator
+  std::mutex swap_mtx;                // one worker at a time looks for a displaced thread
 
   // ---- Flag-based GPU<->CPU handshake (replaces the per-layer cudaLaunchHostFunc pair) ----
   // A tiny GPU kernel bumps ready_flags[slot] at submit; this coordinator thread busy-polls
@@ -1461,7 +1477,8 @@ struct CpuMoeExecutor {
         nowag_down_start_lane(nowag_down_start_lane_),
         swiglu_alpha(static_cast<float>(swiglu_alpha_)),
         swiglu_limit(static_cast<float>(swiglu_limit_)),
-        core_ids(std::move(core_ids_)) {
+        core_ids(std::move(core_ids_)),
+        places(num_threads + 1) {
     ds_input_group = ds_input_group_;
     ds_middle_group = ds_middle_group_;
     ds_weight_middle = ds_weight_middle_;
@@ -1629,16 +1646,55 @@ struct CpuMoeExecutor {
                  fp16_to_f32(dn_global_l[r]), ge, go, I, e2m1_lut, e4m3_lut);
   }
 
-  void pin_self(int tid) {
 #if CPU_MOE_HAS_AFFINITY
-    if (core_ids.empty()) return;
-    const int cpu = core_ids[tid % static_cast<int>(core_ids.size())];
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(cpu, &set);
-    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-#else
-    (void)tid;
+  // Called by the thread itself.
+  void take_place(int tid, int cpu) {
+    places[tid].thread = static_cast<int>(syscall(SYS_gettid));
+    pthread_getcpuclockid(pthread_self(), &places[tid].clock);
+    places[tid].cpu = cpu;
+    pin(tid);
+  }
+
+  // Two helpers may move the same thread at once, so the last entry has to win.
+  void pin(int tid) {
+    for (int cpu = -1; cpu != places[tid].cpu.load();) {
+      cpu = places[tid].cpu.load();
+      cpu_set_t set;
+      CPU_ZERO(&set);
+      CPU_SET(cpu, &set);
+      sched_setaffinity(places[tid].thread, sizeof(set), &set);
+    }
+  }
+
+  bool lost_its_core(const Place& place) {
+    timespec before{}, after{};
+    clock_gettime(place.clock, &before);
+    for (int i = 0; i < 1024; ++i) cpu_relax();
+    clock_gettime(place.clock, &after);
+    return before.tv_nsec == after.tv_nsec;
+  }
+
+  // Another process can take a thread's core for a whole scheduler turn, 20 ms on some machines,
+  // while the others wait for it. An idle worker then gives it its own core and takes the lost
+  // one. It pins outside the lock: the other thread may push it off the core at once.
+  void change_places(int self) {
+    int t = 0;
+    {
+      std::unique_lock<std::mutex> lk(swap_mtx, std::try_to_lock);
+      if (!lk) return;
+      while (t <= num_threads && !(places[t].busy.load(std::memory_order_acquire) && lost_its_core(places[t]))) ++t;
+      if (t > num_threads) return;
+      places[self].cpu.store(places[t].cpu.exchange(places[self].cpu.load()));
+    }
+    pin(t);
+    pin(self);
+  }
+#endif
+
+  // For the polling loops of a worker with nothing to do: looks at the others every 130 us or so.
+  void look_around(int tid, unsigned polls) {
+#if CPU_MOE_HAS_AFFINITY
+    if ((polls & 8191u) == 0 && places[tid].cpu.load(std::memory_order_relaxed) >= 0) change_places(tid);
 #endif
   }
 
@@ -1688,20 +1744,6 @@ struct CpuMoeExecutor {
         reinterpret_cast<const bf16_t*>(row[NW_UP_BIAS]),
         reinterpret_cast<const bf16_t*>(row[NW_DOWN_BIAS]),
     };
-  }
-
-  void barrier(int& local_sense) {
-    local_sense ^= 1;
-    if (bar_count.fetch_add(1) + 1 == num_threads) {
-      bar_count.store(0);
-      bar_sense.store(local_sense);
-    } else {
-      while (bar_sense.load() != local_sense) {
-#if CPU_MOE_X86
-        _mm_pause();
-#endif
-      }
-    }
   }
 
   void do_pass1(const MoeTask* t, int64_t p) {
@@ -2071,18 +2113,20 @@ struct CpuMoeExecutor {
       const br_ggml_row_kernel& k = Down ? gg_dn[t->layer_id] : gg_gu[t->layer_id];
       const uint8_t* w = reinterpret_cast<const uint8_t*>(tbl_at(Down ? down_tbl : gate_up_tbl, t->layer_id))
           + (size_t)e * (Down ? gg_dn_slot : gg_gu_slot)[t->layer_id];
-      const uint8_t* xq[kGroupTile];
+      const void* xq[kGroupTile];
       for (int m = 0; m < n; ++m) {
         const size_t r = grp_member[first + m];
         xq[m] = Down ? gg_g.data() + r * gg_g_bytes : gg_x.data() + (r / top_k) * gg_x_bytes;
       }
+      const auto dot = [&](int row, float* s) {
+        float values[kGroupTile];
+        if (n > 1 && k.vec_dot_rows) k.vec_dot_rows(K, n, values, w + (size_t)row * k.row_bytes, xq);
+        else for (int m = 0; m < n; ++m) k.vec_dot(K, values + m, 0, w + (size_t)row * k.row_bytes, 0, xq[m], 0, 1);
+        for (int m = 0; m < n; ++m) s[m * stride] = values[m];
+      };
       for (int i = n0; i < n1; ++i) {
-        const uint8_t* row = w + (size_t)i * k.row_bytes;
-        for (int m = 0; m < n; ++m) k.vec_dot(K, out + m * stride + i - n0, 0, row, 0, xq[m], 0, 1);
-        if (!Down) {
-          row = w + (size_t)(I + i) * k.row_bytes;
-          for (int m = 0; m < n; ++m) k.vec_dot(K, up + m * stride + i - n0, 0, row, 0, xq[m], 0, 1);
-        }
+        dot(i, out + i - n0);
+        if (!Down) dot(I + i, up + i - n0);
       }
       return;
     }
@@ -2373,39 +2417,65 @@ struct CpuMoeExecutor {
     }
   }
 
-  void run_task_body(const MoeTask* t) {
-    int local_sense = 0;
-    if (input_prep_total) {
-      for (;;) {
-        int64_t r = input_prep_next.fetch_add(1, std::memory_order_relaxed);
-        if (r >= input_prep_total) break;
-        prep_nowag_input(t, active_routes[r]);
+  // The index of a piece this worker now owns, or -1. Everything about the task stays as it is
+  // until the owner reports the piece done.
+  static int64_t claim(Phase& phase, uint64_t gen) {
+    uint64_t next = phase.next.load(std::memory_order_acquire);
+    while (next >> 32 == (gen & UINT32_MAX) && (next & UINT32_MAX) != 0)
+      if (phase.next.compare_exchange_weak(next, next - 1, std::memory_order_acquire))
+        return phase.total - static_cast<int64_t>(next & UINT32_MAX);
+    return -1;
+  }
+
+  // Opens the first phase from ph on that has pieces; without one the task is complete.
+  void open_phase(uint64_t gen, int ph) {
+    while (ph < NUM_PHASES && phases[ph].total == 0) ++ph;
+    if (ph < NUM_PHASES) {
+      phases[ph].left.store(phases[ph].total, std::memory_order_relaxed);
+      phases[ph].next.store(gen << 32 | phases[ph].total, std::memory_order_release);
+    }
+    progress.store(gen << 32 | ph, std::memory_order_release);
+    if (ph == NUM_PHASES) {
+      completed.store(gen, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lk(sync_mtx);
       }
-      barrier(local_sense);
+      sync_cv.notify_all();
     }
+  }
+
+  void run_piece(int ph, int64_t p) {
+    const MoeTask* t = cur_task;
+    switch (ph) {
+      case INPUT_PREP: prep_nowag_input(t, active_routes[p]); break;
+      case PASS1: do_pass1(t, p); break;
+      // Row-major fp4: prepare the intermediate rows (per token,route) before the down
+      // GEMV -- ds_fp4 FP8 round-trips (DSV4 act_quant), both deinterleave to fp32; gguf
+      // converts to the down kernel's input type. Needs all of pass1 done (a full row spans
+      // every iblk).
+      case MIDDLE_PREP: prep_g_row(t, active_routes[p]); break;
+      case PASS2: do_pass2(t, p); break;
+    }
+  }
+
+  void run_pieces(int tid, uint64_t gen) {
     for (;;) {
-      int64_t p = p1_next.fetch_add(1, std::memory_order_relaxed);
-      if (p >= p1_total) break;
-      do_pass1(t, p);
-    }
-    barrier(local_sense);
-    // Row-major fp4: prepare the intermediate rows (per token,route) before the down
-    // GEMV -- ds_fp4 FP8 round-trips (DSV4 act_quant), both deinterleave to fp32; gguf
-    // converts to the down kernel's input type. Needs all of pass1 done (a full row spans
-    // every iblk).
-    if (needs_di || fmt == WF_GGUF ||
-        (fmt == WF_NOWAG && !nowag_math.preapply_down_norm)) {
-      for (;;) {
-        int64_t r = prt_next.fetch_add(1, std::memory_order_relaxed);
-        if (r >= prt_total) break;
-        prep_g_row(t, active_routes[r]);
+      const uint64_t at = progress.load(std::memory_order_acquire);
+      const int ph = static_cast<int>(at & UINT32_MAX);
+      if (at >> 32 != (gen & UINT32_MAX) || ph == NUM_PHASES) return;
+      for (int64_t p; (p = claim(phases[ph], gen)) >= 0;) {
+        places[tid].busy.store(true, std::memory_order_release);
+        run_piece(ph, p);
+        places[tid].busy.store(false, std::memory_order_relaxed);
+        if (phases[ph].left.fetch_sub(1, std::memory_order_acq_rel) == 1) open_phase(gen, ph + 1);
       }
-      barrier(local_sense);
-    }
-    for (;;) {
-      int64_t p = p2_next.fetch_add(1, std::memory_order_relaxed);
-      if (p >= p2_total) break;
-      do_pass2(t, p);
+      for (unsigned polls = 1; progress.load(std::memory_order_acquire) == at; ++polls) {
+        cpu_relax();
+        look_around(tid, polls);
+        // No phase follows PASS2, whose last pieces take tens of us. Without spinning, a worker
+        // that has waited 130 us or so parks.
+        if (ph == PASS2 && polls == 8192 && !spin_wait.load(std::memory_order_relaxed)) return;
+      }
     }
   }
 
@@ -2423,13 +2493,17 @@ struct CpuMoeExecutor {
   // Tasks arrive once per MoE layer, sub-ms apart. Spinning skips a futex wakeup per worker per
   // layer; parking after kSpinWindow keeps an idle server off the CPU.
   void worker_loop(int tid) {
-    pin_self(tid);
+#if CPU_MOE_HAS_AFFINITY
+    if (!core_ids.empty()) take_place(tid, core_ids[tid % core_ids.size()]);
+#endif
     uint64_t my_gen = 0;
     auto last_active = std::chrono::steady_clock::now();
     for (;;) {
       uint64_t gen = submitted.load(std::memory_order_acquire);
       if (gen == my_gen && spin_wait.load(std::memory_order_relaxed)) {
+        unsigned polls = 0;
         spin_until([&] {
+          look_around(tid, ++polls);
           gen = submitted.load(std::memory_order_acquire);
           return gen != my_gen || stop.load(std::memory_order_relaxed);
         }, last_active);
@@ -2441,18 +2515,9 @@ struct CpuMoeExecutor {
         if (stop.load()) return;
         gen = cur_gen;
       }
-      // submit() writes cur_task before the release store to `submitted`.
       my_gen = gen;
-      MoeTask* t = cur_task;
-      run_task_body(t);
+      run_pieces(tid, my_gen);
       last_active = std::chrono::steady_clock::now();
-      if (done_count.fetch_add(1) + 1 == num_threads) {
-        completed.store(my_gen, std::memory_order_release);
-        {
-          std::lock_guard<std::mutex> lk(sync_mtx);
-        }
-        sync_cv.notify_all();
-      }
     }
   }
 
@@ -2474,19 +2539,12 @@ struct CpuMoeExecutor {
         nowag_up_x_scratch.resize(nx);
       }
     }
-    input_prep_total = fmt == WF_NOWAG ? active_routes.size() : 0;
-    p1_total = (grouped ? grp_expert.size() : active_routes.size()) * n_iblk;
-    p2_total = (grouped ? 1 : active_tokens.size()) * n_hblk;
-    prt_total = (needs_di || fmt == WF_GGUF ||
+    phases[INPUT_PREP].total = fmt == WF_NOWAG ? active_routes.size() : 0;
+    phases[PASS1].total = (grouped ? grp_expert.size() : active_routes.size()) * n_iblk;
+    phases[PASS2].total = (grouped ? 1 : active_tokens.size()) * n_hblk;
+    phases[MIDDLE_PREP].total = (needs_di || fmt == WF_GGUF ||
                  (fmt == WF_NOWAG && !nowag_math.preapply_down_norm))
         ? active_routes.size() : 0;
-    input_prep_next.store(0, std::memory_order_relaxed);
-    p1_next.store(0, std::memory_order_relaxed);
-    p2_next.store(0, std::memory_order_relaxed);
-    prt_next.store(0, std::memory_order_relaxed);
-    done_count.store(0, std::memory_order_relaxed);
-    bar_count.store(0, std::memory_order_relaxed);
-    bar_sense.store(0, std::memory_order_relaxed);
     // ds_fp4: FP8 round-trip the per-token input once, up front (single-threaded;
     // tiny for decode, and done before the workers are woken below).
     if (needs_di) {
@@ -2542,20 +2600,24 @@ struct CpuMoeExecutor {
       std::lock_guard<std::mutex> lk(task_mtx);
       cur_task = t;
       ++cur_gen;
+      open_phase(cur_gen, 0);
       submitted.store(cur_gen, std::memory_order_release);
     }
     task_cv.notify_all();
   }
 
   // Only a coordinator on its own core may spin: host-func callbacks and eager calls share
-  // cores with the workers.
-  void sync(bool spin = false) {
+  // cores with the workers. It passes its place, because a thread that sleeps needs no core.
+  void sync(Place* coordinator = nullptr) {
     const uint64_t target = submitted.load(std::memory_order_acquire);
+    const bool spin = coordinator && spin_wait.load(std::memory_order_relaxed);
     if (spin && spin_until([&] { return completed.load(std::memory_order_acquire) >= target; },
                            std::chrono::steady_clock::now()))
       return;
+    if (coordinator) coordinator->busy = false;
     std::unique_lock<std::mutex> lk(sync_mtx);
     sync_cv.wait(lk, [&] { return completed.load(std::memory_order_acquire) >= target; });
+    if (coordinator) coordinator->busy = true;
   }
 
   void submit_with_cuda_stream(uintptr_t stream, uintptr_t task) {
@@ -2597,12 +2659,7 @@ struct CpuMoeExecutor {
     coord_pinned = CPU_MOE_HAS_AFFINITY && pin_core >= 0;
     coord_thread = std::thread([this, pin_core] {
 #if CPU_MOE_HAS_AFFINITY
-      if (pin_core >= 0) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(pin_core, &set);
-        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-      }
+      if (pin_core >= 0) take_place(num_threads, pin_core);
 #endif
       coordinator_loop();
     });
@@ -2641,8 +2698,9 @@ struct CpuMoeExecutor {
             t = (L < static_cast<int>(flag_task.size())) ? flag_task[L] : nullptr;
           }
           if (t != nullptr) {
+            places[num_threads].busy = coord_pinned;
             submit(t);
-            sync(coord_pinned && spin_wait.load(std::memory_order_relaxed));
+            sync(coord_pinned ? &places[num_threads] : nullptr);
           }
           // Release: the workers' y stores are visible before the GPU sees done.
           flag_store_release(&done_flags[L], 1);
@@ -2671,6 +2729,7 @@ struct CpuMoeExecutor {
           continue;
         }
         dozing = true;
+        places[num_threads].busy = false;
       }
       std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
       sleep_us = std::min<int64_t>(sleep_us * 2, kSleepCapUs);

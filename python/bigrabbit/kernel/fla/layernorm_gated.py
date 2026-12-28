@@ -40,6 +40,7 @@ def _layer_norm_fwd_1pass_kernel(
     stride_x_row,  # how much to increase the pointer when moving by 1 row
     stride_y_row,
     stride_z_row,
+    stride_z_head,
     M,  # number of rows in X
     N: tl.constexpr,  # number of columns in X
     eps,  # epsilon to avoid division by zero
@@ -53,6 +54,7 @@ def _layer_norm_fwd_1pass_kernel(
     Q8_1: tl.constexpr = False,
     Q_HEADS: tl.constexpr = 1,
     Q_TILE: tl.constexpr = 1,
+    Z_HEADS: tl.constexpr = 1,
 ):
     # Map the program id to the starting row of X and Y it should compute.
     row_start = tl.program_id(0) * ROWS_PER_BLOCK
@@ -69,6 +71,9 @@ def _layer_norm_fwd_1pass_kernel(
     # Base pointers
     X_base = X + row_offsets + col_offsets
     Y_base = Y + rows[:, None] * stride_y_row + col_offsets
+    if HAS_Z:
+        z_offsets = (rows // Z_HEADS).to(tl.int64) * stride_z_row + (rows % Z_HEADS) * stride_z_head
+        Z_base = Z + z_offsets[:, None] + col_offsets
 
     # Create mask for valid rows and columns
     row_mask = rows[:, None] < M
@@ -79,7 +84,6 @@ def _layer_norm_fwd_1pass_kernel(
     x = tl.load(X_base, mask=mask, other=0.0).to(tl.float32)
 
     if HAS_Z and not NORM_BEFORE_GATE:
-        Z_base = Z + rows[:, None] * stride_z_row + col_offsets
         z = tl.load(Z_base, mask=mask, other=0.0).to(tl.float32)
         if ACTIVATION == "swish" or ACTIVATION == "silu":
             x *= z * tl.sigmoid(z)
@@ -125,7 +129,6 @@ def _layer_norm_fwd_1pass_kernel(
     y = x_hat * w[None, :] + b[None, :] if HAS_BIAS else x_hat * w[None, :]
 
     if HAS_Z and NORM_BEFORE_GATE:
-        Z_base = Z + rows[:, None] * stride_z_row + col_offsets
         z = tl.load(Z_base, mask=mask, other=0.0).to(tl.float32)
         if ACTIVATION == "swish" or ACTIVATION == "silu":
             y *= z * tl.sigmoid(z)
@@ -183,7 +186,7 @@ def _layer_norm_fwd(
     assert x.stride(-1) == 1
     if z is not None:
         assert z.stride(-1) == 1
-        assert z.shape == (M, N)
+        assert z.shape[-1] == N and z.numel() == M * N
     assert weight.shape == (N,)
     assert weight.stride(-1) == 1
     if bias is not None:
@@ -225,6 +228,7 @@ def _layer_norm_fwd(
             x.stride(0),
             out.stride(0),
             z.stride(0) if z is not None else 0,
+            z.stride(1) if z is not None else 0,
             M,
             group_size,
             eps,
@@ -239,6 +243,7 @@ def _layer_norm_fwd(
             Q8_1=q8_1 is not None,
             Q_HEADS=q8_1_heads,
             Q_TILE=q8_1_tile,
+            Z_HEADS=z.shape[1] if z is not None and z.ndim == 3 else 1,
         )
     return out, mean, rstd
 
@@ -270,7 +275,9 @@ def rms_norm_gated(
         x = x.contiguous()
     if z is not None:
         assert z.shape == x_shape_og
-        z = z.reshape(-1, z.shape[-1])
+        # GDN gates share a projection with other channels. Flattening tokens and heads copies them.
+        if z.ndim != 3:
+            z = z.reshape(-1, z.shape[-1])
         if z.stride(-1) != 1:
             z = z.contiguous()
     weight = weight.contiguous()

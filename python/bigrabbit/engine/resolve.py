@@ -6,6 +6,7 @@ import dataclasses
 import math
 from typing import Any
 
+import torch
 from bigrabbit.attention import AttnType
 from bigrabbit.attention.select import (
     required_attn_types,
@@ -13,15 +14,19 @@ from bigrabbit.attention.select import (
     validate_attention_backend_choice,
 )
 from bigrabbit.checkpoint.brw import is_brw_checkpoint
-from bigrabbit.kvcache import resolve_pool_class
-from bigrabbit.kvcache.residency import HOST_PLACEMENTS
+from bigrabbit.kernel.backend import is_flashinfer_installed
+from bigrabbit.kvcache import resolve_kv_placement, resolve_pool_class
 from bigrabbit.moe import is_offload_moe_backend
 from bigrabbit.moe.expert_banks import has_expert_weight_override
+from bigrabbit.moe.nvfp4_backends import check_nvfp4_format, supports_nvfp4_format
 from bigrabbit.utils import init_logger
 
-from .config import AUTO_RUNTIME, EngineConfig
+from .config import AUTO_RUNTIME, MAX_DFLASH_STEPS, EngineConfig
 
 logger = init_logger(__name__)
+
+# The largest batch that drafts by default, with all weights on the GPU and with offloaded experts.
+_DRAFT_REQUESTS, _OFFLOAD_DRAFT_REQUESTS = 32, 16
 
 
 def _resolve_cache_type(has_linear_attention: bool, requested: str) -> str:
@@ -49,10 +54,10 @@ _DENSE_MOE_SETTINGS = {
 
 
 _SD_GRAPH_UNSUPPORTED = (
-    "SD CUDA Graph requires BF16 activations and a graph-capable expert method "
-    "with --moe-backend offload or hybrid, "
-    "FlashInfer attention, page size 1 and at most 8 draft steps; "
-    "pass --cuda-graph-max-bs 0 to run speculation eagerly"
+    "SD CUDA Graph requires BF16 activations and an attention backend that "
+    "can capture verification. Use the backend's required page size or 1 if it has none. "
+    "MoE targets also require a graph-capable expert method with --moe-backend offload "
+    "or hybrid. Pass --cuda-graph-max-bs 0 to run speculation eagerly."
 )
 
 
@@ -98,6 +103,100 @@ def _wave_unsupported(config: EngineConfig, is_moe: bool) -> str | None:
             hasattr(model_cls, name) for name in LayeredExecutionAdapter._REQUIRED_MODEL_METHODS):
         return f"model {model_cls.__name__} does not support layer-group prefill"
     return None
+
+
+def _dense_split_unsupported(config: EngineConfig) -> str | None:
+    """Why the resolved configuration cannot keep feed-forward channels in host memory, if so."""
+    from bigrabbit.models.gguf.reader import is_gguf_path
+
+    if not is_gguf_path(config.model_path):  # first: every start with --dense-split auto asks
+        return "it needs a GGUF file"
+    if config.tp_info.size != 1:
+        return "it runs on one GPU (tensor parallel size 1)"
+    if config.use_dummy_weight:
+        return "dummy weights are not supported"
+    model_cls = _model_class(config)
+    if not hasattr(model_cls, "feed_forwards"):
+        return f"model {model_cls.__name__} does not support it"
+    try:
+        groups = model_cls.feed_forwards(config.model_config).groups
+    except ValueError as error:
+        return str(error)
+    if sum(config.dense_split or ()) >= groups:
+        return f"a feed-forward has {groups} groups and at least one stays on the GPU"
+    return None
+
+
+def _stream_layers_unsupported(config: EngineConfig, is_moe: bool) -> str | None:
+    """Why the resolved configuration cannot stream its last decoder layers, if so."""
+    from bigrabbit.quant.dense import source_dense_precision
+
+    model_config = config.model_config
+    model_cls = _model_class(config)
+    if not hasattr(model_cls, "setup_dense_stream"):
+        return f"model {model_cls.__name__} does not support layer streaming"
+    if is_moe:
+        return "a model with routed experts is not supported"
+    if config.stream_layers > model_config.num_layers:
+        return f"the model has {model_config.num_layers} decoder layers"
+    if config.tp_info.size != 1:
+        return "streaming runs on one GPU (tensor parallel size 1)"
+    if config.speculative_num_steps:
+        return "speculative decoding is not supported; pass --speculative-method none"
+    if config.use_dummy_weight:
+        return "dummy weights are not supported"
+    text = getattr(config.hf_config, "text_config", config.hf_config)
+    if (is_brw_checkpoint(config.model_path) or getattr(text, "dtype", None) != torch.bfloat16
+            or getattr(config.hf_config, "quantization_config", None) is not None
+            or source_dense_precision(model_config) != "bf16"):
+        return "streaming needs an unquantized BF16 safetensors checkpoint"
+    if model_config.dense_precision != "source":
+        return "streaming keeps the checkpoint's precision; pass --dense-quant auto"
+    if config.dtype != torch.bfloat16:
+        return "streaming computes in BF16; pass --dtype bfloat16"
+    # graph.py: an explicit size list wins; otherwise a limit below 1 turns graphs off.
+    if config.cuda_graph_bs != [] and not (config.cuda_graph_bs is None
+                                           and config.cuda_graph_max_bs is not None
+                                           and config.cuda_graph_max_bs < 1):
+        return "CUDA graphs are not supported; pass --cuda-graph-max-bs 0"
+    return None
+
+
+def _default_dflash(config: EngineConfig, source: tuple[str, str]) -> tuple[str, int]:
+    if config.tp_info.size != 1:
+        raise ValueError("drafting requires a single GPU")
+    if config.dtype != torch.bfloat16:
+        raise ValueError("drafting requires BF16 activations")
+    if config.stream_layers:
+        raise ValueError("layer streaming does not support drafting")
+    if not is_flashinfer_installed():
+        raise ValueError("install bigrabbit[accel] for FlashInfer")
+    from bigrabbit.hub import companion_file
+    from bigrabbit.speculative.dflash_model import read_dflash_config
+
+    path = companion_file(config.model_path, *source, config.model_dir, config.local_files_only)
+    draft = read_dflash_config(path)
+    if not draft.is_dflash2:
+        raise ValueError(f"{source[1]} is not a DFlash2 checkpoint")
+    return path, draft.block_size
+
+
+def _has_mtp(config: EngineConfig) -> bool:
+    # BRW keeps only the target weights. An explicit file overrides checkpoint discovery.
+    return (not is_brw_checkpoint(config.model_path)
+            and (config.mtp_model is not None
+                 or getattr(_model_class(config), "has_mtp_weights", lambda _: False)(config.model_path)))
+
+
+def disable_dflash(config: EngineConfig, fallbacks: list[dict], reason: str, *, use_mtp: bool = False) -> None:
+    object.__setattr__(config, "speculative_method", "mtp" if use_mtp else None)
+    object.__setattr__(config, "speculative_draft_model_path", None)
+    object.__setattr__(config, "dflash_attention_window", 0)
+    object.__setattr__(config, "speculative_num_steps", None if use_mtp else 0)
+    action = "using native MTP" if use_mtp else "continuing without speculative decoding"
+    detail = f"DFlash2 unavailable ({reason}), {action}."
+    fallbacks.append(dict(feature="DFlash2", reason="drafter_unavailable", detail=detail))
+    logger.warning_rank0(detail)
 
 
 def resolve_config(config: EngineConfig) -> list[dict]:
@@ -252,6 +351,8 @@ def resolve_config(config: EngineConfig) -> list[dict]:
             model_config.hidden_act, cpu_format, getattr(model_config, "swiglu_limit", None)
         )
 
+    # An explicit kernel can require a layout that the automatic hybrid candidate cannot read.
+    object.__setattr__(model_config, "nvfp4_backend", config.nvfp4_backend)
     if is_moe and config.moe_backend == "auto":
         # A MoE model always defaults to the offload family: experts stream from pinned host
         # banks into an auto-sized GPU slot cache, which is the only default that serves a model
@@ -272,7 +373,7 @@ def resolve_config(config: EngineConfig) -> list[dict]:
         from bigrabbit.moe.expert_banks import cpu_expert_format
 
         _act = getattr(model_config, "hidden_act", "silu")
-        cpu_format = cpu_expert_format(config.model_path, model_config)
+        cpu_format = cpu_expert_format(config.model_path, model_config, for_hybrid=True)
         if not _cpu_moe_act_ok:
             no_hybrid = f"the CPU MoE executor does not support expert activation {_act!r}"
         elif format_base(bench_format(cpu_format)) not in _CPU_MOE_FORMATS:
@@ -372,32 +473,73 @@ def resolve_config(config: EngineConfig) -> list[dict]:
             f"{config.moe_backend!r}); use --moe-backend cpu to run all layers on CPU"
         )
 
+    default_dflash = getattr(model_config, "default_dflash", None)
+    has_mtp_layers = bool(getattr(model_config, "mtp_layers", 0))
+    # Existing MTP launch commands specify a step count without naming the method.
+    mtp_requested = has_mtp_layers and (
+        config.speculative_num_steps is not None or config.mtp_model is not None
+        or config.mtp_experts is not None or config.speculative_draft_vocab is not None)
+    auto_dflash = (default_dflash and config.speculative_method is None
+                   and not mtp_requested and not config.use_dummy_weight)
+    graphs_requested = config.cuda_graph_max_bs != 0 and config.cuda_graph_bs != []
+    draft_block = None
     if config.speculative_num_steps != 0:  # an explicit 0 already turns SD off
         if config.speculative_method == "none":
             override("speculative_num_steps", 0)
-        elif (config.speculative_method is None and config.speculative_draft_model_path is None
-              and getattr(model_config, "mtp_layers", 0)):
-            # A checkpoint that ships its MTP head drafts with it unless told otherwise. BRW
-            # conversion keeps only the target's weights, so a BRW directory has no MTP head.
-            if (not is_brw_checkpoint(config.model_path)
-                    and getattr(_model_class(config), "has_mtp_weights", lambda _: False)(config.model_path)):
+        elif auto_dflash and config.has_cpu_expert_layers:
+            disable_dflash(config, fallbacks, "CPU-only expert layers cannot verify drafts")
+        elif auto_dflash and graphs_requested and not config.supports_speculative_graphs:
+            disable_dflash(config, fallbacks, _SD_GRAPH_UNSUPPORTED)
+        elif auto_dflash:
+            try:
+                path, draft_block = _default_dflash(config, default_dflash)
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                use_mtp = (has_mtp_layers and config.dtype == torch.bfloat16
+                           and supports_nvfp4_format(config.nvfp4_backend, _model_class(config).mtp_expert_formats[0])
+                           and _has_mtp(config))
+                disable_dflash(config, fallbacks, str(exc), use_mtp=use_mtp)
+            else:
+                override("speculative_method", "dflash")
+                override("speculative_draft_model_path", path)
+        elif config.speculative_method is None and config.speculative_draft_model_path is None and has_mtp_layers:
+            if _has_mtp(config):
                 override("speculative_method", "mtp")
                 logger.info_rank0("Speculative decoding: mtp by default (the checkpoint ships an "
                                   "MTP head); --speculative-method none turns it off")
             elif config.speculative_num_steps:
                 raise ValueError("--speculative-num-steps: the checkpoint declares an MTP layer "
                                  "but ships no MTP weights to draft with")
+    explicit_mtp_steps = bool(config.speculative_num_steps) and config.speculative_method == "mtp"
     if config.speculative_num_steps == 0:
         override("speculative_draft_model_path", None)
         override("speculative_method", None)
+    elif config.speculative_method == "dflash" and not is_flashinfer_installed():
+        raise RuntimeError(
+            "--speculative-method dflash requires flashinfer, which is not installed. Install it "
+            "with `pip install 'bigrabbit[fi]'` (or 'bigrabbit[accel]')."
+        )
     elif config.speculative_num_steps is None:
         # A draft source, an SD phase or a DFlash window asks for SD; without one the
         # default is AR because self-drafting measured slower than AR.
         asked = (config.speculative_draft_model_path or config.speculative_method
                  or config.speculative_phase != "outwave" or config.dflash_attention_window)
         # MTP drafts 2: on the Qwen GGUF 3 gained a single stream but lost at 8 concurrent
-        # requests. DFlash and self drafting keep 4.
-        override("speculative_num_steps", (2 if config.speculative_method == "mtp" else 4) if asked else 0)
+        # requests. DFlash's control picks a length up to the drafter's whole block, but keeps
+        # 4 with offloaded experts, where every further verified token costs expert copies.
+        steps = 2 if config.speculative_method == "mtp" else 4
+        if config.speculative_method == "dflash" and not is_offload_moe_backend(config.moe_backend):
+            if draft_block is None:
+                from bigrabbit.speculative.dflash_model import read_dflash_config
+
+                draft_block = read_dflash_config(config.speculative_draft_model_path).block_size
+            steps = min(MAX_DFLASH_STEPS, draft_block - 1)
+        override("speculative_num_steps", steps if asked else 0)
+    uncapped_dflash = (default_dflash and config.speculative_method == "dflash"
+                       and (config.dflash_control == "adaptive" or not has_mtp_layers))
+    if (config.speculative_num_steps and config.speculative_max_requests is None
+            and not (uncapped_dflash or explicit_mtp_steps)):
+        override("speculative_max_requests", _OFFLOAD_DRAFT_REQUESTS
+                 if is_offload_moe_backend(config.moe_backend) else _DRAFT_REQUESTS)
     # An omitted step count and its explicit equivalent use the same state representation.
     if config.speculative_num_steps and getattr(group, "speculative_replay", False):
         override("enable_gdn_replayssm", True)
@@ -415,26 +557,27 @@ def resolve_config(config: EngineConfig) -> list[dict]:
         if batching_policy == "auto":
             override("batching_policy", "legacy" if reason else "wave")
             if reason:
+                logger.info_rank0(f"Not using batching: {reason}")
                 fallbacks.append(dict(feature="batching", reason="layered_unsupported", detail=reason))
 
     if is_moe:
         object.__setattr__(model_config, "moe_backend", config.moe_backend)
-    object.__setattr__(model_config, "nvfp4_backend", config.nvfp4_backend)
     from bigrabbit.quant.kv import resolve_kv_dtype
 
     object.__setattr__(model_config, "dense_precision", dense_precision(config))
     override("kv_dtype", resolve_kv_dtype(getattr(config, "kv_dtype", "auto"), pool_family))
-    placement = getattr(config, "kv_placement", "auto")
-    if placement == "auto":
-        preferred = getattr(model_config, "preferred_kv_placement", None)
-        placement = (preferred if preferred in pool_family.kv_placements
-                     and config.prefix_cache_host_gib != 0
-                     else "gpu")
-        override("kv_placement", placement)
-    if placement not in pool_family.kv_placements:
-        raise ValueError(f"{pool_family.__name__} does not support --kv-placement {placement}")
-    if placement in HOST_PLACEMENTS and config.prefix_cache_host_gib == 0:
-        raise ValueError(f"--kv-placement {placement} requires a nonzero host cache budget (--prefix-cache-host-gib)")
+    override("kv_placement", resolve_kv_placement(
+        pool_family, getattr(config, "kv_placement", "auto"), getattr(config, "kv_soft_limit", None),
+        host_enabled=getattr(config, "prefix_cache_host_gib", None) != 0))
+
+    # Layer-group prefill (ResidualLayerGroupCausalLM.advance_layer_group_prefill) calls layers
+    # directly, bypassing the stream; wave needs an offloaded MoE, which streaming rejects.
+    if config.stream_layers and (reason := _stream_layers_unsupported(config, is_moe)):
+        raise ValueError(f"--stream-layers {config.stream_layers}: {reason}")
+    if config.dense_split != (0, 0) and (reason := _dense_split_unsupported(config)):
+        if config.dense_split is not None:
+            raise ValueError(f"--dense-split {config.dense_split[0]}+{config.dense_split[1]}: {reason}")
+        override("dense_split", (0, 0))
 
     if config.speculative_num_steps and config.speculative_method == "mtp":
         if not model_config.mtp_layers:
@@ -445,6 +588,7 @@ def resolve_config(config: EngineConfig) -> list[dict]:
             why = (" (this model's MTP layer has no quantized expert format)"
                    if config.mtp_experts == "bf16" else "")
             logger.info_rank0(f"MTP experts: {config.mtp_experts} by default{why}")
+        check_nvfp4_format(config.nvfp4_backend, config.mtp_experts, f"--mtp-experts {config.mtp_experts}")
         # The MTP layers keep their attention history in the target's pages.
         model_config = model_config.with_mtp_history()
         override("model_config", model_config)
@@ -456,7 +600,7 @@ def resolve_config(config: EngineConfig) -> list[dict]:
     if config.speculative_num_steps:
         config.__post_init__()  # re-check the SD constraints against the resolved components
 
-    if config.speculative_num_steps and config.cuda_graph_max_bs != 0 and config.cuda_graph_bs != []:
+    if config.speculative_num_steps and graphs_requested:
         # Never fall back silently: eager SD is far slower and would mislead comparisons.
         if not config.speculative_graphs:
             raise ValueError(_SD_GRAPH_UNSUPPORTED)
@@ -476,6 +620,8 @@ def resolve_config(config: EngineConfig) -> list[dict]:
                 "out of bounds; extend the checkpoint's rope_scaling / "
                 "max_position_embeddings in config.json instead."
             )
+        # No position reaches the context. In place: attention groups hold this same object.
+        object.__setattr__(rotary, "max_position", seq_override)
 
     # The startup ServerArgs dump is the *requested* config, printed in the frontend process
     # before any of the resolution above ran -- so "moe_backend='auto'" is all it can say. This
@@ -495,6 +641,4 @@ def resolve_config(config: EngineConfig) -> list[dict]:
         f"speculative_num_steps={config.speculative_num_steps}",
     ]
     logger.info_rank0(f"Resolved config: {', '.join(resolved)}")
-    for fallback in fallbacks:
-        logger.info_rank0(f"Not using {fallback['feature']}: {fallback['detail']}")
     return fallbacks

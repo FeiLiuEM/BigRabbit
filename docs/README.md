@@ -7,8 +7,10 @@
 | Task | Guide |
 | --- | --- |
 | Install the CLI or build from source | [Installation](install.md) |
+| Run on Windows 11 with an NVIDIA GPU | [PowerShell and WSL2](windows.md) |
 | Start a server and send your first request | [Quick start](quickstart.md) |
 | Choose a checkpoint or serve images | [Models](models.md) · [GGUF memory requirements](gguf-memory.md) |
+| Generate video locally | [Sample, benchmarks and commands](video.md) |
 | Configure probes, policies and tool approval | [Safety](safety.md) |
 | Connect a coding agent | [Launch an agent](cli.md#br-launch) · [DSH Web](cli.md#dsh) · [Web search](cli.md#web-tools) |
 | Inspect latency, throughput and memory | [Monitoring](monitoring.md) · [CLI reference](cli.md) |

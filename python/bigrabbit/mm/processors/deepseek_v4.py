@@ -19,6 +19,8 @@ class DeepseekV4MMProcessor(MMProcessor):
     def __init__(self, hf_config, model_path, mm):
         super().__init__(model_path, mm)
         self.config = hf_config
+        self.cell = hf_config.vision_patch_size * hf_config.vision_downsample_ratio
+        self.max_image_tokens = hf_config.vision_max_n_token
         self.native = load_checkpoint_module(model_path, "inference/image_processor.py")
 
     def process(self, images):

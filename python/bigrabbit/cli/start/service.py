@@ -177,10 +177,12 @@ def serve(settings: Settings, path: str, *, inspected: dict | None) -> str:
             last = description
 
     try:
-        asyncio.run(wait_until_ready(health, show))
+        ready = asyncio.run(wait_until_ready(health, show))
     finally:
         if terminal and last:
             print()
+    for warning in ready.get("warnings", []):
+        print(warning, file=sys.stderr)
     origin = client.model_url(settings.port, current.get("host"))
     print(f"Ready  {origin}   ·   br daemon status   ·   br daemon stop", flush=True)
     print(f"Monitor  br monitor --base-url {origin}", flush=True)

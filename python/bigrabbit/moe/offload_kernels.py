@@ -23,9 +23,10 @@ _CACHE_HALF_LIFE = 16
 
 
 def ensure_experts(
-    cache, layer_id: int, expert_ids: torch.Tensor, *, layer_distance: bool = False
+    cache, layer_id: int, expert_ids: torch.Tensor, *, layer_distance: bool = False,
+    count_use: bool | None = None,
 ) -> None:
-    """Admit distinct routed experts once, then rewrite every route to its slot."""
+    """Admit experts and rewrite routes. A bool fuses route counts, True also records LRFU uses."""
     prefill = not layer_distance and cache._prefill_wave_active
     id_of_slot, usage, cache_size = cache.pool_state(layer_id)
     if not expert_ids.is_cuda:
@@ -84,6 +85,9 @@ def ensure_experts(
         LAYER_DISTANCE=layer_distance and expert_ids.numel() * pool_layers > cache_size,
         PREFILL=prefill,
         FREQUENCY=cache.cache_policy == "lrfu",
+        freq_ptr=cache.decode_freq if count_use is not None else None,
+        recency_ptr=cache.expert_recency if count_use else None,
+        round_ptr=cache.hybrid_round if count_use else None,
         num_warps=8 if block_c >= 2048 else 4,
     )
 
@@ -330,6 +334,22 @@ def count_routes(cache, layer_id: int, expert_ids: torch.Tensor, record_use: boo
     )
 
 
+@triton.jit
+def _decode_counters_kernel(Stats, Out, LAYERS: tl.constexpr, STRIDE: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    active = tl.sum(tl.load(Stats + i * STRIDE, i < LAYERS, other=0), 0)
+    misses = tl.sum(tl.load(Stats + i * STRIDE + 1, i < LAYERS, other=0), 0)
+    j = tl.arange(0, 8)
+    tl.store(Out + j, tl.where(j == 0, active, tl.where(j < 3, misses, 0)), j < 6)
+
+
+def decode_counters(stats: torch.Tensor) -> torch.Tensor:
+    counts = stats.new_empty(6)
+    _decode_counters_kernel[(1,)](
+        stats, counts, stats.shape[0], stats.stride(0), triton.next_power_of_2(stats.shape[0]), num_warps=1)
+    return counts
+
+
 def reset_cache(cache) -> None:
     _reset_cache_gpu(cache)
 
@@ -461,6 +481,9 @@ def _ensure_experts_kernel(
     LAYER_DISTANCE: tl.constexpr,
     PREFILL: tl.constexpr,
     FREQUENCY: tl.constexpr,
+    freq_ptr=None,
+    recency_ptr=None,
+    round_ptr=None,
 ):
     """One-launch admission under the prefill, layer-distance or LRU rule.
 
@@ -474,15 +497,31 @@ def _ensure_experts_kernel(
     usage_max: tl.constexpr = 9223372036854775807
     base = layer_id * num_experts
     step = tl.load(step_ptr) + 1
-    tl.store(step_ptr, step)
 
     # Build a distinct active set in the fixed expert domain.  This avoids a KxK
     # dedup matrix while accepting arbitrary routed-query length K.
     off_e = tl.arange(0, BLOCK_E)
     expert_lane = off_e < num_experts
+    slot = tl.load(
+        slot_for_id_ptr + base + off_e, mask=expert_lane, other=-1
+    )
+    if freq_ptr is not None:
+        # Read resident epochs while the route histogram is being reduced.
+        hit_usage = tl.load(usage_ptr + slot, mask=slot >= 0, other=usage_max)
     if FULL_LAYER_QUERY:
         active = expert_lane
         use_distance = LAYER_DISTANCE
+    elif freq_ptr is not None:
+        raw, valid = _load_routes(expert_ids_ptr, off_e, num_active, num_experts)
+        if recency_ptr is not None:
+            epoch = tl.load(round_ptr)
+        rows = tl.histogram(raw, BLOCK_E, mask=valid)
+        active = (rows > 0) & expert_lane
+        tl.atomic_add(freq_ptr + base + off_e, rows.to(tl.int64), mask=active, sem="relaxed")
+        if recency_ptr is not None:
+            tl.atomic_add(expert_count_ptr + base + off_e, 1.0, mask=active, sem="relaxed")
+            tl.store(recency_ptr + base + off_e, epoch, mask=active)
+        use_distance = LAYER_DISTANCE and tl.sum(rows) * pool_layers > cache_size
     else:
         active = tl.zeros((BLOCK_E,), dtype=tl.int1)
         routes = 0
@@ -499,44 +538,55 @@ def _ensure_experts_kernel(
         active = active & expert_lane
         use_distance = LAYER_DISTANCE and routes * pool_layers > cache_size
 
-    slot = tl.load(
-        slot_for_id_ptr + base + off_e, mask=expert_lane, other=-1
-    )
     hit = active & (slot >= 0)
     missing = active & (slot < 0)
-    missing_rank = tl.cumsum(missing.to(tl.int32)) - 1
-    num_missing = tl.sum(missing.to(tl.int32))
+    if COLLECT_STATS and freq_ptr is not None:
+        # Short decode has at most 64 routes. Reduce both counters together.
+        counts = tl.sum((active.to(tl.int32) << 16) | missing.to(tl.int32))
+        num_missing = counts & 0xffff
+    else:
+        num_missing = tl.sum(missing.to(tl.int32))
+    tl.store(step_ptr, step)
     tl.store(num_indices_ptr, num_missing.to(tl.int64))
 
     # A hard-pinned hit remains pinned.  Ordinary hits receive this call's epoch.
-    hit_usage = tl.load(usage_ptr + slot, mask=hit, other=usage_max)
+    if freq_ptr is None:
+        hit_usage = tl.load(usage_ptr + slot, mask=hit, other=usage_max)
     tl.store(usage_ptr + slot, step, mask=hit & (hit_usage != usage_max))
 
     if num_missing > 0:
+        missing_rank = tl.cumsum(missing.to(tl.int32)) - 1
         off_c = tl.arange(0, BLOCK_C)
         cache_lane = off_c < cache_size
         if PREFILL:
             usable = tl.load(usable_ptr)
             cache_lane &= off_c < usable
             wave_limit = tl.minimum(wave_limit, usable)
-        owner = tl.load(id_of_slot_ptr + off_c, mask=cache_lane, other=-1)
+        short_lru: tl.constexpr = freq_ptr is not None and not LAYER_DISTANCE and BLOCK_C >= 8192
+        if short_lru:
+            # Publish hit epochs to all warps before choosing from the shared pool.
+            tl.debug_barrier()
         usage = tl.load(
             usage_ptr + off_c, mask=cache_lane, other=usage_max
         ).to(tl.int64)
 
-        # Hits from this query cannot be evicted even if their usage store has not
-        # become visible to the vector reload yet.
-        owner_expert = tl.maximum(owner % num_experts, 0)
-        owner_active = (
-            (owner >= base) & (owner < base + num_experts)
-            & tl.gather(active, owner_expert, axis=0)
-        )
-        protected = tl.zeros((BLOCK_C,), dtype=tl.int1)
-        if PROTECT_ID_RANGE:
-            protected = (owner >= protected_id_start) & (owner < protected_id_end)
-        eligible = (
-            cache_lane & (~owner_active) & (~protected) & (usage != usage_max)
-        )
+        if short_lru:
+            usage = tl.where(usage == step, usage_max, usage)
+        else:
+            owner = tl.load(id_of_slot_ptr + off_c, mask=cache_lane, other=-1)
+            # Hits from this query cannot be evicted even if their usage store has not
+            # become visible to the vector reload yet.
+            owner_expert = tl.maximum(owner % num_experts, 0)
+            owner_active = (
+                (owner >= base) & (owner < base + num_experts)
+                & tl.gather(active, owner_expert, axis=0)
+            )
+            protected = tl.zeros((BLOCK_C,), dtype=tl.int1)
+            if PROTECT_ID_RANGE:
+                protected = (owner >= protected_id_start) & (owner < protected_id_end)
+            eligible = (
+                cache_lane & (~owner_active) & (~protected) & (usage != usage_max)
+            )
         if PREFILL:
             owned = tl.load(wave_owned_ptr + off_c, mask=cache_lane, other=False)
             borrowed = tl.sum(owned.to(tl.int32), axis=0)
@@ -546,7 +596,11 @@ def _ensure_experts_kernel(
                 cold_key = usage
 
         for rank in tl.range(num_missing):
-            if PREFILL:
+            if short_lru:
+                victim = tl.argmin(usage, axis=0).to(tl.int32)
+                old_id = tl.load(id_of_slot_ptr + victim)
+                usage = tl.where(off_c == victim, usage_max, usage)
+            elif PREFILL:
                 grow = borrowed < wave_limit
                 empty = eligible & (owner < 0) & (owned | grow)
                 recycle = eligible & owned
@@ -583,11 +637,15 @@ def _ensure_experts_kernel(
             tl.store(evict_slots_ptr + rank, victim)
             tl.store(src_indices_ptr + rank, expert)
             slot = tl.where(missing & (missing_rank == rank), victim, slot)
-            eligible = eligible & (off_c != victim)
+            if not short_lru:
+                eligible = eligible & (off_c != victim)
 
     # In-place decode rewrite is safe: every query read above precedes these stores.
     if FULL_LAYER_QUERY:
         tl.store(out_indices_ptr + off_e, slot, mask=expert_lane)
+    elif freq_ptr is not None:
+        mapped = tl.gather(slot, tl.where(valid, raw, 0), axis=0)
+        tl.store(out_indices_ptr + off_e, tl.where(valid, mapped, -1), mask=off_e < num_active)
     else:
         for start in tl.range(0, num_active, BLOCK_E):
             mask = start + off_e < num_active
@@ -599,13 +657,14 @@ def _ensure_experts_kernel(
         stat_lane = tl.arange(0, 4)
         stat_value = tl.where(
             stat_lane == 0,
-            tl.sum(active.to(tl.int32)),
+            counts >> 16 if freq_ptr is not None else tl.sum(active.to(tl.int32)),
             tl.where(stat_lane == 1, num_missing, 1),
         )
         tl.atomic_add(
             stats_ptr + stat_lane,
             stat_value.to(tl.int64),
             mask=stat_lane < 3,
+            sem="relaxed",
         )
 
 

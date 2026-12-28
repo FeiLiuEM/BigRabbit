@@ -340,7 +340,7 @@ class ModelConfig:
     # Directory containing the expert-only NoWAG output selected by EngineConfig.
     nowag_expert_path: str | None = None
     # NVFP4 routed-expert GEMM backend (--nvfp4-backend); injected from EngineConfig.
-    nvfp4_backend: str = "triton"
+    nvfp4_backend: str | None = None
     # Block size (out, in) for block-wise weight quantization (fp8_block: (128, 128)).
     weight_block_size: tuple[int, int] | None = None
     # Weight quantization of the *dense* attention / GatedDeltaNet projections (separate
@@ -385,7 +385,6 @@ class ModelConfig:
     image_token_id: int | None = None
     mmproj_path: str | None = None
     attention_groups: Tuple[AttentionGroupConfig, ...] = ()
-    preferred_kv_placement: str | None = None
     has_attn_bias: bool = False
     moe_weight_format: str | None = None
     swiglu_limit: float | None = None

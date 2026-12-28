@@ -213,14 +213,30 @@ const void * q8_1_of(const Optional<TensorView> & xq, int64_t m, int64_t k) {
     return q.data_ptr();
 }
 
-// out[M, N] = x[M, K] @ W[N, K]^T; out may be a view with strided rows; MMVQ reads ``xq`` (op_quantize_q8_1 of x) instead of quantizing x again
-void op_mul_mat(TensorView w, int64_t type_id, TensorView x, TensorView out, Optional<TensorView> xq) {
+// out[M, N] = x[M, K] @ W[N, K]^T; out may be a view with strided rows; MMVQ reads ``xq`` (op_quantize_q8_1 of x) instead of quantizing x again.
+// With a tail, w holds the first block columns of W and tail the last ones.
+void op_mul_mat(TensorView w, int64_t type_id, TensorView x, TensorView out, Optional<TensorView> xq, Optional<TensorView> tail) {
     RuntimeCheck(x.ndim() == 2 && w.ndim() == 2, "mul_mat takes w[N, row_bytes] and x[M, K]");
     const DeviceGuard guard(x.device());
     const ggml_type type = (ggml_type) type_id;
     const int64_t m = x.size(0), k = x.size(1), n = w.size(0);
-    check_weight(w, type, k);
-    check_block_offsets(w, type, k);
+    int64_t k_tail = 0;
+    ggml_tensor src0_tail_desc;
+    const ggml_tensor * src0_tail = nullptr;
+    if (tail.has_value()) {
+        const TensorView t = tail.value();
+        RuntimeCheck(ggml_cuda_has_split_kernels(type), "no ggml kernel reads a ", ggml_type_name(type), " weight from two places");
+        RuntimeCheck(t.ndim() == 2 && t.size(0) == n, "tail must have the rows of w");
+        k_tail = t.size(1) / (int64_t) ggml_type_size(type) * ggml_blck_size(type);
+        RuntimeCheck(0 < k_tail && k_tail < k, "w and tail must each hold some of the ", k, " columns");
+        check_weight(t, type, k_tail);
+        check_block_offsets(t, type, k);
+        const size_t st = t.stride(0);
+        src0_tail_desc = describe(type, t.data_ptr(), {k_tail, n, 1, 1}, {ggml_type_size(type), st, st * n, st * n});
+        src0_tail = &src0_tail_desc;
+    }
+    check_weight(w, type, k - k_tail);
+    check_block_offsets(w, type, k - k_tail);
     RuntimeCheck(out.ndim() == 2 && out.size(0) == m && out.size(1) == n && out.stride(1) == 1, "mul_mat out must be a [M, N] view with contiguous rows");
     const ggml_type otype = io_type(x, out);
     if (m == 0) {
@@ -237,11 +253,11 @@ void op_mul_mat(TensorView w, int64_t type_id, TensorView x, TensorView out, Opt
     if (ggml_cuda_should_use_mmvq(type, cc, m)) {
         const Activation a = activation(x, true, x32, stream);
         ggml_tensor src1 = describe(a.type, a.data, {k, m, 1, 1}, {a.esz, a.esz * k, a.esz * k * m, a.esz * k * m});
-        ggml_cuda_mul_mat_vec_q(ctx, &src0, &src1, nullptr, &dst, nullptr, q8_1_of(xq, m, k));
+        ggml_cuda_mul_mat_vec_q(ctx, &src0, &src1, nullptr, &dst, nullptr, q8_1_of(xq, m, k), src0_tail);
     } else if (ggml_cuda_should_use_mmq(type, cc, m, 0)) {
         const Activation a = activation(x, mmq_reads_16bit(type), x32, stream);
         ggml_tensor src1 = describe(a.type, a.data, {k, m, 1, 1}, {a.esz, a.esz * k, a.esz * k * m, a.esz * k * m});
-        ggml_cuda_mul_mat_q(ctx, &src0, &src1, nullptr, &dst);
+        ggml_cuda_mul_mat_q(ctx, &src0, &src1, nullptr, &dst, -1, false, 0, src0_tail);
     } else {
         RuntimeCheck(false, "no ggml kernel for ", ggml_type_name(type), " with M=", m);
     }
@@ -497,6 +513,8 @@ void op_get_rows(TensorView w, int64_t type_id, int64_t k, TensorView ids, Tenso
 
 bool op_uses_mmvq(int64_t type_id, int64_t m) { return ggml_cuda_should_use_mmvq((ggml_type) type_id, device_cc(), m); }
 
+bool op_reads_two_places(int64_t type_id) { return ggml_cuda_has_split_kernels((ggml_type) type_id); }
+
 int64_t op_mmvq_max_tokens(int64_t type_id) {
     return std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, get_mmvq_mmid_max_batch((ggml_type) type_id, device_cc()));
 }
@@ -511,4 +529,5 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_weighted_sum, op_moe_weighted_sum);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(dequantize, op_dequantize);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(get_rows, op_get_rows);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(uses_mmvq, op_uses_mmvq);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(reads_two_places, op_reads_two_places);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mmvq_max_tokens, op_mmvq_max_tokens);

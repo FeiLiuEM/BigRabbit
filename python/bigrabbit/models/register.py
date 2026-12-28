@@ -62,6 +62,9 @@ class ModelSpec:
 _QWEN4_PROTOCOL = TextProtocol("qwen4", "qwen4", encoder="qwen4", hf_tokenizer_subfolder="tokenizer-compat")
 
 
+_MUSE_PROTOCOL = TextProtocol("muse_glimmer", "muse_glimmer", encoder="muse_glimmer")
+
+
 _QWEN_IMAGE = ImageSpec(
     processor="bigrabbit.mm.processors.qwen_vl:QwenVLMMProcessor",
     weights="bigrabbit.models.qwen_vl.weight:iter_image_weights",
@@ -74,6 +77,13 @@ _GLM_IMAGE = ImageSpec(
     weights="bigrabbit.models.glm5_next.vision:iter_image_weights",
     source_prefixes=("model.visual.",),
     gguf_config="bigrabbit.models.glm5_next.mmproj:gguf_mm_config",
+)
+
+_MUSE_IMAGE = ImageSpec(
+    processor="bigrabbit.mm.processors.muse_glimmer:MuseGlimmerMMProcessor",
+    weights="bigrabbit.models.muse_glimmer.weight:iter_image_weights",
+    source_prefixes=("model.vision_tower.",),
+    gguf_config="bigrabbit.models.muse_glimmer.mmproj:gguf_mm_config",
 )
 
 
@@ -153,6 +163,24 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         image=_GLM_IMAGE,
         parse_config="parse_gguf_config",
         iter_weights="iter_gguf_weights",
+    ),
+    # Muse Glimmer 1.5: multimodal wrapper config (text tower in text_config, weights under
+    # model.language_model.). Dense, sliding-window layers with a global layer every fourth.
+    "MuseGlimmerForConditionalGeneration": ModelSpec(
+        "bigrabbit.models.muse_glimmer",
+        "MuseGlimmerForConditionalGeneration",
+        _MUSE_PROTOCOL,
+        image=_MUSE_IMAGE,
+    ),
+    # The same model from the official llama.cpp muse-glimmer GGUF: the projections, token table
+    # and output head stay in the file's ggml types.
+    "MuseGlimmerGGUFForCausalLM": ModelSpec(
+        "bigrabbit.models.muse_glimmer",
+        "MuseGlimmerForConditionalGeneration",
+        _MUSE_PROTOCOL,
+        parse_config="parse_gguf_config",
+        iter_weights="iter_gguf_weights",
+        image=_MUSE_IMAGE,
     ),
     # DeepSeek-V4.1 (model_type deepseek_v41) has no Jinja template; the
     # checkpoint's encoding/encoding.py renders prompts and its DSML tags carry a leading space.

@@ -8,6 +8,7 @@
 | Qwen3.8-Flash-Next | bigrabbit-2bit · NVFP4 · [GGUF](gguf-memory.md#检查点) | 已支持 |
 | GLM-5.3-Flash | NVFP4 · [GGUF](gguf-memory.md#检查点) | 已支持 |
 | GLM-5.3-Flash | bigrabbit-2bit | 实验性支持 |
+| Muse Glimmer 1.5 30B | [BF16 · 官方 Q4_K GGUF](#muse-glimmer-15-30b) | 已支持 |
 | DeepSeek-V4-Flash-Vision-Exp 和 DeepSeek-V4.1-Flash-1017 | 原生 Hugging Face 检查点 | 实验性支持 |
 
 支持哪些 GPU 系列、需要多少主机内存、如何计算显存用量，详见[硬件和检查点的内存要求](gguf-memory.md)。
@@ -31,6 +32,7 @@ GLM-5.3 始终会进行推理。它的聊天模板没有关闭思考的开关，
 | Qwen3.5 和 Qwen3.6 的稠密模型或 MoE 模型 | 受支持的 Hugging Face 检查点中的视觉张量 |
 | Qwen3.8-Flash-Next 和 Qwen4-35B-A3B | Hugging Face 视觉张量，或与受支持的 GGUF 配套的 Qwen `mmproj` |
 | GLM-5.3-Flash | 受支持的 Hugging Face 检查点中的视觉张量，或配套的 `glm5v` GGUF 投影器 |
+| Muse Glimmer 1.5 30B | BF16 检查点中的视觉张量，或官方 GGUF 仓库中的 `mmproj` 文件 |
 | DeepSeek-V4-Flash-Vision-Exp 和 DeepSeek-V4.1-Flash-1017 | 随模型发布的视觉编码器、对齐模块和图像专用路由权重 |
 
 支持图像输入的 Hugging Face 检查点将预处理器文件和权重放在同一目录下。
@@ -70,6 +72,9 @@ print(response.json()["choices"][0]["message"]["content"])
 Responses 接受 `input_image` 和 `input_text`。Anthropic Messages 及其 `/v1/messages/count_tokens` 接口接受 `image` 内容块，图像来源可以是 `url` 或 `base64`。
 图像展开后的 token 计入模型上下文。在上下文长度和 GPU 执行容量允许的情况下，即使单张图像展开后的 token 数超过常规预填分块大小，DeepSeek-V4 Vision-Exp 也能将这一段不可拆分的图像 token 一次处理完。
 
+服务启动时会为可接受的最大图像预留编码显存，`GET /v1/cache/status` 的 `prefix_cache.runtime.image_token_limit` 给出这一上限。
+上限通常是检查点预处理器能生成的最大图像，显存不足时会更小。超过上限的图像会收到 400 错误，错误信息写明可接受的大小。
+
 Qwen4 会逐张编码图像，因此后续轮次新增图像时，已有图像对应的视觉特征行可以复用。
 与其他引擎对比贪心解码的输出时，请记录 KV 精度和预填分块大小。即使语言模型权重为 BF16，这两项设置也可能影响回答。
 
@@ -77,6 +82,7 @@ Qwen4 会逐张编码图像，因此后续轮次新增图像时，已有图像�
 
 `br serve --model` 接受 Hugging Face 仓库 ID、本地检查点目录或 Unsloth GGUF 的第一片。
 该模型支持聊天、工具调用、原生多 token 预测（MTP）和[静态图像](#静态图像)。
+单卡使用 BF16 激活值且已安装 FlashInfer 时，默认启用自适应 [DFlash2](#dflash2)。首次联网启动时可能下载 229 MiB 的草稿模型。
 
 | 来源 | 下载大小 | 传给 `--model` 的值 |
 |---|---:|---|
@@ -98,10 +104,77 @@ Qwen4 会逐张编码图像，因此后续轮次新增图像时，已有图像�
 此 FP8 版本有[内置 Safety 方案](safety.md#开始使用)。Qwen4 NVFP4 需要用 `--safety-config` 指定匹配的方案，或明确选择 `off`。
 使用 `--host-table-backend disk` 可按需从检查点读取 n-gram 表。
 
+## Muse Glimmer 1.5 30B
+
+该模型支持聊天、工具调用和[静态图像](#静态图像)，可在单卡或双卡上运行。已测试以下两个官方版本，以及其他发布者的三个 GGUF 文件：unsloth 的 `UD-IQ2_XS` 和 `UD-Q5_K_XL`，ISTA-DASLab 的 `GSQ-RCO-IQ2_XS`。不支持 NVFP4 GGUF 文件。
+
+| 来源 | 下载大小 | 传给 `--model` 的值 |
+|---|---:|---|
+| [BF16](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 55 GiB | `meta-models/Muse-Glimmer-1.5-30B` |
+| [Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | 16 GiB（含图像投影器） | `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
+
+单张 24 GB 显卡请使用 GGUF。实测权重占用 16.0 GiB 显存，其中图像编码器占 1.5 GiB（启动后 `GET /v1/stats` 中的 `weights_bytes` 和 `vision_weight_bytes`）。如需图像输入，请将投影器放在同一目录。
+
+使用 BF16 激活值且已安装 FlashInfer 时，下面的单卡命令默认启用 [DFlash2](#dflash2)。
+首次启动可能额外下载约 1.75 GiB。加上 `--speculative-method none` 即可跳过下载，直接使用普通解码。
+
+```bash
+hf download meta-models/Muse-Glimmer-1.5-30B-GGUF \
+  Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
+  --local-dir ./muse-glimmer
+br serve --model ./muse-glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --max-seq-len-override 32768 --safety-config off
+```
+
+BF16 需要两张 48 GB 显卡。实测每张卡最多占用 43.2 GiB。
+
+```bash
+br serve --model meta-models/Muse-Glimmer-1.5-30B --tp-size 2 --gpu 0,1 \
+  --max-seq-len-override 32768 --safety-config off
+```
+
+该模型目前没有 Safety 方案，不加 `--safety-config off` 时启动会中止。
+检查点标明的上下文长度为 1,048,576 个 token。两条命令都设为 32K，显存充足时可以调大。
+
+#### 在 24 GB 显卡上使用长上下文
+
+不设置 `--max-seq-len-override` 时，Q4_K GGUF 在单张 24 GB 显卡上仍保留完整的 1,048,576 个 token。权重和一个这么长的请求无法同时放下，因此每个前馈层的一部分在主机锁页内存中另有一份副本。请求需要显存时，各层逐一让出这一部分，显存空闲后再放回。此功能需要 `--dense-split auto`（默认）和单 GPU。
+
+在 RTX 4090 上运行单个请求时，52 层都在 GPU 上时每个输出 token 用时 18 ms，26 层时为 41 ms，全部让出时为 62 ms。`GET /v1/cache/status` 中的 [`weight_lent_layers`](monitoring.md#共享-gpu-显存统计) 是当前完整放在 GPU 上的层数。
+
+显存更小时，即使服务空闲，也有一部分权重放不回 GPU，调小 `--max-seq-len-override` 可以让更多权重留在 GPU 上：可用显存为 15 GiB 时，单个请求每个输出 token 用时在 65,536 个 token 的上下文下为 29 ms，不设置该选项时为 77 ms。显存小且上下文短时，可以用 `--max-running-requests` 要求同时运行更多请求：这会让更多权重离开 GPU，单个请求也会变慢。
+
+不支持四卡、官方 INT4 和 NVFP4 safetensors 版本、Muse Glimmer 1.0 和视频输入。使用 namespace 工具或设置了 `defer_loading` 的工具时，请求会被拒绝。
+
+### 推理与工具调用
+
+推理无法关闭。推理强度可设为 `low`、`medium`、`high` 或 `xhigh`，默认为 `xhigh`。其他值（包括 `none`）会返回 HTTP 400。对应的字段在 Chat Completions 中是 `reasoning_effort`，在 Responses 中是 `reasoning.effort`，在 Anthropic Messages 中是 `output_config.effort`。
+
+`thinking: {"type": "disabled"}` 和 `enable_thinking: false` 不起作用。`--reasoning-parser off` 只隐藏推理内容，思考预算仍然生效。
+
+默认在输出达到上限的 75% 时检查模型是否仍在推理。例如，`max_tokens: 256`（Responses 使用 `max_output_tokens`）对应 192 个输出 token，包含开头的消息头。如果模型仍在推理，服务器会用剩余 64 个 token 中的 6 个结束推理并开启正文。输出上限很小时，服务器会尽量提前切换，给这 6 个标记和至少 1 个正文 token 留空间。进度说明、工具调用和正文都不会被预算打断。
+
+要覆盖[自动预算](cli.md)，可以在 Chat Completions 中设置 `thinking_budget`，或在 Messages 中设置 `thinking: {"type": "enabled", "budget_tokens": 64}`。预算从本次回复开头按输出 token 数计算，设为 0 可取消本次请求的限制。
+
+停止字符串也会匹配推理内容和客户端看不到的消息头，因此不要使用 `user` 这样的单个单词。
+
+除推理和最终答案外，回复中还可能有简短的进度说明，例如在两次工具调用之间。无效的工具调用（例如调用请求中未提供的工具）会以进度说明的形式返回原文。
+
+| 回复内容 | Chat Completions | Responses | Anthropic Messages |
+|---|---|---|---|
+| 推理 | `reasoning_content` | `reasoning` 项 | `thinking` 块 |
+| 进度说明 | `content` | 带 `phase: "commentary"` 的 `message` 项 | `text` 块 |
+| 最终答案 | `content` | 带 `phase: "final_answer"` 的 `message` 项 | `text` 块 |
+| 工具调用 | `tool_calls` | `function_call` 项 | `tool_use` 块 |
+
+只有 Responses 会标明一段文字是进度说明还是最终答案。Chat Completions 将两者拼接在 `content` 中。
+
+发送工具结果时，请一并传回完整的上一轮助手回复，包括其中的推理。服务器不保存对话历史，未传回的推理不会出现在下一轮提示词中。
+
 ## 完整的 Hugging Face 检查点
 
 Qwen3.8-Flash-Next 已在单卡和双卡 RTX 4090 上测试过（双卡参数为 `--tp-size 2 --gpu 0,1`）。
-以下检查点默认启用原生 MTP 生成候选 token，MTP 专家使用 NVFP4 量化。可用 `--speculative-method none` 关闭。
+单卡使用 BF16 激活值且已安装 FlashInfer 时，以下检查点默认启用自适应 [DFlash2](#dflash2)。使用原生 MTP 时，MTP 专家采用 NVFP4 量化。
 服务器会保留配置的上下文长度。当可用的 KV 存储空间容不下一个完整请求时，服务器会报容量不足。
 
 | 检查点 | 专家权重 | 大小 |
@@ -159,6 +232,7 @@ Flash-Next 各层的嵌入表保存在主机锁页内存中，也可通过 `--ho
 | `qwen4exp`（Qwen4-35B-A3B） | Unsloth `UD-Q4_K_XL` 和 `UD-IQ3_XXS`，两者均内置 MTP |
 | `qwen4exp`（Qwen3.8-Flash-Next） | unsloth `UD-Q4_K_XL`、`UD-IQ3_XXS`，MTP 文件为 `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`（运行时路由专家已转为 Q2_0） |
 | `glm5-next`（GLM-5.3-Flash） | unsloth `UD-Q4_K_XL`（单卡运行需要 48 GB 显存） |
+| `muse-glimmer`（[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)） | 官方 `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
 
 - 各层保留文件中的 ggml 类型，不支持 `--dense-quant`。当不同层的专家类型不同时，专家缓存按类型组合划分为多个池，类型组合相同的层共用一个池。
 - 支持 `--moe-backend offload`、`hybrid` 和 `cpu`，不支持 `fused`。hybrid 和 cpu 使用 llama.cpp 的 CPU 内核计算专家（仅支持 x86-64）。
@@ -167,7 +241,7 @@ Flash-Next 各层的嵌入表保存在主机锁页内存中，也可通过 `--ho
 - `br bench bw` 按专家类型标识 GGUF 专家，格式为 `gguf:<gate_up type>:<down type>`。
   `--dtype gguf` 测量的是 `gguf:Q4_K:Q5_1`（Qwen `UD-Q4_K_XL`）。
   其他文件需用各自的类型标识进行测量，例如 `--dtype gguf:IQ2_S:IQ4_NL`（Qwen `UD-IQ3_XXS`）或 `--dtype gguf:Q4_K:Q5_K`（GLM `UD-Q4_K_XL`），这样 `auto` 和 hybrid 才能使用对应的测量结果。
-- 如果模型自带 MTP 层，默认就会用 MTP 生成候选 token。GLM 和上面列出的 Qwen4 GGUF 都将 MTP 层包含在模型文件中。
+- GLM 和上面列出的 Qwen4 GGUF 都内置 MTP 层。GLM 默认使用 MTP，Qwen4-35B-A3B 和 Flash-Next 优先使用 [DFlash2](#dflash2)。
   Flash-Next 还支持独立的 `mtp-*.gguf` 文件，可放在模型文件所在目录或其上一级目录下的 `MTP/` 中。
   自动查找时，文件名后缀的优先顺序为 `-experts-Q2_0`、`-shared-Q8_0`、`-Q8_0`、`-shared-Q4_K_M`、`-Q4_K_M`、`-shared-BF16`、`-BF16`。
   仅当这些后缀都未匹配时，才会使用其他文件。指定 `--mtp-model`（配合 `--speculative-method mtp`）可跳过自动查找，按原样使用任意指定文件。
@@ -182,7 +256,7 @@ Flash-Next 各层的嵌入表保存在主机锁页内存中，也可通过 `--ho
   每个包含 64 个值的块使用一个缩放因子。系统在该块最大绝对值的 0.5–1.0 倍范围内，从 17 个候选值中选出平方误差最小的一个。
   该搜索方法来自 Strata 的 `tools/mtp_pack.py`（MIT 许可）。
   可用 `--mtp-model` 按文件原有的存储格式运行，例如直接使用 Q8_0 文件。
-  如果找不到 MTP 文件，Qwen GGUF 会使用自回归解码，并在日志中列出查找过的位置。
+  如果 Qwen GGUF 自动回退到 MTP 时找不到相应权重，服务器会使用自回归解码，并在日志中列出查找过的位置。
   `--speculative-method none` 可关闭候选生成。
   MTP 层的专家按文件中存储的类型运行（`--mtp-experts source`），不计入专家缓存池。
   因此，状态信息中的类型计数和各池的 `layers` 只涵盖解码器的 MoE 层（GLM-5.3-Flash 为 42 层）。
@@ -193,34 +267,76 @@ Flash-Next 各层的嵌入表保存在主机锁页内存中，也可通过 `--ho
   两种方式查表时读取的都是相同的打包行，但 hybrid 可用的已缓存专家集合可能不同，因此输出仍可能有差异。
 - 目前仍不支持用 `br checkpoint` 从 GGUF 转换，也不支持按张量设置缩放因子的 GGUF 和浮点格式的路由专家。
 
-## 实验性 DFlash2
+## DFlash2
 
-Flash-Next 可在单块 GPU 上使用外部 [DFlash2 草稿模型](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)。
-此功能需要显式启用，保留目标模型的 QSA 注意力，支持用 NVFP4、bigrabbit-2bit 和 GGUF 加载目标模型。
-草稿模型默认使用 BF16，需要额外显存来存放权重、注意力窗口和执行缓冲区。
-默认方式仍为 MTP。
+DFlash2 用外部草稿模型生成候选 token，由目标模型验证。它需要单卡、BF16 激活值和 FlashInfer（[安装 `[accel]`](install.md) 时已包含）。
+目标模型沿用原有的注意力实现。草稿模型需要额外显存来存放权重、注意力窗口和执行缓冲区。
+
+**Qwen4-35B-A3B、Qwen3.8-Flash-Next 和 Muse Glimmer 1.5** 默认使用自适应 DFlash2。
+服务器先在目标模型所在目录查找下表中对应的默认 GGUF 草稿文件，再查 Hugging Face 缓存。如果两处都没有，首次联网启动时只下载该文件。
+指定 `--speculative-method none` 或 `--speculative-num-steps 0` 可关闭推测解码并跳过查找和下载。
+
+两款 Qwen 只传 `--speculative-num-steps 3` 时沿用原生 MTP。要使用默认的自适应 DFlash2，请省略步数。
+如需限制同时起草的请求数，可以单独传 `--speculative-max-requests`。
+
+找不到文件、下载失败或无法启用 DFlash2 时，两款 Qwen 优先使用可用的原生 MTP，否则使用普通解码。Glimmer 直接使用普通解码。
+如果加载默认草稿模型时显存不足，三款模型都会直接使用普通解码。
+
+手动启用 DFlash2 需同时指定
+`--speculative-method dflash` 和 `--speculative-draft-model-path`。如果指定的草稿模型无法运行，启动会失败。
+
+| 目标模型 | 草稿模型 | 权重 |
+|---|---|---|
+| Flash-Next，NVFP4、bigrabbit-2bit 或 GGUF | [incoai/Qwen3.8-Flash-Next-DFlash2-GGUF](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF) 中的 `Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf`（默认） | 4 bit，345 MiB |
+| | [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) | BF16，1.1 GiB |
+| Qwen4-35B-A3B，BF16、FP8、NVFP4 或 Unsloth GGUF | [gufo-org/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF) 中的 `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf`（默认） | 4 bit，229 MiB |
+| | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | BF16，754 MiB |
+| Muse Glimmer 1.5 | [官方 GGUF 仓库](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)中的 `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`（默认） | 4 bit，1.75 GiB |
+| | [meta-models/Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) | BF16，5.2 GiB |
+
+下面的例子中，Flash-Next 使用自适应模式，Glimmer 使用本地 GGUF 草稿文件和固定模式。
 
 ```bash
-BIGRABBIT_EXPERIMENTAL=1 br serve --model <Flash-Next checkpoint> \
+br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit \
   --speculative-method dflash \
   --speculative-draft-model-path incoai/Qwen3.8-Flash-Next-DFlash2 \
   --speculative-num-steps 3
+
+hf download meta-models/Muse-Glimmer-1.5-30B-GGUF \
+  dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --local-dir ./muse-glimmer
+br serve --model ./muse-glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --max-seq-len-override 32768 --safety-config off \
+  --speculative-method dflash \
+  --speculative-draft-model-path ./muse-glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --dflash-control fixed
 ```
 
-草稿模型路径也可以指向包含 `config.json` 和对应 Safetensors 权重的本地目录。
-服务器根据检查点架构选择 DFlash 或 DFlash2。每个块有 8 个位置，最多可提出 7 个候选 token。
-服务端会用目标模型验证这些候选，并支持批量请求。
+草稿模型路径可以是 Hugging Face ID、包含 `config.json` 和对应 Safetensors 权重的本地目录，或 DFlash GGUF 文件。
+GGUF 草稿模型保持文件自身的量化格式。
+文件不记录目标模型的层数，因此为其他模型制作的草稿模型，只要宽度和词表相同也能加载，但候选很少被接受。
+草稿模型也都不记录训练时读取的是目标模型的哪些隐藏状态。服务器按目标模型的系列选择，因此使用其他隐藏状态训练的草稿模型也有同样的问题。
+
+每轮候选数受草稿模型的块大小限制。Flash-Next 和 Qwen4-35B-A3B 最多 7 个，Muse Glimmer 1.5 最多 15 个。
+`--speculative-num-steps` 默认为上述上限，卸载专家权重时默认为 4。
+一轮中超过 8 个请求时，受工作区大小限制，每个请求最多生成 8 个候选 token。
+
+自适应 DFlash2 和 Glimmer 的固定模式默认不单独设置草稿并发上限。两款 Qwen 在固定模式下默认限制为 16 个请求（卸载专家权重时）或 32 个请求（专家权重常驻显存时）。
+可用显存决定能同时运行多少请求，服务器会根据显存使用情况暂停和恢复请求。
+服务器单独决定捕获哪些批大小的 CUDA 图，超过最大捕获批大小时仍可生成草稿。
+手动设置 [`--speculative-max-requests`](cli.md#组批和推测解码) 后，同时解码的请求数超过该值时，整批请求跳过草稿。
+
 `/v1/stats` 将此草稿模型标识为 `dflash2`。缓存状态会报告它额外占用的内存。
 与 MTP 相比，实际吞吐量取决于工作负载和 GPU。
 
-默认设置 `--dflash-control adaptive` 会测量每轮生成和验证候选的开销，如果自回归解码开销更低，就可能改用自回归解码。
-要进行固定长度实验，请添加 `--dflash-control fixed`。
+默认设置 `--dflash-control adaptive` 会测量每轮生成和验证候选的开销。如果普通解码开销更低，这一轮可以生成 0 个候选 token。
+使用 `--dflash-control fixed` 时，所有模型（包括 Glimmer）都需同时指定 `--speculative-method dflash` 和 `--speculative-draft-model-path`。
 此时每轮最多提出 `--speculative-num-steps` 个候选 token，不再由开销控制器决定数量，但仍受剩余输出长度、容量和置信度限制。
 `/v1/stats` 会报告 `speculative.dflash_control`，其中有关候选 token 数、验证和候选序列长度的计数器反映实际完成的工作。
-固定长度模式要求 DFlash 草稿模型已启用，不影响 MTP。
+
+使用草稿时，如果两个 token 的得分几乎相同，贪心解码的回复在不同次运行间可能不同，因为每轮的草稿数量会变化。
 
 可用 `--dflash-dense-quant fp8` 或 `nvfp4` 量化草稿模型中的注意力、MLP 和上下文融合投影层，激活值仍使用 BF16。
-默认值为 `bf16`。
+默认值为 `bf16`，不适用于 GGUF 草稿模型。
 FP8 的每个输出行使用一个缩放因子。NVFP4 使用 E2M1 数值，每 16 个权重共用一个 FP8 缩放因子，每行还有一个 FP16 缩放因子。
 对于官方的五层检查点，两种方式分别可节省约 437 MiB 和 629 MiB 的权重存储空间。
 卷积层、归一化层和选择器的权重仍使用 BF16。目标模型保持不变。

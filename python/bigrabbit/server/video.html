@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Video review · BigRabbit</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#111418;color:#eef2f4;font:15px/1.5 system-ui,sans-serif}
+main{max-width:1160px;margin:auto;padding:32px 5%}
+header,.row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header{justify-content:space-between;border-bottom:1px solid #30383e;padding-bottom:14px}
+header b{font-size:18px}small,label,#count{color:#b6c2cb}
+h1{font-size:clamp(26px,4vw,40px);letter-spacing:-.04em;margin:28px 0 16px}
+h2{font-size:19px;margin:30px 0 12px}
+form,article{padding:18px;background:#1b2026;border:1px solid #30383e;border-radius:14px}
+input,textarea,button,a{font:inherit;border-radius:7px;padding:9px 12px}
+input,textarea{display:block;background:#101418;color:inherit;border:1px solid #424b56;width:100%;margin:5px 0 12px}
+textarea{resize:vertical}label{display:block;font-size:14px}
+.row label{flex:1;min-width:112px}.row label:first-child{flex:3}
+button,a{background:#333e48;color:#f2f6fa;cursor:pointer;border:0;text-decoration:none;font-weight:600;font-size:14px}
+.primary{background:#a2eccd;color:#102d25}
+button:hover,a:hover{filter:brightness(1.17)}.discard{color:#ffb3ac}
+#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));gap:14px}
+article{min-width:0;overflow-wrap:anywhere}
+article b{display:block}
+article p{max-height:6em;overflow:auto;margin:10px 0}
+video{background:#0c0f12;width:100%;max-height:320px;border-radius:8px;margin:12px 0}
+progress{width:100%;accent-color:#a2eccd}
+#message{color:#ffb3ac;min-height:1.5em;margin:8px 0}
+</style>
+<main>
+<header><b>BigRabbit / Video</b><small>Local worker</small></header>
+<h1>Compare takes</h1>
+<form id="create">
+<label>Prompts · one per line<textarea id="prompts" rows="3" required placeholder="A pelican rides a bicycle along the coast."></textarea></label>
+<div class="row">
+<label>Seeds<input id="seeds" value="42, 43" required></label>
+<label>Steps<input id="steps" type="number" value="50" min="2" max="1000" required></label>
+<label>Review after<input id="review" type="number" value="10" min="1" required></label>
+</div>
+<div class="row"><button class="primary">Generate previews</button><span id="count"></span></div>
+</form>
+<p id="message" role="alert"></p>
+<h2>Worker queue</h2>
+<small>Resume individual takes to keep several. “Keep only this” discards the other takes in its group.</small>
+<div id="cards"></div>
+</main>
+<script>
+const el = id => document.getElementById(id)
+const jobs = '/v1/video-jobs', groups = '/v1/video-groups'
+const prompts = () => el('prompts').value.split('\n').map(x=>x.trim()).filter(Boolean)
+const seeds = () => el('seeds').value.trim().split(/[,\s]+/).filter(Boolean).map(Number)
+function count() {
+  el('count').textContent = (prompts().length * seeds().length) + ' takes · one preview per take'
+}
+el('create').oninput = count
+count()
+async function api(path, method='GET', body) {
+  const res = await fetch(path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+  const data = await res.json()
+  if (!res.ok) throw Error(typeof data.detail === 'string' ? data.detail : 'Check the request fields.')
+  return data
+}
+async function act(path, method, body) {
+  el('message').textContent = ''
+  try { await api(path,method,body); await refresh() }
+  catch (e) { el('message').textContent = e.message }
+}
+el('create').onsubmit = async event => {
+  event.preventDefault()
+  if (!seeds().every(Number.isSafeInteger)) {
+    el('message').textContent = 'Enter integer seeds within the safe JavaScript range.'
+    return
+  }
+  const button = event.target.querySelector('button')
+  button.disabled = true
+  await act(groups,'POST',{prompts:prompts(), seeds:seeds(),steps:+el('steps').value,stop_after:+el('review').value})
+  button.disabled = false
+}
+function render(job, all) {
+  const c = job.candidate, path = jobs + '/' + job.id
+  const key = JSON.stringify([job,all.filter(x=>c && x.candidate?.group===c.group).map(x=>x.status)])
+  let card = el(job.id)
+  if (card && card.dataset.key === key) return
+  if (!card) {
+    card = document.createElement('article')
+    card.id = job.id
+    el('cards').prepend(card)
+  }
+  card.dataset.key = key
+  card.replaceChildren()
+  function add(tag, text) {
+    const node = document.createElement(tag)
+    node.textContent = text
+    card.append(node)
+    return node
+  }
+  add('b',c ? 'Group '+c.group.slice(0,6)+' · Seed '+c.seed : job.id.slice(0,8))
+  if (c) add('p',c.prompt)
+  add('small',job.status+' · '+job.submitted_updates+' / '+job.total_updates+' updates submitted')
+  const bar = add('progress','')
+  bar.max = job.total_updates
+  bar.value = job.submitted_updates
+  const reviewing = c && job.paused_at === c.review_step
+  if (reviewing && !job.review_ready) add('p','Preview generation failed. Resume or discard this take.')
+  const preview = job.status==='paused' && job.review_ready
+  if (preview && !reviewing) add('small','Preview from update '+c.review_step)
+  if (preview || job.status==='completed') {
+    const video = add('video','')
+    video.muted = video.playsInline = video.controls = true
+    video.autoplay = video.loop = preview
+    video.preload = preview ? 'auto' : 'none'
+    video.onerror = () => {
+      video.hidden = true
+      if (preview) {
+        const link = add('a','Download preview')
+        link.href = video.src
+        link.download = job.id+'-preview.mp4'
+      }
+    }
+    video.src = preview ? '/v1/videos/'+c.preview_id+'/preview' : path+'/content'
+  }
+  const controls = add('div','')
+  controls.className = 'row'
+  function button(title, handler, style='') {
+    const b = document.createElement('button')
+    b.textContent = title
+    b.className = style
+    b.onclick = handler
+    controls.append(b)
+  }
+  if (job.status==='queued') button('Raise priority',()=>act(path,'PATCH',{priority:job.priority+1}))
+  if (job.status==='running') button('Pause',()=>act(path+'/pause','POST'))
+  if (job.status==='paused') {
+    button('Resume',()=>act(path+'/resume','POST'),'primary')
+    if (reviewing && all.filter(x=>x.candidate?.group===c.group).every(x=>x.paused_at===c.review_step)) {
+      button('Keep only this',()=>{
+        if (confirm('Discard all other takes in this group?')) act(groups+'/'+c.group+'/select','POST',{keep:[job.id]})
+      })
+    }
+  }
+  if (['queued','running','pausing','paused'].includes(job.status)) {
+    button('Discard',()=>act(path,'DELETE'),'discard')
+  }
+  if (job.status==='completed') {
+    const a = add('a','Download')
+    a.href = path+'/content'
+    a.download = c ? job.id+'.mp4' : job.id
+  }
+}
+let version = 0
+async function refresh() {
+  const current = ++version
+  const list = await api(jobs)
+  if (current !== version) return
+  for (const card of [...el('cards').children]) if (!list.some(j=>j.id===card.id)) card.remove()
+  for (const job of list) render(job,list)
+}
+async function poll() {
+  try { await refresh() } catch (e) { el('message').textContent=e.message }
+  setTimeout(poll,1500)
+}
+poll()
+</script>
+</html>

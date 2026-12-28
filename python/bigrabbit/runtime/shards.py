@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import glob
 import json
 import os
+from types import MappingProxyType
 
 import torch
 from bigrabbit.utils import download_hf_weight
@@ -25,19 +27,22 @@ class ShardReader:
     rather than the shard the packed weight came from."""
 
     def __init__(self, model_path: str, device: torch.device):
-        folder = download_hf_weight(model_path)
-        index = os.path.join(folder, "model.safetensors.index.json")
-        if os.path.exists(index):
-            with open(index, encoding="utf-8") as f:
+        # An explicit checkpoint must not pick up an older index or sibling tensors.
+        explicit = os.path.isfile(model_path)
+        folder = os.path.dirname(model_path) if explicit else download_hf_weight(model_path)
+        path = os.fspath(model_path) if explicit else os.path.join(folder, "model.safetensors.index.json")
+        if path.endswith(".index.json") and os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
                 weight_map = json.load(f)["weight_map"]
             self._map = {
                 name: os.path.join(folder, shard) for name, shard in weight_map.items()
             }
-        else:  # single-file checkpoint
+        else:
             import safetensors
 
             self._map = {}
-            for file in iter_weight_files(model_path):
+            files = [path] if explicit else iter_weight_files(folder)
+            for file in files:
                 with safetensors.safe_open(file, framework="pt", device="cpu") as f:
                     for name in f.keys():
                         self._map[name] = file
@@ -46,6 +51,11 @@ class ShardReader:
 
     def names(self):
         return self._map.keys()
+
+    @property
+    def file_map(self) -> Mapping[str, str]:
+        """Read-only view of the checkpoint's tensor names and shard paths."""
+        return MappingProxyType(self._map)
 
     def files(self) -> list[str]:
         return sorted(set(self._map.values()))
