@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from bigrabbit.core import SamplingParams
@@ -73,6 +73,8 @@ class ReasoningDelta:
 @dataclass
 class ContentDelta:
     text: str
+    # "commentary" or "final_answer" from a protocol that addresses its text; None elsewhere.
+    phase: str | None = None
 
 
 @dataclass
@@ -131,6 +133,8 @@ class GenResult:
     matched_stop: str | None = None
     cached_tokens: int = 0
     assessment: dict | None = None
+    # The turn in model order, from a protocol with a response_decoder; None elsewhere.
+    output: list[ReasoningDelta | ContentDelta | ToolCallItem] | None = None
 
 
 @dataclass
@@ -148,6 +152,7 @@ class GenSpec:
     harness_session: str | None = None
     replay_uid: int | None = None
     context_messages: list[int] | None = None
+    response_decoder: Any = None                         # reads the whole reply; set at submission from the encoder
 
     @property
     def parse_tools(self) -> bool:
@@ -261,6 +266,8 @@ async def submit_generation(spec: GenSpec, state: Any, *, stream: bool = False, 
     """Enqueue one generation from a GenSpec; return its uid. Every protocol adapter
     calls this — it takes the neutral spec, not a wire request type."""
     images = await resolve_images(spec.messages, getattr(state, "config", None))
+    if getattr(state.config, "segmented", False):
+        spec.response_decoder = (await bound_encoder(state)).response_decoder
     uid = state.new_user()
     if request is not None:
         headers = request.headers
@@ -405,11 +412,13 @@ async def _assessment(ack, spec: GenSpec, state):
 
 def check_effort_budget(encoder: Any, *efforts: Any) -> None:
     """Check each effort a request carries against the protocol's declared budget
-    (DeepSeek-V4.1), as sent, so a bad one is a 400 before any stream opens."""
-    if encoder.effort_budget is not None:
+    (DeepSeek-V4.1) or vocabulary, as sent, so a bad one is a 400 before any stream opens."""
+    budget = encoder.effort_budget
+    check = budget.check if budget is not None else getattr(encoder, "validate_effort", None)
+    if check is not None:
         for effort in efforts:
             if effort is not None:
-                encoder.effort_budget.check(effort)
+                check(effort)
 
 
 def _prompt_msg(spec: GenSpec) -> TokenizeMsg:
@@ -458,6 +467,8 @@ def _make_tool_parser(spec: GenSpec, state: Any) -> FunctionCallParser:
 
 
 def _uses_control_tokens(spec: GenSpec, config) -> bool:
+    if spec.response_decoder is not None:
+        return True
     reasoning = ReasoningParser.ReasoningParserEnum.get(getattr(config, "reasoning_parser", None))
     tools = FunctionCallParser.ToolCallParserEnum.get(getattr(config, "tool_call_parser", None))
     return hasattr(reasoning, "parse_token") or (spec.parse_tools and hasattr(tools, "parse_token"))
@@ -561,7 +572,10 @@ async def generate_events(uid: int, spec: GenSpec, state: Any) -> AsyncIterator[
     closes — mid-generation, not after the whole response. Emitted ToolCallItems
     carry the output ordinal (0, 1, ...) in tool_index. Formats whose detector
     cannot parse incrementally (supports_streaming=False) keep the previous
-    buffer-everything-then-parse-at-the-end behavior."""
+    buffer-everything-then-parse-at-the-end behavior.
+
+    A protocol with a response_decoder reads its whole turn there instead: each text
+    delta carries its phase and each call arrives complete, in model order."""
     prompt_tokens = 0
     completion_tokens = 0
     cached_tokens = 0
@@ -571,11 +585,15 @@ async def generate_events(uid: int, spec: GenSpec, state: Any) -> AsyncIterator[
     if _uses_control_tokens(spec, state.config):
         manager = await asyncio.to_thread(state.frontend_tokenizer)
     pieces = _OutputPieces(manager.tokenizer if manager is not None else None)
-    reasoning_parser = await _make_reasoning_parser(spec, state, manager)
+    decoder = reasoning_parser = None
+    if spec.response_decoder is not None:
+        decoder = spec.response_decoder(tools=spec.parser_tools, parse_tools=parse_tools)
+    else:
+        reasoning_parser = await _make_reasoning_parser(spec, state, manager)
     specials = _leaked_special_tokens(state)
 
     tool_parser: FunctionCallParser | None = None
-    if parse_tools:
+    if parse_tools and decoder is None:
         try:
             candidate = _make_tool_parser(spec, state)
         except ValueError:
@@ -671,6 +689,17 @@ async def generate_events(uid: int, spec: GenSpec, state: Any) -> AsyncIterator[
         else:
             yield ContentDelta(strip_special_tokens(text, specials))
 
+    def decoded_events(parts):
+        nonlocal calls_emitted
+        for part in parts:
+            if isinstance(part, ToolCallItem):
+                calls_emitted += 1
+                yield ToolCallsDelta([part])
+            elif part.recipient != "self":
+                yield ContentDelta(part.text, "commentary" if part.recipient == "commentary" else "final_answer")
+            elif getattr(state.config, "reasoning_parser", None):
+                yield ReasoningDelta(part.text)
+
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     assessment = None
@@ -681,6 +710,10 @@ async def generate_events(uid: int, spec: GenSpec, state: Any) -> AsyncIterator[
         completion_tokens += ack.completion_tokens_delta
         cached_tokens += ack.cached_tokens
         for text, is_control in pieces.read(ack):
+            if decoder is not None:
+                for ev in decoded_events(decoder.feed(text, is_control)):
+                    yield ev
+                continue
             content_delta = text
             if reasoning_parser is not None:
                 reasoning_delta, content_delta = reasoning_parser.parse_stream_chunk(text, is_control)
@@ -716,7 +749,12 @@ async def generate_events(uid: int, spec: GenSpec, state: Any) -> AsyncIterator[
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
     finish_reason = engine_finish_reason or "stop"
 
-    if tool_parser is not None:
+    if decoder is not None:
+        for ev in decoded_events(decoder.finish(finish_reason, engine_matched_stop)):
+            yield ev
+        if calls_emitted and finish_reason != "length":
+            finish_reason = "tool_calls"
+    elif tool_parser is not None:
         # End-of-stream drain: close a call whose end marker never arrived (truncated
         # generation), best-effort recover a call cut off inside an unterminated tag
         # block, then release text still held back for tag disambiguation.
@@ -756,9 +794,34 @@ async def generate_events(uid: int, spec: GenSpec, state: Any) -> AsyncIterator[
     )
 
 
+async def _generate_ordered(uid: int, spec: GenSpec, state: Any) -> GenResult:
+    """The events of a decoded turn, neighbouring text of one kind and phase merged."""
+    runs = []  # (tool call, None) or (event without its text, its texts)
+    async for event in generate_events(uid, spec, state):
+        if isinstance(event, GenDone):
+            break
+        if isinstance(event, ToolCallsDelta):
+            runs.extend((call, None) for call in event.calls)
+            continue
+        kind = replace(event, text="")
+        if not runs or runs[-1][0] != kind:
+            runs.append((kind, []))
+        runs[-1][1].append(event.text)
+    output = [item if texts is None else replace(item, text="".join(texts)) for item, texts in runs]
+    return GenResult(
+        "".join(item.text for item in output if isinstance(item, ReasoningDelta)),
+        "".join(item.text for item in output if isinstance(item, ContentDelta)),
+        [item for item in output if isinstance(item, ToolCallItem)],
+        event.finish_reason, event.prompt_tokens, event.completion_tokens,
+        event.matched_stop, event.cached_tokens, event.assessment, output,
+    )
+
+
 async def generate_full(uid: int, spec: GenSpec, state: Any) -> GenResult:
     """Protocol-neutral non-streaming generation: accumulate, split reasoning, parse
     tool calls, strip special tokens. The adapters format the GenResult into their wire."""
+    if spec.response_decoder is not None:
+        return await _generate_ordered(uid, spec, state)
     if _uses_control_tokens(spec, state.config):
         reasoning, content, calls = [], [], []
         async for event in generate_events(uid, spec, state):

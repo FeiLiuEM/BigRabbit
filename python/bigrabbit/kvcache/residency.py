@@ -8,14 +8,34 @@ from bigrabbit.kernel.pinned import alloc_pinned_tensor, device_ptr
 from .prefix_store import Component, CopyTask, HostSeries, HostSpan
 from .runtime_pool import Units, _Release, slot_rows, upload
 
-HOST_PLACEMENTS = ("tiered", "overflow")
+HOST_PLACEMENTS = ("kv-hybrid", "kv-gpu-first", "kv-cpu-offload")
 KV_PLACEMENTS = ("auto", "gpu", *HOST_PLACEMENTS)
+
+
+def reclaim_order(pages, histories, resident, allowance: int, *, protected: bool) -> np.ndarray:
+    """Order backed pages by reader count, then by the shortest resident tail among readers."""
+    readers = np.zeros(len(resident), dtype=np.int32)
+    depth = np.full_like(readers, len(resident))
+    for row in histories:
+        ids = row[resident[row]]
+        readers[ids] += 1
+        depth[ids] = np.minimum(depth[ids], np.arange(len(ids), 0, -1))
+    # A shared page is excess only when every reader can keep its allowance.
+    # Otherwise two long readers could displace a short reader's private pages.
+    within = (readers[pages] > 0) & (depth[pages] <= allowance)
+    if not protected:
+        pages = pages[~within]
+        if not len(pages):
+            return pages
+    keys = (pages, -depth[pages], readers[pages])
+    return pages[np.lexsort((*keys, within) if protected else keys)]
 
 
 class HostKV:
     """Own live pages' host references and track which payloads still occupy device memory."""
 
-    def __init__(self, pool, runtime, banks, *, concurrent=True):
+    def __init__(self, pool, runtime, banks, *, concurrent=True, soft_pages=0):
+        self.soft_pages = soft_pages
         self.concurrent = concurrent
         self.pool = pool
         self.backups: dict[int, HostSpan] = {}
@@ -198,6 +218,24 @@ class HostKV:
             if page not in self.immutable:
                 self.backups.pop(page).copy.release()
 
+    def reclaimable(self) -> np.ndarray:
+        """Only complete pages with a submitted host copy can lose their GPU payload."""
+        return np.fromiter((p for p in self.gpu if p in self.immutable and p not in self.restoring
+                            and p in self.backups and self.backups[p].copy.queued), dtype=np.int64)
+
+    def reclaim(self, histories, keep, deficit: int, *, protected: bool) -> bool:
+        """Shed old private pages of the largest GPU histories first, shared pages last."""
+        pages = self.reclaimable()
+        if not len(pages):
+            return False
+        candidates = reclaim_order(pages, histories, self.on_gpu, self.soft_pages, protected=protected)
+        if not len(candidates):
+            return False
+        # Above the allowance, loaned expert blocks can cover a remaining shortfall.
+        # At the final fallback, don't displace readers for a claim that must retry.
+        victims = self.payload.release_candidates(candidates, keep, deficit, partial=not protected)
+        return self.evict_completed(victims.tolist())
+
     def evict_completed(self, indices: list[int] | None = None) -> bool:
         """A full host store leaves unbacked pages resident alongside writable tails."""
         if indices is None:
@@ -275,11 +313,15 @@ class HostKV:
                 self._read_host.copy_(self._reads, non_blocking=True)
                 self._read_event.record()
             self._read_pending = True
-        return dict(kv_gpu_payload_pages=len(self.gpu) - 1, kv_host_payload_pages=self.host_pages,
-                    kv_host_payload_bytes=self.host_pages * self.page_bytes,
-                    kv_host_read_bytes=self._last_reads[0],
-                    kv_decode_requested_bytes=self._last_reads[1], kv_decode_read_bytes=self._last_reads[2],
-                    kv_draft_requested_bytes=self._last_reads[3], kv_draft_read_bytes=self._last_reads[4],
-                    kv_prefill_requested_bytes=self._last_reads[5], kv_prefill_read_bytes=self._last_reads[6],
-                    kv_prefill_row_bytes=self._last_reads[7],
-                    kv_gpu_promoted_pages=len(self.promoted), kv_promoted_bytes=self.promoted_bytes)
+        status = dict(
+            kv_gpu_payload_pages=len(self.gpu) - 1, kv_host_payload_pages=self.host_pages,
+            kv_host_payload_bytes=self.host_pages * self.page_bytes,
+            kv_host_read_bytes=self._last_reads[0],
+            kv_decode_requested_bytes=self._last_reads[1], kv_decode_read_bytes=self._last_reads[2],
+            kv_draft_requested_bytes=self._last_reads[3], kv_draft_read_bytes=self._last_reads[4],
+            kv_prefill_requested_bytes=self._last_reads[5], kv_prefill_read_bytes=self._last_reads[6],
+            kv_prefill_row_bytes=self._last_reads[7],
+            kv_gpu_promoted_pages=len(self.promoted), kv_promoted_bytes=self.promoted_bytes)
+        if self.soft_pages:
+            status["kv_soft_limit_pages"] = self.soft_pages
+        return status

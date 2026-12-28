@@ -17,6 +17,7 @@ from .aot_models import (
 from .utils import (
     DISABLE_JIT_ENV,
     DISABLE_KERNEL_CACHE_ENV,
+    _is_rocm,
     _make_name,
     load_aot,
     load_jit,
@@ -198,6 +199,11 @@ def default_kernel_specs() -> tuple[KernelSpec, ...]:
     specs.append(_pynccl_spec())
     specs.append(_fp8_gemv_spec())
     specs.append(_ggml_spec())
+    if not _is_rocm():
+        from . import nvfp4_grouped, qsa_verify
+
+        specs.append(KernelSpec(_make_name(nvfp4_grouped.NAME), nvfp4_grouped.load_module))
+        specs.append(KernelSpec(_make_name(qsa_verify.NAME), qsa_verify.load_module))
 
     names = [spec.name for spec in specs]
     duplicates = {name for name in names if names.count(name) > 1}

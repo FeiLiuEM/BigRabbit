@@ -17,6 +17,8 @@
 
 Flash-Next IQ3 的[内置 Safety 方案](safety.md#开始使用)使用[四分片版本](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/681a69fde6ae9334a7f9405718a21fd4c85dc79a/UD-IQ3_XXS)，下载量为 77.88 GiB。表中三分片版本的内存估算仅适用于该版本。
 
+表中未列出 [Muse Glimmer 1.5 GGUF](models.md#muse-glimmer-15-30b)。该模型没有可放在主机内存中的专家。GPU 放不下时，改为把前馈层的一部分放到主机内存中（见 [`--dense-split`](cli.md)）。
+
 主机内存下限按不同专家布局分开存放计算，包含对齐填充后的专家权重区和加载后保留的缓冲区。不同布局共用一个缓存时，需要更宽的存储槽，主机内存用量可能增至最后一列所示的数值。实际分配量由缓存方案决定。
 
 这些数字仅表示**模型数据的内存下限**，还需为加载峰值、运行时和操作系统预留空间。计算假设使用单张 GPU，关闭 MTP（`--speculative-method none`），输入嵌入存放在 GPU 上，禁用主机前缀缓存（预算由 `--prefix-cache-host-gib` 设置，参见[命令行指南](cli.md)），并将 Flash-Next 各层的嵌入表放在 SSD 上（`--host-table-backend disk`）。如果改用主机锁页内存存放这些表，表中各个 Qwen 检查点都要额外占用 **26.82 GiB**。启用主机前缀缓存还需加上配置的缓存预算。下载大小包含全部分片。Qwen 可选的 Q8_0 MTP 附加文件需要额外的 **2.60 GiB** 磁盘空间，首次启动时据此生成的 Q2_0 专家副本还会占用 **0.76 GiB**。GLM 的下载文件已包含 MTP 权重。

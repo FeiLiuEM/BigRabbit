@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_serializer
 
 
 class AnthropicError(BaseModel):
@@ -67,6 +67,7 @@ class AnthropicTool(BaseModel):
     name: str
     description: str | None = None
     input_schema: dict[str, Any]
+    defer_loading: bool | None = None
 
     @field_validator("input_schema")
     @classmethod
@@ -96,8 +97,10 @@ class AnthropicMessagesRequest(BaseModel):
     system: str | list[AnthropicContentBlock] | None = None
     temperature: float | None = None
     # Native extended-thinking toggle: {"type": "enabled"|"disabled", "budget_tokens": N}.
-    # budget_tokens is accepted but not enforced (stateless subset).
+    # Segmented replies honor budget_tokens when enabled.
     thinking: dict[str, Any] | None = None
+    # Any: only its effort is read, and only for a protocol that validates efforts itself.
+    output_config: Any | None = None
     # Chat-template parameters (e.g. reasoning_effort, clear_thinking), as on the OpenAI routes.
     chat_template_kwargs: dict[str, Any] = Field(default_factory=dict)
     tool_choice: AnthropicToolChoice | None = None
@@ -121,6 +124,7 @@ class AnthropicCountTokensRequest(BaseModel):
     messages: list[AnthropicMessage]
     system: str | list[AnthropicContentBlock] | None = None
     thinking: dict[str, Any] | None = None
+    output_config: Any | None = None
     chat_template_kwargs: dict[str, Any] = Field(default_factory=dict)
     tool_choice: AnthropicToolChoice | None = None
     tools: list[AnthropicTool] | None = None
@@ -131,7 +135,7 @@ class AnthropicCountTokensResponse(BaseModel):
 
 
 class AnthropicDelta(BaseModel):
-    """Delta payload for streaming events."""
+    """Delta payload of a content block."""
 
     type: Literal["text_delta", "input_json_delta", "thinking_delta", "signature_delta"] | None = None
     text: str | None = None
@@ -139,14 +143,26 @@ class AnthropicDelta(BaseModel):
     thinking: str | None = None
     signature: str | None = None
 
-    # message_delta carries the terminal stop reason.
+
+class _SendsStopFields(BaseModel):
+    """The API always sends stop_reason and stop_sequence, null when unset. ``exclude_none``
+    leaves every other unset field off the wire."""
+
+    @model_serializer(mode="wrap")
+    def _keep_stop_fields(self, handler) -> dict[str, Any]:
+        return handler(self) | {"stop_reason": self.stop_reason, "stop_sequence": self.stop_sequence}
+
+
+class AnthropicMessageDelta(_SendsStopFields):
+    """The message_delta payload: how the message ended."""
+
     stop_reason: (
         Literal["end_turn", "max_tokens", "stop_sequence", "tool_use"] | None
     ) = None
     stop_sequence: str | None = None
 
 
-class AnthropicMessagesResponse(BaseModel):
+class AnthropicMessagesResponse(_SendsStopFields):
     id: str
     type: Literal["message"] = "message"
     role: Literal["assistant"] = "assistant"
@@ -175,7 +191,7 @@ class AnthropicStreamEvent(BaseModel):
         "error",
     ]
     message: Optional[AnthropicMessagesResponse] = None
-    delta: AnthropicDelta | None = None
+    delta: AnthropicDelta | AnthropicMessageDelta | None = None
     content_block: AnthropicContentBlock | None = None
     index: int | None = None
     error: AnthropicError | None = None

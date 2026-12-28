@@ -1,3 +1,5 @@
+# The E2M1 conversion in _unpack_e2m1 adapts Basalt fp4_cvt.cuh (MIT).
+# Copyright (c) 2026 Jesús Gulfo. See third_party/licenses/Basalt-LICENSE.txt.
 """Inline-dequant NVFP4 fused-MoE Triton kernels.
 
 These kernels read the NVFP4 expert cache (packed FP4 codes + fp8 block scales +
@@ -31,6 +33,7 @@ import functools
 import torch
 import triton
 import triton.language as tl
+from triton.language import target_info
 
 from bigrabbit.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
 
@@ -300,7 +303,7 @@ def _row_partial(partial, route, a_ptrs, mask, b, scale):
 
 
 @triton.jit
-def _store_row(partial, g, route, c_ptr, topk_weights_ptr, offs_n, n_mask,
+def _store_row(partial, g, slot, route, c_ptr, topk_weights_ptr, offs_n, n_mask,
                stride_cm, stride_ck, stride_cn, stride_tw_m, stride_tw_k,
                TOP_K: tl.constexpr, MUL_ROUTED_WEIGHT: tl.constexpr, compute_type: tl.constexpr):
     """The marlin epilogue for one row: reduce the [KW, N] partial, apply the global scale and
@@ -310,7 +313,8 @@ def _store_row(partial, g, route, c_ptr, topk_weights_ptr, offs_n, n_mask,
         route_k = route - token * TOP_K
         acc = tl.sum(partial, axis=0) * g
         if MUL_ROUTED_WEIGHT:
-            acc = acc * tl.load(topk_weights_ptr + token * stride_tw_m + route_k * stride_tw_k)
+            acc = acc * tl.load(topk_weights_ptr + token * stride_tw_m + route_k * stride_tw_k,
+                                mask=slot >= 0, other=1.0)
         c_ptrs = c_ptr + token * stride_cm + route_k * stride_ck + offs_n * stride_cn
         tl.store(c_ptrs, acc.to(compute_type), mask=n_mask)
 
@@ -329,6 +333,31 @@ def _load_chunk(packed_slot, scale_slot, offs_n, n_mask, widx, K_WORDS,
     else:
         scale = e4m3_u8_to_f32(tl.load(s_ptrs, mask=mask, other=0))
     return word, scale
+
+
+@triton.jit
+def _unpack_e2m1(word, lut):
+    values = ()
+    if target_info.cuda_capability_geq(10, 0):
+        # Convert all eight nibbles in registers. Each byte contains the even code first.
+        pairs = tl.inline_asm_elementwise(
+            """{ .reg .b8 x<4>;
+                 mov.b32 {x0,x1,x2,x3}, $4;
+                 cvt.rn.f16x2.e2m1x2 $0, x0;
+                 cvt.rn.f16x2.e2m1x2 $1, x1;
+                 cvt.rn.f16x2.e2m1x2 $2, x2;
+                 cvt.rn.f16x2.e2m1x2 $3, x3;
+            }""",
+            constraints="=r,=r,=r,=r,r", args=[word],
+            dtype=(tl.int32, tl.int32, tl.int32, tl.int32), is_pure=True, pack=1,
+        )
+        for j in tl.static_range(8):
+            bits = (pairs[j // 2] >> (16 * (j % 2))).to(tl.uint16)
+            values += (bits.to(tl.float16, bitcast=True).to(tl.float32),)
+    else:
+        for j in tl.static_range(8):
+            values += (tl.load(lut + ((word >> (4 * j)) & 0xF)),)
+    return values
 
 
 @triton.jit
@@ -390,9 +419,7 @@ def _decode_nvfp4_expert_once_kernel(
             widx_next = widx + BLOCK_SIZE_KW
             word_next, scale_next = _load_chunk(packed_slot, scale_slot, offs_n, n_mask, widx_next,
                                                 K_WORDS, stride_pn, stride_pkw, stride_sn, stride_sblk)
-            b = ()
-            for j in tl.static_range(8):
-                b = b + (tl.load(lut_ptr + ((word >> (4 * j)) & 0xF)),)
+            b = _unpack_e2m1(word, lut_ptr)
 
             a_ptrs = a_ptr + (8 * widx[:, None] + offs_j[None, :]) * stride_ak
             a_mask = (widx < K_WORDS)[:, None]
@@ -407,22 +434,45 @@ def _decode_nvfp4_expert_once_kernel(
 
     # A block without an expert holds padded routes, which get zeros (partial and g stay 0).
     for r in tl.static_range(R):
-        _store_row(partial[r], g, routes[r], c_ptr, topk_weights_ptr, offs_n, n_mask,
+        _store_row(partial[r], g, slot, routes[r], c_ptr, topk_weights_ptr, offs_n, n_mask,
                    stride_cm, stride_ck, stride_cn, stride_tw_m, stride_tw_k,
                    TOP_K, MUL_ROUTED_WEIGHT, compute_type)
 
 
 @triton.jit
-def _e2m1_to_bf16(code):
-    """e2m1 code (int32 nibble, bits s e1 e0 m) to bf16 by placing the fields: a
-    normal e2m1 value is 1.m x 2^(e-1), the subnormal 1 is 0.5, 0 is 0."""
-    s = (code >> 3) & 1
-    e = (code >> 1) & 3
-    m = code & 1
-    exp = tl.where(e > 0, 126 + e, tl.where(m > 0, 126, 0))
-    man = tl.where(e > 0, m, 0)
-    bits = (s << 15) | (exp << 7) | (man << 6)
-    return bits.to(tl.int16).to(tl.bfloat16, bitcast=True)
+def _e2m1_planes(packed):
+    # The same BF16 byte tables as nvfp4_grouped.cuh, with even and odd
+    # nibbles kept in separate registers for the two K reductions.
+    return tl.inline_asm_elementwise(
+        """{
+            .reg .b32 index, mag, hi, lo, bits;
+            shr.u32 bits, $4, 1;
+            and.b32 index, $4, 0x11111111;
+            and.b32 bits, bits, 0x77777777;
+            or.b32 index, index, bits;
+            and.b32 mag, $4, 0x77777777;
+            prmt.b32 hi, 0x40403f00, 0xc0c0bf80, index;
+            prmt.b32 lo, 0xc0800000, 0xc0804000, mag;
+            prmt.b32 $0, lo, hi, 0x6240;
+            prmt.b32 $2, lo, hi, 0x7351;
+            shr.u32 index, index, 16;
+            shr.u32 mag, mag, 16;
+            prmt.b32 hi, 0x40403f00, 0xc0c0bf80, index;
+            prmt.b32 lo, 0xc0800000, 0xc0804000, mag;
+            prmt.b32 $1, lo, hi, 0x6240;
+            prmt.b32 $3, lo, hi, 0x7351;
+        }""",
+        constraints="=r,=r,=r,=r,r", args=[packed], dtype=(tl.bfloat16, tl.bfloat16),
+        is_pure=True, pack=4,
+    )
+
+
+@triton.jit
+def _e2m1_small(code):
+    # A zero-biased FP16 exponent also represents the E2M1 subnormal.
+    # The scale below compensates the factor 2**-14 once per group.
+    bits = ((code & 7) << 9) | ((code & 8) << 12)
+    return bits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.bfloat16)
 
 
 @triton.jit
@@ -436,8 +486,8 @@ def _prefill_nvfp4_moe_kernel(
     sorted_token_ids_ptr,
     expert_ids_ptr,    # cache slot per M-block
     num_tokens_post_padded_ptr,
-    N,
-    K,
+    N: tl.constexpr,
+    K: tl.constexpr,
     EM,
     num_valid_tokens,
     stride_am, stride_ak,
@@ -453,6 +503,7 @@ def _prefill_nvfp4_moe_kernel(
     MUL_ROUTED_WEIGHT: tl.constexpr,
     top_k: tl.constexpr,
     compute_type: tl.constexpr,
+    FUSE: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
@@ -468,16 +519,50 @@ def _prefill_nvfp4_moe_kernel(
     if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
         return
 
-    offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    start = pid_m * BLOCK_SIZE_M
+    slot = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    args = (
+        a_ptr, packed_ptr, scale_ptr, global_ptr, c_ptr, topk_weights_ptr, sorted_token_ids_ptr,
+        start, pid_n, slot, num_valid_tokens, stride_am, stride_ak, stride_pe, stride_pn, stride_pkb,
+        stride_se, stride_sn, stride_sblk, stride_ge, stride_gn, stride_cm, stride_cn, stride_tw,
+    )
+    # Alignment puts unused rows at the end of each expert's final tile.
+    if BLOCK_SIZE_M >= 32:
+        if tl.load(sorted_token_ids_ptr + start + BLOCK_SIZE_M // 2) >= num_valid_tokens:
+            _prefill_tile(BLOCK_SIZE_M // 2, N, K, BLOCK_SIZE_N, BLOCK_SIZE_KB,
+                          MUL_ROUTED_WEIGHT, top_k, compute_type, FUSE, *args)
+            return
+    _prefill_tile(BLOCK_SIZE_M, N, K, BLOCK_SIZE_N, BLOCK_SIZE_KB,
+                  MUL_ROUTED_WEIGHT, top_k, compute_type, FUSE, *args)
+
+
+@triton.jit
+def _prefill_tile(
+    BLOCK_SIZE_M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_KB: tl.constexpr, MUL_ROUTED_WEIGHT: tl.constexpr,
+    top_k: tl.constexpr, compute_type: tl.constexpr, FUSE: tl.constexpr,
+    a_ptr, packed_ptr, scale_ptr, global_ptr, c_ptr, topk_weights_ptr, sorted_token_ids_ptr,
+    start, pid_n, slot, num_valid_tokens, stride_am, stride_ak, stride_pe, stride_pn, stride_pkb,
+    stride_se, stride_sn, stride_sblk, stride_ge, stride_gn, stride_cm, stride_cn, stride_tw,
+):
+    offs_token_id = start + tl.arange(0, BLOCK_SIZE_M)
     offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
     token_mask = offs_token < num_valid_tokens
+    if MUL_ROUTED_WEIGHT:
+        moe_weight = tl.load(topk_weights_ptr + offs_token * stride_tw, mask=token_mask, other=0)
 
-    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    if FUSE:
+        # Adjacent accumulator columns belong to the same gate/up pair.
+        offs_bn = offs_cn // 2 + (offs_cn % 2) * (N // 2)
+    else:
+        offs_bn = offs_cn if N % BLOCK_SIZE_N == 0 else offs_cn % N
     offs_kb = tl.arange(0, BLOCK_SIZE_KB)
+    offs_scale = tl.arange(0, BLOCK_SIZE_KB // 8)
     offs_k = tl.arange(0, 2 * BLOCK_SIZE_KB)
     a_ptrs = a_ptr + (offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak)
 
-    slot = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    g = tl.load(global_ptr + slot * stride_ge + offs_bn * stride_gn).to(tl.float32)
     packed_base = packed_ptr + slot * stride_pe + offs_bn[None, :] * stride_pn
     scale_base = scale_ptr + slot * stride_se + offs_bn[None, :] * stride_sn
 
@@ -485,43 +570,58 @@ def _prefill_nvfp4_moe_kernel(
     K_BYTES = K // 2
     for kb in range(0, tl.cdiv(K_BYTES, BLOCK_SIZE_KB)):
         byte_idx = kb * BLOCK_SIZE_KB + offs_kb
-        byte_mask = byte_idx < K_BYTES
-
         p_ptrs = packed_base + byte_idx[:, None] * stride_pkb
-        bytes_ = tl.load(p_ptrs, mask=byte_mask[:, None], other=0).to(tl.int32)
-        lo = bytes_ & 0xF
-        hi = (bytes_ >> 4) & 0xF
-        sblk = byte_idx // 8
-        s_ptrs = scale_base + sblk[:, None] * stride_sblk
-        if e4m3_native_cx():
-            scale = tl.load(s_ptrs, mask=byte_mask[:, None], other=0.0).to(tl.bfloat16)
+        if K_BYTES % BLOCK_SIZE_KB == 0:
+            bytes_ = tl.load(p_ptrs)
         else:
-            scale = e4m3_u8_to_f32(tl.load(s_ptrs, mask=byte_mask[:, None], other=0)).to(tl.bfloat16)
+            bytes_ = tl.load(p_ptrs, byte_idx[:, None] < K_BYTES, other=0)
+        sblk = kb * (BLOCK_SIZE_KB // 8) + offs_scale
+        s_ptrs = scale_base + sblk[:, None] * stride_sblk
+        sc = tl.load(s_ptrs, sblk[:, None] < K // 16, other=0.)
+        if e4m3_native_cx():
+            scales = sc.to(tl.bfloat16)
+        else:
+            scales = e4m3_u8_to_f32(sc).to(tl.bfloat16)
         # e2m1 x e4m3 carries at most 6 significant bits, so the bf16 product is exact.
-        b_lo = _e2m1_to_bf16(lo) * scale  # [BLOCK_KB, BLOCK_N]
-        b_hi = _e2m1_to_bf16(hi) * scale
+        if target_info.cuda_capability_geq(8, 9):
+            lo, hi = _e2m1_planes(bytes_)
+        else:
+            word = bytes_.to(tl.int32)
+            lo = _e2m1_small(word)
+            hi = _e2m1_small(word >> 4)
+            scales = (scales * 16384.).to(tl.bfloat16)
+        scale = tl.reshape(tl.broadcast_to(scales[:, None, :], (BLOCK_SIZE_KB // 8, 8, BLOCK_SIZE_N)),
+                           (BLOCK_SIZE_KB, BLOCK_SIZE_N))
+        b_lo = lo * scale
+        b_hi = hi * scale
 
         # One contiguous A tile; its (even, odd) column pairs match the (lo, hi) nibbles.
-        k_mask = (kb * 2 * BLOCK_SIZE_KB + offs_k) < K
-        a = tl.load(a_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0)
+        if K_BYTES % BLOCK_SIZE_KB == 0:
+            a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
+        else:
+            k_mask = (kb * 2 * BLOCK_SIZE_KB + offs_k) < K
+            a = tl.load(a_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0)
         a_lo, a_hi = tl.split(tl.reshape(a, [BLOCK_SIZE_M, BLOCK_SIZE_KB, 2]))
         accumulator += tl.dot(a_lo, b_lo.to(a_lo.dtype))
         accumulator += tl.dot(a_hi, b_hi.to(a_hi.dtype))
 
         a_ptrs += BLOCK_SIZE_KB * 2 * stride_ak
 
-    g = tl.load(global_ptr + slot * stride_ge + offs_bn * stride_gn).to(tl.float32)
     accumulator = accumulator * g[None, :]
 
     if MUL_ROUTED_WEIGHT:
-        moe_weight = tl.load(topk_weights_ptr + offs_token * stride_tw, mask=token_mask, other=0)
         accumulator = accumulator * moe_weight[:, None]
 
     accumulator = accumulator.to(compute_type)
-    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
-    c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
-    tl.store(c_ptrs, accumulator, mask=c_mask)
+    if FUSE:
+        gate, up = tl.split(tl.reshape(accumulator.to(tl.float32), (BLOCK_SIZE_M, BLOCK_SIZE_N // 2, 2)))
+        cols = pid_n * (BLOCK_SIZE_N // 2) + tl.arange(0, BLOCK_SIZE_N // 2)
+        y = gate / (1.0 + tl.exp(-gate)) * up
+        tl.store(c_ptr + stride_cm * offs_token[:, None] + cols[None, :], y, token_mask[:, None])
+    else:
+        c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+        c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
+        tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
 __all__ = [

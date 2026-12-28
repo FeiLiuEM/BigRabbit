@@ -79,6 +79,7 @@ br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit --speculative-method 
 | `--served-model-name` | `--model` 路径的最后一段 | `/v1/models` 返回的模型 ID |
 | `--model-source` | huggingface | 按仓库 ID 下载模型时使用的来源，可选 `huggingface` 或 `modelscope` |
 | `--dtype` | auto | 激活值和权重的数据类型，可选 `auto`、`bfloat16`、`float16`、`float32`。原生 MTP 要求 `bfloat16`。如果实际采用其他类型（包括对 FP16 检查点使用 `auto`），启动会失败。请传入 `--dtype bfloat16` 或 `--speculative-method none`。 |
+| `--dense-split` | auto | 在显存不够的 GPU 上运行稠密 GGUF 模型：把每个前馈层的一部分留在主机锁页内存中。取值 `COPY+CPU`（例如 `5+10`）按每个前馈层中 256 个通道为一组计数：每一步把 COPY 组复制到 GPU 计算，另外 CPU 组由 CPU 直接计算。token 较多的步会把这些组全部复制到 GPU，从多少个 token 开始由启动时实测的 CPU 与 PCIe 速度决定，测量约需 5 秒。`auto` 只移出启动所缺的部分，模型放得下时不移出。移出的部分在显存有空余时也会放在 GPU 上：请求需要显存时按整层让出，显存空闲后再放回。手动指定的划分始终留在主机内存中。`0+0` 关闭此功能。需要单 GPU。目前支持 [Muse Glimmer 1.5 GGUF](models.md#muse-glimmer-15-30b)。 |
 | `--dense-quant` | auto | 稠密投影层（非专家层）的量化方式。若投影权重为 BF16，且检查点读取器会应用稠密层量化方案（Qwen4-35B-A3B 和 Qwen3.8-Flash-Next 的 Hugging Face 检查点），`auto` 选择 `fp8`。否则沿用检查点的精度（BRW 记录的精度或 GGUF 文件中的类型）。`bf16` 保留 BF16。`fp8` 以 FP8 E4M3 存储，每个输出行使用独立的缩放因子，按 W8A16 计算。此项与专家格式无关。启动服务前可运行 `br prepare-dense` 编译并选择内核。缺少的内核选项由 `br serve` 自动准备，详见[安装](install.md)。 |
 | `--embedding-placement` | 支持时为 host，否则为 gpu | `host` 将输入嵌入表按原始行格式（BF16 或 GGUF 的打包格式）存放在主机锁页内存中，仍由 GPU 查表。此模式要求使用常规 BF16 或 GGUF 的 token 嵌入，且输出头不与其共享权重。不满足条件时默认使用 gpu。 |
 | `--host-table-backend` | pinned | 控制 Qwen4 和 Flash-Next 各层嵌入表的存储方式。`pinned` 将各行保留在主机内存中。`disk` 从检查点读取每批所需的行。 |
@@ -95,14 +96,14 @@ br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit --speculative-method 
 | `--host` | 127.0.0.1 | 监听地址 |
 | `--port` | 1919 | 监听端口 |
 | `--gpu` | 第一块 GPU | 用逗号分隔多块 GPU，每个张量并行（TP）进程对应一块。可填写 `nvidia-smi -L` 列出的 UUID（能唯一标识该卡的前缀即可）或 `nvidia-smi` 中的序号。 |
-| `--tp-size`、`--tensor-parallel-size` | 1 | 张量并行度。Qwen4-35B-A3B 和 Flash-Next 支持 1 和 2。 |
+| `--tp-size`、`--tensor-parallel-size` | 1 | 张量并行度。Qwen4-35B-A3B、Flash-Next 和 Muse Glimmer 1.5 支持 1 和 2。 |
 | `--disable-pynccl` | 默认启用 PyNCCL | 使用 torch 的 NCCL 实现进行张量并行通信 |
-| `--max-running-requests` | auto | 单独限制并发请求数和对应的执行缓冲区规模。启动时，服务器可能在捕获 CUDA 图后调低自动计算的上限，为预填留出空间。服务运行期间上限固定。 |
+| `--max-running-requests` | auto | 单独限制并发请求数和对应的执行缓冲区规模。自动计算的上限由显存决定，最多 64，多出的空间用作前缀缓存。启动时，如果显存在 CUDA 图和预填之外放不下这么多请求，服务器会调低上限，手动设置的值也一样，日志会给出实际数值。服务运行期间上限固定。 |
 | `--max-output-tokens` | 32768 | 请求未指定输出上限时，最多可输出的 token 数 |
-| `--max-seq-len-override` | 从检查点读取 | 最大序列长度，设置后保持不变。如果配置的 GPU 和主机缓存容不下一个完整请求，启动会失败并提示可支持的长度。 |
+| `--max-seq-len-override` | 从检查点读取 | 最大序列长度，设置后保持不变。如果配置的 GPU 和主机缓存容不下一个完整请求，启动会失败并提示可支持的长度。不设置此选项时，如果模型在 `--dense-split auto` 下仍放不下自身的最大长度，则使用能放下的最长上下文。 |
 | `--max-prefill-length`、`--max-extend-length` | 8192 | 每个预填分块中提示词的 token 数上限。启动时可能根据可用空间选用更小的分块。 |
 | `--num-tokenizer`、`--tokenizer-count` | 0 | 分词进程数。设为 0 时与反分词器共用进程。 |
-| `--cuda-graph-max-bs`、`--graph` | 最大并发请求数 | 常规解码时捕获为 CUDA 图的最大批大小。推测解码的图最多覆盖 32 个请求。设为 0 可禁用 CUDA 图。 |
+| `--cuda-graph-max-bs`、`--graph` | 最大并发请求数 | 捕获解码 CUDA 图的最大批大小。推测解码的图还受 `--speculative-max-requests` 和可用显存限制。设为 0 可禁用 CUDA 图。 |
 | `--decode-log-interval` | 40 | 每解码 N 步打印一行调度器状态 |
 | `--cors-origins` | 本地 Tauri/Vite 来源 | 用逗号分隔允许跨域访问的来源。`''` 禁用 CORS，`*` 允许任意来源。 |
 | `--shell-mode` | off | 由 `br shell --model` 设置，无需手动指定 |
@@ -127,12 +128,22 @@ br serve --model ... --tp-size 2 --gpu 0,1    # entry i is TP rank i
 |---|---|---|
 | `--batching-policy` | auto | `wave` 将所有待处理的提示词合成一波，逐组通过驻留在 GPU 上的专家层。已经开始生成的请求随这一波一起执行，在两波之间一同解码。`legacy` 在解码前逐个处理提示词。专家后端支持时，`auto` 选择 `wave`，否则选择 `legacy`。 |
 | `--prefill-layer-group-size` | 2 | 每波预填中每组包含的解码器层数，上限取决于专家缓存容量 |
-| `--speculative-method` | 检查点自带 MTP 头时为 `mtp`，否则为 off | `mtp` 用检查点自带的 MTP 层生成候选 token，该层常驻 GPU。`none` 关闭推测解码。计算内存需求时会计入生成候选所需的权重和状态缓冲区。`/v1/models` 返回配置的上下文长度上限。 |
-| `--speculative-num-steps` | 使用 MTP 生成候选时为 2，否则为 0 | 每轮生成的候选 token 数，范围为 1–8。设为 0 可关闭推测解码。 |
+| `--speculative-method` | Qwen4-35B-A3B、Qwen3.8-Flash-Next 和 Muse Glimmer 1.5 在条件满足时使用自适应 [DFlash2](models.md#dflash2)。其他情况下，有可用的 MTP 就使用 `mtp`，否则关闭 | `mtp` 使用检查点自带的常驻 GPU 的 MTP 层。`dflash` 使用外部草稿模型。`none` 关闭推测解码并跳过自动下载。计算内存需求时会计入生成候选所需的权重和状态缓冲区。`/v1/models` 返回配置的上下文长度上限。 |
+| `--speculative-draft-model-path` | 默认启用 DFlash2 时自动查找 | 手动指定 `--speculative-method dflash` 时必填。可传入 Hugging Face ID、本地 safetensors 目录或 DFlash GGUF 文件。指定的草稿模型无法运行时，启动会失败。 |
+| `--dflash-control` | `adaptive` | 按实测开销选择候选数量，可以为 0。选用 [`fixed`](models.md#dflash2) 时，所有模型（包括 Glimmer）都需同时指定 `--speculative-method dflash` 和 `--speculative-draft-model-path`。 |
+| `--model-dir` | Hugging Face 缓存目录 | 在这个目录中查找和下载配套权重。 |
+| `--local-files-only` | 关闭 | 草稿模型只使用本地或缓存中的权重。整套服务离线启动时，设置 `HF_HUB_OFFLINE=1`。 |
+| `--speculative-num-steps` | MTP 为 2。DFlash2 在卸载专家权重时为 4，否则为草稿模型的块大小减一（最多 15）。不生成草稿时为 0 | 每轮最多生成的候选 token 数，范围为 1–8，使用 DFlash2 草稿模型时最多 15。设为 0 可关闭推测解码并跳过自动下载。 |
+| `--speculative-max-requests` | 自适应 DFlash2、Glimmer 的固定模式和显式指定 `--speculative-num-steps` 的 MTP 不单独设限。其余情况下，卸载专家权重时为 16，否则为 32 | 同时解码的请求数超过该值时，所有请求暂停使用草稿，直到请求数回到上限以内。 |
 | `--speculative-phase` | outwave | 使用 `wave` 时，`outwave` 在与提示词预填同时运行时采用自回归解码，其余时间采用推测解码。`all` 在两种情况下都用推测解码，`inwave` 仅在与预填同时运行时用推测解码。`legacy` 仅支持 `outwave`。 |
 | `--speculative-draft-vocab` | 151936 | MTP 只从前 N 个 token ID 中生成候选。验证时仍对整个词表打分，因此输出不变。仅支持单 GPU。 |
 | `--mtp-experts` | 支持时为 `nvfp4`，否则为 `source` | Hugging Face 草稿模型可选 `nvfp4`、`bf16`，或用 `source` 保留专家原有的存储精度。官方 Qwen4 FP8 草稿模型的专家按块以 FP8 存储。GGUF 草稿模型使用 `source` 保留文件中打包的权重。 |
 | `--mtp-model` | none | 指定 MTP 层权重，接受任意文件，按原样使用。未指定时，服务器会在 GGUF 模型文件所在目录或其上一级目录的 `MTP/` 中查找 MTP 文件。文件名后缀的优先顺序为 `-experts-Q2_0`、`-shared-Q8_0`、`-Q8_0`、`-shared-Q4_K_M`、`-Q4_K_M`、`-shared-BF16`、`-BF16`。只有这些后缀都未匹配时，才使用其他文件。自动选中的 Q8_0 文件会一次性转换为 Q2_0，详见[模型文档](models.md)。 |
+
+DFlash2 需要单卡、BF16 激活值和 FlashInfer。服务器先在目标模型所在目录查找[匹配的 GGUF 草稿文件](models.md#dflash2)，再查 Hugging Face 缓存。两处都没有时，联网启动只下载该文件。
+
+Qwen4-35B-A3B 和 Qwen3.8-Flash-Next 可用 `--speculative-method mtp` 选择原生 MTP。未指定方法时，将 `--speculative-num-steps` 设为正数或指定 MTP 专用参数也会选择 MTP。
+MTP 和 DFlash2 均已正式支持，无需开启实验功能。由目标模型本身生成草稿仍需设置 `BIGRABBIT_EXPERIMENTAL=1`。
 
 在支持的 GatedDeltaNet 模型上，只要推测解码生效，就会同时启用 [ReplaySSM（英文）](../replayssm.md)，即使未指定 MTP 步数也是如此。
 
@@ -140,10 +151,10 @@ br serve --model ... --tp-size 2 --gpu 0,1    # entry i is TP rank i
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--concurrency-control` | aimd | 控制同时解码的请求数。`aimd` 仅根据解码吞吐量寻找目标并发数，适用于所有模型。`learn` 拟合专家缓存的未命中规律，选择预测速度最快的并发数。启用推测解码或无法测量专家开销时，它会回退到 AIMD。`off` 保留默认的请求准入方案。使用 `aimd` 或 `learn` 且未指定 `--max-running-requests` 时，系统会按每个请求保留 8K 个历史 token 计算共享运行时能容纳的请求数，并将请求槽位扩展到该数量（最多 160 个）。所有目标并发数都对应已捕获的 CUDA 图批大小。超过目标的请求会排队等待或暂停并将状态存放在主机上，不会被拒绝。 |
+| `--concurrency-control` | Glimmer 默认 `off`，其他模型默认 `aimd` | 控制同时解码的请求数。有卸载专家时，`aimd` 仅根据解码吞吐量寻找目标并发数；没有时目标固定。`learn` 拟合专家缓存的未命中规律，选择预测速度最快的并发数。启用推测解码或无法测量专家开销时，它会回退到 AIMD。`off` 保留默认的请求准入方案。使用 `aimd` 或 `learn` 且未指定 `--max-running-requests` 时，系统会按每个请求保留 8K 个历史 token 计算共享运行时能容纳的请求数，并将请求槽位扩展到该数量（最多 64 个）。所有目标并发数都对应已捕获的 CUDA 图批大小。超过目标的请求会排队等待或暂停并将状态存放在主机上，不会被拒绝。 |
 | `--prefill-ahead` | on | 排队的提示词超过目标并发数时，提前预填其中一部分，发送首个 token 后将状态暂存在主机上。恢复时只需复制状态，无需再次预填。系统按到达顺序尝试暂存，一旦主机无法容纳队首请求，本轮就不再尝试后续请求。尝试暂存时即分配主机空间，且不会淘汰会话恢复点。主机空间已满时不暂存任何请求。 |
 
-各组件的统计数据见[运行时统计](monitoring.md)中的 `scheduling.concurrency`。每种策略都是在 `bigrabbit.concurrency.TARGETS` 中注册的类，注册名即为 `--concurrency-control` 的可选值。
+没有卸载专家时，`aimd` 的目标固定为请求槽位内最大的图批大小，不做尝试；内存不足时仍可能暂停部分请求。各组件的统计数据见[运行时统计](monitoring.md)中的 `scheduling.concurrency`。每种策略都是在 `bigrabbit.concurrency.TARGETS` 中注册的类，注册名即为 `--concurrency-control` 的可选值。
 
 ### 内存和缓存
 
@@ -152,8 +163,9 @@ br serve --model ... --tp-size 2 --gpu 0,1    # entry i is TP rank i
 | `--memory-ratio` | 0.9 | 以加载模型前的可用显存为基数，指定常驻权重和缓存可用的比例。CUDA 图、工作区和预填执行所需的空间另行预留。 |
 | `--runtime-cache-gib` | auto | 自动管理卸载专家的缓存时，限制每个工作进程的 GPU 共享缓存总量，包括专家、KV、页表、token 表、循环状态及记录，以及草稿模型的历史。省略时，预留执行空间后剩余的可用显存都用于缓存。若已显式指定专家缓存大小，此参数只限制专家缓存以外的请求状态空间。 |
 | `--page-size` | 1 | KV 页大小。Flash-Next 的注意力模块会将其设为 64。 |
-| `--kv-dtype` | auto | KV 编码。模型的 KV 池支持存储 INT8 时（Qwen4-35B-A3B 和 Qwen3.8-Flash-Next），`auto` 选择 `int8`，否则使用原生格式（GLM-5.3 使用 BF16）。也可指定 `bf16` 或 `int8`，后者为每个 token 的每个 KV 头使用一个 BF16 缩放因子。 |
-| `--kv-placement` | auto | 主机 KV 可用时，`auto` 为 Qwen4 选择 `overflow`，为 Qwen3.8-Flash-Next 选择 `tiered`。其他情况选择 `gpu`。显式指定 `overflow` 或 `tiered` 需要 KV 池支持且主机预算大于零。 |
+| `--kv-dtype` | auto | KV 编码。模型的 KV 池支持存储 INT8 时（Qwen4-35B-A3B、Qwen3.8-Flash-Next 和 Muse Glimmer 1.5），`auto` 选择 `int8`，否则使用原生格式（GLM-5.3 使用 BF16）。也可指定 `bf16` 或 `int8`，后者为每个 token 的每个 KV 头使用一个 BF16 缩放因子。 |
+| `--kv-placement` | auto | 缓存池支持且主机预算大于零时自动选择 `kv-hybrid`，其余情况选择 `gpu`。显式指定三种 `kv-*` 策略均要求主机 KV 可用。 |
+| `--kv-soft-limit` | 16384 | 每个活跃请求优先保留在 GPU 的 KV token 数，向上取整到页。仅在生效策略为 `kv-hybrid` 时可用。 |
 | `--attention-backend`、`--attn` | auto | 建议保留 `auto`。Flash-Next 使用 `qsa_sparse`。 |
 | `--cache-type` | radix | `radix` 复用提示词的公共前缀（包括线性注意力状态）。`naive` 禁用复用。 |
 | `--prefix-cache-host-gib` | auto，取权重、专家和主机端表加载后可用主机内存的 10%，最多 32 GiB（取各 TP 进程中的最小值） | 每个工作进程可用的主机锁页内存，由缓存前缀、暂停的请求和分层 KV 共用。设为 0 可禁用主机缓存层。 |
@@ -165,23 +177,33 @@ br serve --model ... --tp-size 2 --gpu 0,1    # entry i is TP rank i
 `--max-running-requests` 单独控制请求准入上限，因此扩大缓存池不会自动增大捕获的 CUDA 图或执行缓冲区。
 物理内存占用和专家驻留情况见[显存用量统计](monitoring.md#共享-gpu-显存统计)。
 
-无论上下文长度来自检查点还是 `--max-seq-len-override`，自动分配内存时都不会缩短上下文。
+自动分配内存时不会缩短用 `--max-seq-len-override` 设置的上下文。只有 `--dense-split auto` 也放不下检查点自身的长度时才会缩短，并在日志中给出所选长度。
+指定 `--runtime-cache-gib` 后不会缩短上下文。预算放不下检查点自身的长度时，启动会报错退出，并给出能放下的最长上下文。
 配置的预算必须容纳一个完整请求，包括暂停时所需的草稿模型历史和窗口。容量不足时会报告支持的长度。
 
-单卡文本服务在预填或解码时遇到显存不足，如果引擎能安全回收这一批的资源，就只终止这批请求。
-客户端会收到 HTTP 503，已经开始的流式响应会收到终止错误事件。请丢弃这次未完成的输出。
-服务会继续处理其他请求，不会自动重试失败的请求。
+单卡预填遇到可恢复的显存不足时，这一批正在预填的请求会失败。
+在 wave 模式下，加入同批计算的解码请求会保持连接。引擎利用可复用的前缀和已提交的
+token 逐条重建状态，再接着生成，不会重发已有内容。历史越长，暂停时间可能越长。
+如果重建时显存仍然不足，只终止该条请求。
 
-`overflow` 优先将活跃 KV 留在显存中。命中前缀后，所需的历史页会恢复到 GPU。
-多请求争用显存时可能排队或暂停。单条超长请求独自运行仍放不下时，可以读取主机历史。
+失败的请求会收到 HTTP 503，已经开始的流式响应会收到终止错误事件。
+请丢弃这条请求未完成的输出。纯解码批次仍按整批处理可恢复的显存不足。
 
-多篇长文档同时占用显存时，可以用 `--kv-placement tiered` 让多个请求并发读取主机 KV。
-单路可跨请求复用 GPU 页。第二条请求加入或显存吃紧时，可释放已有主机备份的完整页。
-索引、可写尾页和循环状态留在 GPU 上。并发降低后，已释放的页继续从主机读取。
-经 PCIe 读取可能降低后续解码速度，尤其是多条请求共用同一篇文档时。
+主机 KV 可用时，Qwen4 和 Qwen3.8-Flash-Next 默认使用 `kv-hybrid`。
+并发请求可以把 KV 留在显存里。空间不足时优先释放超过额度且已有主机副本的页，
+再收回借给专家的显存。只要有一个读者仍在额度内使用共享页，这页就继续受保护。
+空间仍不够时，额度内有主机副本的页也可释放。额度不预留显存，不截断上下文。
 
-使用 `--kv-placement gpu` 则要求活跃上下文能放进显存。三种设置都保留已开启的主机前缀缓存。
+使用 `--kv-placement kv-gpu-first` 会优先将活跃历史恢复到 GPU。并发请求可能排队或暂停。
+单条请求独占运行仍放不下时可读取主机历史。
+使用 `--kv-placement kv-cpu-offload` 会在第二个读者加入或显存不足时释放已有主机备份的页。
+从主机读取可能降低解码吞吐。注意力仍在 GPU 计算，索引和可写尾页留在显存中。
 
+使用 `--kv-placement gpu` 要求活跃上下文能放进显存。以上设置都保留已开启的主机前缀缓存。
+旧启动命令中的 `overflow`、`tiered`、开发版的 `soft` 已停用，
+请分别改为 `kv-gpu-first`、`kv-cpu-offload`、`kv-hybrid`。
+
+使用 `kv-hybrid` 时，`/v1/cache/status` 的 `prefix_cache.runtime.kv_soft_limit_pages` 表示取整后的额度页数。
 `/v1/stats` 报告 `kv_placement` 的请求值和生效值。支持分层存储时，`prefix_cache.runtime.kv_host_reader` 表示是否有活跃请求的历史保存在主机。
 查看同一工作进程 `kv_host_read_bytes` 的增量可以了解实际读取的 KV 逻辑字节数。仅凭前缀命中量无法判断 KV 数据的位置。
 
@@ -190,7 +212,7 @@ br serve --model ... --tp-size 2 --gpu 0,1    # entry i is TP rank i
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--moe-backend` | auto | `offload` 将专家保存在主机内存中，在 GPU 上缓存专家，未命中时通过 PCIe 流式传输。`hybrid` 还会让 CPU 计算部分未命中的专家。`cpu` 用 CPU 计算所有专家。`fused` 将所有专家常驻 GPU。`auto` 仅在 `hybrid` 获得 `br bench bw` 推荐时选择混合后端，否则选择 `offload`。没有测量结果时会在启动时测量。 |
-| `--nvfp4-backend` | triton | NVFP4 专家内核，可选 `triton`、`marlin`、`flashinfer` 或 `auto`（根据 GPU 选择） |
+| `--nvfp4-backend` | 原生权重布局 | 支持时用分组 CUDA 内核，否则用 Triton。选 `auto` 时还会根据 GPU 和模型形状考虑 Marlin 和 FlashInfer。可用 `triton`、`marlin` 或 `flashinfer` 指定单一后端。CPU 专家计算和 NVFP4 MTP 需要原生布局，BRW 则固定使用文件中的布局。 |
 | `--moe-cache-auto` | on | 专家与请求状态共享同一块物理缓存。请求可以收回额外的专家槽位。 |
 | `--moe-cache-size` | — | 固定专家槽位数量，适用于需要固定缓存布局的实验 |
 | `--moe-cache-rate` | — | 固定缓存的专家数占全部专家的比例 |
@@ -208,8 +230,8 @@ br serve --model ... --tp-size 2 --gpu 0,1    # entry i is TP rank i
 |---|---|---|
 | `--sampling-defaults` | model | 从检查点的 `generation_config.json` 补全请求未指定的采样参数。`none` 使用框架默认值。 |
 | `--tool-call-parser` | auto | 工具调用格式。Flash-Next 选择 `qwen3_coder`。 |
-| `--reasoning-parser` | auto | 将推理内容拆分到 `reasoning_content` 中。Flash-Next 选择 `qwen3`。`off` 禁用拆分。 |
-| `--thinking-budget-ratio` | 0.75 | 默认情况下，输出上限达到 2,048 个 token 时，系统为答案预留 25%。上限为 1,024–2,047 时预留 512 个 token，更短时不自动限制思考长度。结束思考的文本计入输出。聊天和补全请求可用 `thinking_budget` 指定思考 token 数，设为 0 可关闭限制。 |
+| `--reasoning-parser` | auto | 将推理内容拆分到 `reasoning_content` 中。Flash-Next 选择 `qwen3`。`off` 禁用拆分。Muse Glimmer 1.5 只接受 `auto` 和 `off`，设为 `off` 时回复不包含推理内容。 |
+| `--thinking-budget-ratio` | 0.75 | [Muse Glimmer 1.5](models.md#推理与工具调用) 在所有输出上限下都按这一比例分配思考预算，切换到正文会占用剩余空间中的 6 个 token。其他模型默认在输出上限达到 2,048 个 token 时预留 25% 给答案，1,024–2,047 时预留 512 个 token，更低时不自动限制。比例设为 0 可关闭自动限制。聊天和补全请求可用 `thinking_budget` 指定 token 数来覆盖自动预算。 |
 | `--enable-cache-report` / `--no-enable-cache-report` | on | 在每个响应的用量信息中报告前缀缓存命中数，未命中时明确返回 0（此时 `/v1/messages` 的 `input_tokens` 会扣除已缓存的前缀）。详见[用量统计](monitoring.md#响应用量中的缓存命中数)。此参数只控制是否报告，不影响缓存复用。 |
 
 服务器会对以下参数返回 HTTP 400，并指出具体参数名。
@@ -352,6 +374,52 @@ br bench bw --gpu 1               # a specific GPU (UUID or index)
 测量结果中的 `cpu_pool` 记录了运行专家线程池所用的 CPU 和工作线程数（`--cpu-threads`，在 `br serve` 中对应 `--moe-cpu-threads`）。
 如果服务器使用的 CPU 池不同，且选择了 `--moe-backend auto` 或同时使用 `hybrid` 和 `--moe-hybrid-max-fetch -1`，服务器会发出警告，忽略已有结果并在启动时重新测量。
 如果重新测量失败，`--moe-hybrid-max-fetch -1` 会将取回数量上限固定为 1。
+
+## 视频生成预览
+
+MiniMax-H3 和 Wan 2.1 默认关闭预览。先下载对应的[轻量解码器权重](../cli.md#progressive-video-preview)。以下命令每两次视频去噪更新尝试生成一次预览。
+
+```bash
+OMP_NUM_THREADS=4 br video --model /models/MiniMax-H3 --prompt "A pelican rides a bicycle" \
+  --preview-decoder /models/taeh3.safetensors --preview latest.mp4 --preview-every 2 --output final.mp4
+```
+
+CPU 解码后会原子替换低分辨率无声文件 `latest.mp4`。重新打开即可查看最新预览。默认每次更新都尝试预览，两个主机缓冲区均忙时跳过。首次启用时，工作进程分配一个显存缓冲区和两个锁页内存缓冲区，每个默认 16 MiB，可用 `--preview-buffer-mib` 调整。潜变量超出容量时仍会生成最终视频。
+
+在 `br serve --video` 中用 `--preview-decoder` 指定权重。向 `/v1/videos` 提交请求时设置随机且唯一的 `preview_id`（16 至 64 位英文字母、数字、下划线或连字符），可用 `preview_every` 设置间隔。并行轮询 `GET /v1/videos/{preview_id}/preview`。202 表示等待，200 返回最新 MP4 和 `X-Preview-Step`，404 表示未找到或已过期。请求成功后预览保留 30 秒。
+
+### 异步视频任务
+
+使用 `br serve --video` 时，向 `/v1/video-jobs` 提交同样的 POST 请求可立即获得任务 ID。
+断开连接后任务继续运行。GET 列表或追加 `/{id}` 查询进度。已提交的更新数可能领先于 GPU。
+对任务 PATCH `{"priority": 1}` 可提高排队优先级（默认 0，同级先进先出），DELETE 可取消。
+运行中的任务在安全边界等待已提交的工作完成后取消。通过 `/v1/video-jobs/{id}/content` 下载结果。
+客户端共享队列，请仅在本地使用。最多保留 32 个已结束任务和 512 MiB 结果，30 分钟后过期，
+重启即清空。阻塞请求仍使用 `/v1/videos`。
+即使队列已满，尺寸无效或缺少所需的预览解码器也会返回 HTTP 422。
+收到 HTTP 429 时，先确认整批请求未超过配置的容量，再等队列有空位后重试。
+
+异步任务设置 `"stop_after": 10` 可在第十次更新后暂停，取值须小于总更新数（H3 为步数减一）。
+运行中可 POST `/v1/video-jobs/{id}/pause`，轮询至 `paused` 并查看 `paused_at`。
+GPU 已排队的工作会延迟暂停，最后一次更新已提交时任务将完成。POST `/v1/video-jobs/{id}/resume`
+继续原任务。从未暂停的任务请求恢复会返回 409。恢复后在排队或运行中重复请求不会重复入队。
+成片响应头的指标只统计最后一次恢复后的执行。DELETE 丢弃检查点。
+最多保留八个 128 MiB 的 CPU 检查点，暂停后释放工作线程，
+30 分钟后过期。
+
+### 比较候选视频
+
+启动时指定 `--preview-decoder`，打开 `http://127.0.0.1:8000/video`。每行一个提示词，
+种子用逗号分隔。服务依次运行所有组合，在指定更新后暂停。可以逐个继续，也可点
+**Keep only this** 仅保留当前候选。刷新页面可重新连接队列。
+
+四个候选需要 `--max-pending 4` 或更大。向 `/v1/video-groups` 提交
+`{"prompts":["A pelican rides a bicycle"],"seeds":[41,42,43,44],"steps":50,"stop_after":10}`。
+所有候选须同时满足队列、预览和检查点容量限制，最多八个。按提示词顺序再按种子顺序返回。
+整组被拒绝时，队列与已有结果保持不变。通过 `GET /v1/video-jobs` 检查 `review_ready`，
+用 `candidate.preview_id` 获取预览。恢复后再次暂停时，页面显示原预览并注明预览步数。
+预览失败仍可继续。全部到达指定更新后，向 `/v1/video-groups/{group}/select` 提交
+`{"keep":["JOB_ID"]}` 继续指定任务并丢弃其余任务。空列表丢弃整组。
 
 ## 环境变量
 

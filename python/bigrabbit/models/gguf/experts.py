@@ -20,7 +20,7 @@ from bigrabbit.utils import div_even, init_logger
 from bigrabbit.utils.progress import byte_bar
 
 from .reader import GgufTensorInfo, gguf_tensor_index
-from .types import block_size, is_quantized, mmq_tail_bytes, row_bytes, type_name, type_size
+from .types import bench_key, block_size, is_quantized, mmq_tail_bytes, row_bytes, type_name, type_size
 
 logger = init_logger(__name__)
 
@@ -145,13 +145,10 @@ def load_gguf_resident_experts(model_path: str, blk: str, hidden: int, inter: in
 
 
 def expert_bank_format(model_path: str, config) -> str:
-    """The ``br bench bw`` key of a model's GGUF experts: gguf and the (gate_up, down) types most
-    MoE layers use."""
+    """The ``br bench bw`` key of a model's GGUF experts."""
     index = gguf_tensor_index(model_path)
-    layouts = [(g.ggml_type, d.ggml_type) for g, _, d in (
-        _layer_tensors(index, f"blk.{layer}") for layer in config.moe_layer_ids)]
-    gate_up, down = max(set(layouts), key=layouts.count)
-    return f"gguf:{type_name(gate_up)}:{type_name(down)}"
+    return bench_key([(g.ggml_type, d.ggml_type) for g, _, d in (
+        _layer_tensors(index, f"blk.{layer}") for layer in config.moe_layer_ids)])
 
 
 __all__ = ["expert_bank_format", "load_gguf_expert_banks", "load_gguf_resident_experts"]

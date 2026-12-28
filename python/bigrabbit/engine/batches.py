@@ -16,6 +16,13 @@ from .speculative import SpeculativeDecoder
 from .table import TableManager
 
 
+def _cursor_row(previous):
+    output, row = previous
+    cursor = output.speculative_cursor
+    firsts = getattr(output.speculative_state.target, "firsts_device", cursor.next_starts)
+    return cursor.next_starts[row], cursor.terminal[row], firsts[row]
+
+
 class BatchBuilder:
     def __init__(self, engine: Engine, cache: CacheManager, table: TableManager) -> None:
         self.engine = engine
@@ -41,6 +48,16 @@ class BatchBuilder:
         pending = [self.pending.get(req) for req in batch.reqs]
         if not any(pending):
             return
+        if len(pending) == 1:
+            from bigrabbit.kernel.triton.speculative_metadata import single_cursor
+
+            # The preceding commit graph can reuse its buffers after drain.
+            start, terminal, anchor = _cursor_row(pending[0])
+            packed = start.new_empty(5)
+            single_cursor[(1,)](start, terminal, anchor, packed, num_warps=1)
+            (batch.query_starts_device, batch.query_lengths_device, batch.query_indptr_device,
+             batch.speculative_anchor_device) = packed.split((1, 1, 2, 1))
+            return
         seeds = make_device_tensor([req.device_len - 1 for req in batch.reqs],
                                    torch.int32, self.device)
         live = torch.ones_like(seeds)
@@ -51,13 +68,10 @@ class BatchBuilder:
                 lengths.append(live[i])
                 anchors.append(seeds[i])
             else:
-                output, row = previous
-                cursor = output.speculative_cursor
-                starts.append(cursor.next_starts[row])
-                lengths.append((~cursor.terminal[row]).to(torch.int32))
-                target = output.speculative_state.target
-                anchor = getattr(target, "firsts_device", cursor.next_starts)
-                anchors.append(anchor[row])
+                start, terminal, anchor = _cursor_row(previous)
+                starts.append(start)
+                lengths.append((~terminal).to(torch.int32))
+                anchors.append(anchor)
         batch.query_starts_device = torch.stack(starts)
         batch.query_lengths_device = torch.stack(lengths)
         batch.query_indptr_device = torch.cat((live.new_zeros(1),
@@ -152,7 +166,10 @@ class BatchBuilder:
         if self.speculative is not None:
             self.speculative.ar_input = None
         self._prepare_speculative_cursor(batch)
-        if batch.query_starts_device is not None:
+        prepared = batch.is_speculative_verify and batch.query_requests_device is not None
+        if prepared:
+            input_mapping = None
+        elif batch.query_starts_device is not None:
             from .query import build_device_query
             input_mapping = build_device_query(batch, self.engine, self.table.token_pool)
         else:
@@ -167,7 +184,7 @@ class BatchBuilder:
         prepare_image_positions(batch)
         if batch.has_prefill and not batch.is_speculative_verify:
             prepare_image_rows(batch, self.device)
-        write_mapping = _make_write_tuple(batch, self.device)
+        write_mapping = None if prepared else _make_write_tuple(batch, self.device)
         sample_args = self.engine.sampler.prepare(
             batch, repeats=[req.extend_len for req in batch.reqs] if batch.is_speculative_verify else None)
         if not batch.is_speculative_verify:

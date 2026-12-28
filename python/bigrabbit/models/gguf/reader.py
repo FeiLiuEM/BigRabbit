@@ -73,8 +73,10 @@ def gguf_tensor_index(model_path: str) -> dict[str, GgufTensorInfo]:
     index: dict[str, GgufTensorInfo] = {}
     for path in gguf_split_paths(model_path):
         for t in _reader(path).tensors:
-            index[t.name] = GgufTensorInfo(t.name, path, int(t.data_offset), int(t.n_bytes),
-                                           int(t.tensor_type), tuple(int(x) for x in t.shape))
+            ne = tuple(int(x) for x in t.shape)
+            while len(ne) > 1 and ne[-1] == 1:  # some writers pad every tensor to four dims
+                ne = ne[:-1]
+            index[t.name] = GgufTensorInfo(t.name, path, int(t.data_offset), int(t.n_bytes), int(t.tensor_type), ne)
     return index
 
 

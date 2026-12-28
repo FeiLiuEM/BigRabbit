@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from bigrabbit.core import Batch, Req
-from bigrabbit.engine.forward import ForwardData, ForwardInput, prefill_tiles
+from bigrabbit.engine.forward import ForwardData, ForwardInput
 from bigrabbit.moe.offload_cache import short_prefill_rows
 
 from .admission import ChunkedReq
@@ -180,7 +180,7 @@ class ResidentWaveExecutor:
                 prefill_input=prepared,
                 session=session,
                 state=state,
-                tile_count=sum(1 for _ in prefill_tiles(batch.prefill_reqs, tile)),
+                tile_count=sum(1 for _ in self._execution.tile_ranges(batch.prefill_reqs, tile)),
             )
             if riders is not None:
                 decode_input, round_input, lengths, window = self._stage_decode(riders)

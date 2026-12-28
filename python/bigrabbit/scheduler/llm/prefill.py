@@ -82,6 +82,10 @@ class PrefillManager:
             return (pending.uid, rows) if rows else (None, 0)
         return None, 0
 
+    @property
+    def replaying_oom(self) -> bool:
+        return next((p.oom_replay for p in self.pending_list if p.uid not in self.deferred_uids), False)
+
     def schedule_next_batch(
         self,
         prefill_budget: int,
@@ -126,9 +130,12 @@ class PrefillManager:
         log_new_tokens = 0
         log_cached_tokens = 0
         starts = parks = 0
+        replay = self.replaying_oom
         for pending_req in self.pending_list:
             if pending_req.uid in self.deferred_uids:
                 continue
+            if pending_req.oom_replay != replay or (replay and reqs):
+                break
             if allowed_uids is not None and pending_req.uid not in allowed_uids:
                 break
             if max_reqs is not None and len(reqs) >= max_reqs:

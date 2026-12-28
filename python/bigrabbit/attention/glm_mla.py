@@ -61,12 +61,7 @@ def glm_mla_group(layer_ids: tuple[int, ...], kv_lora_rank: int, index_head_dim:
 
 class GlmMlaAttnBackend(GroupedIndexBackend):
     def __init__(self, config: ModelConfig) -> None:
-        from bigrabbit.kvcache.qsa_pool import MLAQSAKVCache
-
         self.kvcache = get_global_ctx().kv_cache
-        assert isinstance(self.kvcache, MLAQSAKVCache), (
-            f"glm_mla backend needs an MLA QSA pool, got {type(self.kvcache).__name__}"
-        )
         self.device = self.kvcache.device
         self.page_size = get_global_ctx().page_size
         self.ratio = self.kvcache.index_ratio

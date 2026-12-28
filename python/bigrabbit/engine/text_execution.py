@@ -27,10 +27,12 @@ from bigrabbit.engine.status import TextStatus
 from bigrabbit.engine.table import TableManager
 from bigrabbit.engine.observations import build as build_observer
 from bigrabbit.kvcache.prefix_store import host_budget_bytes
-from bigrabbit.utils import load_tokenizer
+from bigrabbit.utils import init_logger, load_tokenizer
 
 if TYPE_CHECKING:
     from bigrabbit.worker.worker import Worker
+
+logger = init_logger(__name__)
 
 
 class TextExecution:
@@ -80,6 +82,9 @@ class TextExecution:
         if experts is not None and experts.slot_units is not None:
             self.cache.experts = experts
             self.cache.prefill_arena = self.engine.prefill_arena
+        elif self.engine.elastic_ffn is not None:
+            self.cache.experts = self.engine.elastic_ffn
+            self.cache.runtime_stats |= dict(weight_loans=0, weight_recalls=0)
         self.requests = RequestResources(
             self.cache, self.table, self.engine.prefill_bytes if self.engine.prefill_arena else None)
         self.batches = BatchBuilder(self.engine, self.cache, self.table)
@@ -125,11 +130,12 @@ class TextExecution:
     def max_seq_len(self) -> int:
         return self.engine.max_seq_len
 
-    def prefill_limits(self) -> tuple[int, int]:
+    def prefill_limits(self) -> tuple[int, int, tuple[int, int] | None]:
         limit = self.cache.prefill_chunk_budget
         budget = min(self.config.max_extend_tokens, limit) if limit else self.config.max_extend_tokens
         image = getattr(self.engine, "image_prefill_limit", 0)
-        return budget, min(image, self.cache.swa_capacity) if image and limit else image
+        image = min(image, self.cache.swa_capacity) if image and limit else image
+        return budget, image, getattr(self.engine, "image_limit", None)
 
     def control_runtime(self) -> dict:
         experts, limits = self.engine.moe_offload_cache, self.engine.runtime_limits or {}
@@ -175,10 +181,15 @@ class TextExecution:
             if self.wave_active or not self.engine.can_recover_oom(exc):
                 raise
             self.worker.drain()  # surfaces asynchronous execution failures
+            if self.wave is not None and batch.has_prefill:
+                count = riders.size if riders is not None else batch.decode_size
+                logger.warning_rank0(
+                    "Prefill OOM batch_size=%d riders=%d %s: %s",
+                    len(batch.prefill_reqs) + count, count, type(exc).__name__, str(exc).partition("\n")[0])
             raise ForwardOOM(batch, riders) from None
 
     @contextmanager
-    def discard(self, rows: dict[Req, int], inflight: list[ForwardData]):
+    def discard(self, rows: dict[Req, int], inflight: list[ForwardData], *, recompute: set[Req]):
         """Drain earlier outputs without committing a failed row, then retire its storage."""
         self.release_inputs()
         self.batches.clear_views()
@@ -196,8 +207,10 @@ class TextExecution:
             req.table_idx = index
         self.cache.drain()
         for req, end in rows.items():
+            if req in recompute:
+                self.cache.commit_toolcall_anchor(req)
             req.cached_len = max(end, self.cache.speculative_ends.pop(req.table_idx, 0))
-            self.requests.release_paused(req)
+            self.requests.release_paused(req, recompute=req in recompute)
         gc.collect()
         self.engine.return_prefill()
 
@@ -255,6 +268,8 @@ class TextExecution:
 
     def open_wave(self, batch: Batch, geometry: Geometry, riders: Batch | None) -> None:
         def open_resident():
+            with self.worker.execution_stream():
+                self.engine.encode_images(batch)  # before the wave's state takes its room
             with self.engine.prefill_scope(None):
                 self.wave.open_wave(batch, geometry, riders)
 

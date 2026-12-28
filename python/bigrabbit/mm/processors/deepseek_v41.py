@@ -36,6 +36,8 @@ class DeepseekV41Processor(MMProcessor):
         super().__init__(model_path, mm)
         self.vc = hf_config.vision_config
         self.placeholder = [hf_config.image_token_id]
+        self.cell = self.vc.patch_size * self.vc.downsample_ratio
+        self.max_image_tokens = self.vc.max_image_tokens
 
     def process(self, images):
         items = []

@@ -16,7 +16,7 @@
 | Qwen3.8-Flash-Next | [大白兔 2-bit](../../guards/qwen3.8-flash-next-bigrabbit-2bit/README.md) (FP8 稠密层) | [GSQ-RCO IQ2_XS](../../guards/qwen3.8-flash-next-gsq-rco-iq2-xs/README.md) · [UD-Q4_K_XL](../../guards/qwen3.8-flash-next-unsloth-ud-q4-k-xl/README.md) · [UD-IQ3_XXS](../../guards/qwen3.8-flash-next-unsloth-ud-iq3-xxs/README.md) |
 | GLM-5.3-Flash | [NVFP4](../../guards/glm-5.3-flash-nvfp4/README.md) | [UD-Q4_K_XL](../../guards/glm-5.3-flash-unsloth-ud-q4-k-xl/README.md) |
 
-Flash-Next UD-IQ3_XXS 请选择[四分片版本](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/681a69fde6ae9334a7f9405718a21fd4c85dc79a/UD-IQ3_XXS)。三分片版本的张量布局不同，需另配方案。
+Flash-Next UD-IQ3_XXS 请选择[四分片版本](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/681a69fde6ae9334a7f9405718a21fd4c85dc79a/UD-IQ3_XXS)。三分片版本的张量布局不同，需另配方案。[Muse Glimmer 1.5](models.md#muse-glimmer-15-30b) 目前没有方案，启动时需使用 `--safety-config off`。
 
 ```bash
 br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit

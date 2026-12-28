@@ -7,12 +7,39 @@ from tqdm.asyncio import tqdm
 
 CHECKPOINT_FILES = ["*.safetensors", "*.json", "*.model", "*.txt", "*.jinja", "*.py"]
 
+QWEN4_DRAFT = ("gufo-org/Qwen4-35B-A3B-DFlash2-GGUF", "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf")
+FLASH_NEXT_DRAFT = ("incoai/Qwen3.8-Flash-Next-DFlash2-GGUF", "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf")
+GLIMMER_DRAFT = ("meta-models/Muse-Glimmer-1.5-30B-GGUF", "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+
 
 class DisabledTqdm(tqdm):
     def __init__(self, *args, **kwargs):
         kwargs.pop("name", None)
         kwargs["disable"] = True
         super().__init__(*args, **kwargs)
+
+
+def companion_file(model_path: str, repo: str, filename: str, cache_dir: str | None,
+                   local_files_only: bool) -> str:
+    """Prefer a file supplied alongside the checkpoint, then a cached copy, before going online."""
+    from huggingface_hub import constants, hf_hub_download, try_to_load_from_cache
+
+    target = Path(model_path)
+    local = (target.parent if target.is_file() else target) / filename
+    if local.is_file():
+        return str(local)
+    cached = try_to_load_from_cache(repo, filename, cache_dir=cache_dir)
+    if isinstance(cached, str):
+        return cached
+    if local_files_only or constants.HF_HUB_OFFLINE:
+        raise FileNotFoundError(f"offline and {filename} is not cached")
+    from bigrabbit.utils import init_logger
+
+    init_logger(__name__).info_rank0(f"Downloading {repo}/{filename}")
+    try:
+        return hf_hub_download(repo, filename, cache_dir=cache_dir)
+    except Exception as exc:  # Hub transport, authentication and disk errors
+        raise OSError(f"could not download {repo}/{filename} ({type(exc).__name__})") from exc
 
 
 def pending_bytes(repo: str, cache: str, *, files: tuple[str, ...] = (), revision=None,

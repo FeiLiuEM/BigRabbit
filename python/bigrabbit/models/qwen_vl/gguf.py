@@ -2,6 +2,7 @@
 
 from bigrabbit.models.gguf.reader import gguf_tensor_index, load_gguf_metadata
 from bigrabbit.models.gguf.mmproj import PATCH_WEIGHTS, patch_projector_weights
+from bigrabbit.models.image_source import check_projector_name
 
 _TOP = {
     "v.patch_embd.bias": "patch_embed.proj.bias",
@@ -19,6 +20,7 @@ _BLOCK = {"attn_qkv": "attn.qkv", "attn_out": "attn.proj", "ffn_up": "mlp.linear
 
 def gguf_mm_config(shim, path: str):
     md, index = load_gguf_metadata(path), gguf_tensor_index(path)
+    check_projector_name(shim.metadata, md)
     if (md.get("clip.vision.projector_type") or md.get("clip.projector_type")) != "qwen3vl_merger":
         raise ValueError("expected a Qwen VL patch merger")
     if any(k.startswith("v.deepstack.") for k in index):

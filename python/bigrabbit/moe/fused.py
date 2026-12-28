@@ -72,11 +72,7 @@ def fused_topk(
 
     from bigrabbit.kernel.triton.router_streaming import streaming_router
 
-    topk_weights, topk_ids = streaming_router(gating_output, topk, renormalize)
-    if num_token_non_padded is not None:
-        indices = torch.arange(0, topk_ids.shape[0], device=topk_ids.device)
-        topk_ids[indices >= num_token_non_padded, :] = -1
-    return topk_weights, topk_ids
+    return streaming_router(gating_output, topk, renormalize, num_token_non_padded)
 
 
 def moe_align_block_size(

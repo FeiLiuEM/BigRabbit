@@ -4,7 +4,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["firsts", "lengths", "query_indptr"])
 def _offsets(firsts, lengths, query_indptr, qo, kv, last, output_indptr,
              owners, tiles, request_indices, query_tiles,
              B: tl.constexpr, NT: tl.constexpr, GROUP: tl.constexpr,

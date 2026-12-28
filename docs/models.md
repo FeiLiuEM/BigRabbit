@@ -8,7 +8,10 @@
 | Qwen3.8-Flash-Next | bigrabbit-2bit · NVFP4 · [GGUF](gguf-memory.md#checkpoints) | Supported |
 | GLM-5.3-Flash | NVFP4 · [GGUF](gguf-memory.md#checkpoints) | Supported |
 | GLM-5.3-Flash | bigrabbit-2bit | Experimental |
+| Muse Glimmer 1.5 30B | [BF16 · official Q4_K GGUF](#muse-glimmer-15-30b) | Supported |
 | DeepSeek-V4-Flash-Vision-Exp and DeepSeek-V4.1-Flash-1017 | Native Hugging Face checkpoints | Experimental |
+| [Wan2.1 T2V](#wan21-video) (1.3B and 14B, `br video`) | Native Diffusers snapshot | Experimental |
+| [MiniMax-H3](#minimax-h3-video) (text to video with sound, `br video`) | Native Diffusers snapshot | Experimental |
 
 See [hardware and checkpoint memory requirements](gguf-memory.md) for GPU families,
 RAM estimates and VRAM accounting. `/v1/models` reports the effective context limit
@@ -31,6 +34,7 @@ For other checkpoints, set `BIGRABBIT_SAFETY_CONFIG` to a matching plan path or 
 | Qwen3.5 and Qwen3.6 dense or MoE | Vision tensors in a supported Hugging Face checkpoint |
 | Qwen3.8-Flash-Next and Qwen4-35B-A3B | Hugging Face vision tensors or a matching Qwen `mmproj` for a supported GGUF |
 | GLM-5.3-Flash | Vision tensors in a supported HF checkpoint or a matching `glm5v` GGUF projector |
+| Muse Glimmer 1.5 30B | Vision tensors in the BF16 checkpoint or the `mmproj` file from the official GGUF repository |
 | DeepSeek-V4-Flash-Vision-Exp and DeepSeek-V4.1-Flash-1017 | The vision tower, aligner and image-specific routing weights in the model release |
 
 An image-capable HF checkpoint keeps its processor files alongside its weights. For GGUF, download the matching `mmproj-*.gguf` as well as the language shards. BigRabbit looks beside the first shard and in the parent of a publisher’s `UD-*` directory. You can also pass the projector path explicitly.
@@ -64,11 +68,14 @@ print(response.json()["choices"][0]["message"]["content"])
 
 Responses accepts `input_image` and `input_text`. Anthropic Messages and its `/v1/messages/count_tokens` endpoint accept `image` blocks with a `url` or `base64` source. Expanded image tokens count toward the model context. DeepSeek-V4 Vision-Exp can process one indivisible image span above the ordinary prefill tile size when its context and GPU execution capacity permit it.
 
+At startup the server reserves GPU memory to encode the largest image it accepts, which `GET /v1/cache/status` reports as `prefix_cache.runtime.image_token_limit`. This is the largest image that the checkpoint's processor produces, or a smaller one when GPU memory is short, and a larger image gets a 400 error that states the accepted size.
+
 Qwen4 encodes each picture individually so the same visual rows can be reused when a later turn adds another picture. When comparing greedy output with another engine, record the KV precision and the prefill tile size. Both can affect the answer even with BF16 language weights.
 
 ## Qwen4-35B-A3B
 
 `br serve --model` accepts a Hugging Face repository ID, a local checkpoint directory, or the first shard of an Unsloth GGUF. The model supports chat, tool calls, native multi-token prediction (MTP) and [static images](#static-images).
+On one GPU with BF16 activations and FlashInfer, adaptive [DFlash2](#dflash2) is the default. The first online start may download a 229 MiB drafter.
 
 | Source | Download size | What to pass to `--model` |
 |---|---:|---|
@@ -86,11 +93,87 @@ The checkpoint advertises 1,048,576 tokens. For a smaller cache, set the intende
 
 To read the n-gram table from the checkpoint on demand, use `--host-table-backend disk`.
 
+## Muse Glimmer 1.5 30B
+
+The model supports chat, tool calls and [static images](#static-images) on one or two GPUs. We tested the two official releases below and three GGUF files from other publishers: unsloth `UD-IQ2_XS` and `UD-Q5_K_XL`, and ISTA-DASLab `GSQ-RCO-IQ2_XS`. NVFP4 GGUF files are not supported.
+
+| Source | Download size | What to pass to `--model` |
+|---|---:|---|
+| [BF16](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 55 GiB | `meta-models/Muse-Glimmer-1.5-30B` |
+| [Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | 16 GiB with the image projector | `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
+
+On one 24 GB card, use the GGUF. In our test its weights took 16.0 GiB of GPU memory, of which the image encoder is 1.5 GiB (`weights_bytes` and `vision_weight_bytes` in `GET /v1/stats` after startup). Keep the projector in the same directory for image input.
+
+With BF16 activations and FlashInfer, the single-GPU command below enables [DFlash2](#dflash2) by default.
+The first start may download an additional 1.75 GiB. Add `--speculative-method none` to skip the download and decode without drafts.
+
+```bash
+hf download meta-models/Muse-Glimmer-1.5-30B-GGUF \
+  Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
+  --local-dir ./muse-glimmer
+br serve --model ./muse-glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --max-seq-len-override 32768 --safety-config off
+```
+
+BF16 needs two 48 GB cards. In our test each card used up to 43.2 GiB.
+
+```bash
+br serve --model meta-models/Muse-Glimmer-1.5-30B --tp-size 2 --gpu 0,1 \
+  --max-seq-len-override 32768 --safety-config off
+```
+
+There is no Safety plan for this model yet, so startup stops without `--safety-config off`.
+The checkpoint advertises 1,048,576 tokens. Both commands set 32K. Raise the value if your GPU memory allows it.
+
+#### Long context on 24 GB
+
+Without `--max-seq-len-override`, the Q4_K GGUF keeps the full 1,048,576 tokens on one 24 GB card. The weights and
+one request of that length do not fit together, so part of every feed-forward layer also has a copy in pinned host
+memory. When requests need the memory, layers give up that part one by one, and they get it back when the memory is
+free again. This needs `--dense-split auto` (default) and one GPU.
+
+One request on an RTX 4090 took 18 ms per output token with all 52 layers on the GPU, 41 ms with 26 and 62 ms with
+none. `GET /v1/cache/status` shows how many are there now
+([`weight_lent_layers`](monitoring.md#shared-gpu-memory-accounting)).
+
+With less GPU memory, some of these weights stay away even while the server is idle, and a smaller
+`--max-seq-len-override` keeps more of them on the GPU: with 15 GiB free, one request took 29 ms per output token at
+65,536 tokens and 77 ms without the option. With a small context on a small card, `--max-running-requests` asks for
+more requests at once: more weights can then leave, and a single request gets slower.
+
+Four GPUs, the official INT4 and NVFP4 safetensors releases, Muse Glimmer 1.0 and video input are not supported. Namespace tools and tools with `defer_loading` are rejected.
+
+### Reasoning and tool calls
+
+Reasoning cannot be turned off. Set the effort to `low`, `medium`, `high` or `xhigh` (default `xhigh`). Any other value, including `none`, returns HTTP 400. The field is `reasoning_effort` in Chat Completions, `reasoning.effort` in Responses and `output_config.effort` in Anthropic Messages.
+
+`thinking: {"type": "disabled"}` and `enable_thinking: false` have no effect. `--reasoning-parser off` hides the reasoning and keeps the budget in effect.
+
+By default the server checks whether the model is still reasoning at 75% of the output cap. At `max_tokens: 256` (Responses uses `max_output_tokens`), that is 192 output tokens, including the initial message header. If reasoning is still open, the server uses six of the remaining 64 tokens to close it and open the answer. For very short replies it switches earlier when needed to fit those six tokens and one answer token. Progress updates, tool calls and answers continue uninterrupted.
+
+To override the [automatic limit](cli.md), set `thinking_budget` in Chat Completions or `thinking: {"type": "enabled", "budget_tokens": 64}` in Messages. The number counts output tokens from the start of the reply. Set it to 0 to disable the limit for this request.
+
+Stop strings also match in the reasoning and in the message headers the client does not see, so avoid single words such as `user`.
+
+Besides reasoning and the final answer, a reply can contain short progress updates, for example between tool calls. A tool call that is not valid, such as one to a tool the request does not offer, is returned as progress text.
+
+| Part of the reply | Chat Completions | Responses | Anthropic Messages |
+|---|---|---|---|
+| Reasoning | `reasoning_content` | `reasoning` item | `thinking` block |
+| Progress | `content` | `message` item with `phase: "commentary"` | `text` block |
+| Final answer | `content` | `message` item with `phase: "final_answer"` | `text` block |
+| Tool call | `tool_calls` | `function_call` item | `tool_use` block |
+
+Only Responses labels progress and the final answer. Chat Completions joins them in `content`.
+
+When you send tool results, return the whole assistant turn with them, including its reasoning. The server keeps no conversation history, so reasoning you leave out is missing from the next prompt.
+
 ## Complete Hugging Face checkpoints
 
 Qwen3.8-Flash-Next is tested on one or two RTX 4090 GPUs
-(`--tp-size 2 --gpu 0,1`). Native MTP drafting is on by default for these checkpoints,
-with NVFP4-quantized MTP experts; `--speculative-method none` turns it off. The server keeps the configured context and reports a capacity error
+(`--tp-size 2 --gpu 0,1`). On one GPU with BF16 activations and FlashInfer, these checkpoints
+default to adaptive [DFlash2](#dflash2). Native MTP uses NVFP4-quantized experts.
+The server keeps the configured context and reports a capacity error
 when the available KV storage cannot hold one full request.
 
 | Checkpoint | Expert weights | Size |
@@ -160,6 +243,7 @@ stop tokens and sampling defaults come from the file.
 | `qwen4exp` (Qwen4-35B-A3B) | Unsloth `UD-Q4_K_XL` and `UD-IQ3_XXS`, both with embedded MTP |
 | `qwen4exp` (Qwen3.8-Flash-Next) | unsloth `UD-Q4_K_XL`, `UD-IQ3_XXS`; MTP `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` (served with its routed experts converted to Q2_0) |
 | `glm5-next` (GLM-5.3-Flash) | unsloth `UD-Q4_K_XL` (one GPU needs 48 GB) |
+| `muse-glimmer` ([Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)) | official `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
 
 - Every layer keeps the file's ggml types; `--dense-quant` is not available. Layers whose
   experts use different types share the expert cache in pools, one per type layout.
@@ -171,7 +255,8 @@ stop tokens and sampling defaults come from the file.
   `--dtype gguf` benches `gguf:Q4_K:Q5_1` (Qwen `UD-Q4_K_XL`); bench other files with
   their own key, e.g. `--dtype gguf:IQ2_S:IQ4_NL` (Qwen `UD-IQ3_XXS`) or
   `--dtype gguf:Q4_K:Q5_K` (GLM `UD-Q4_K_XL`), so `auto` and hybrid can use the profile.
-- MTP drafting is the default when the model has its MTP layer. GLM and the listed Qwen4 GGUF include it in the model file.
+- GLM and the listed Qwen4 GGUF include an MTP layer in the model file. GLM uses it by default.
+  Qwen4-35B-A3B and Flash-Next try [DFlash2](#dflash2) first.
   Flash-Next also accepts a separate `mtp-*.gguf` in `MTP/` next to the model file or one directory up.
   Discovery picks one by name suffix, in this order: `-experts-Q2_0`, `-shared-Q8_0`, `-Q8_0`,
   `-shared-Q4_K_M`, `-Q4_K_M`, `-shared-BF16`, `-BF16`. A file with none of these suffixes is
@@ -191,8 +276,8 @@ stop tokens and sampling defaults come from the file.
   This takes about a minute on the CPU and logs `MTP experts Q8_0 -> Q2_0`. Every other tensor and
   metadata entry is copied unchanged. Each 64-value block's scale is the one of 17 candidates
   (0.5–1.0 × the block's largest magnitude) with the least squared error, the search of Strata's
-  `tools/mtp_pack.py` (MIT). `--mtp-model` serves a given file as stored, e.g. the Q8_0 one. A Qwen
-  GGUF with no MTP file found serves autoregressively and logs where it looked;
+  `tools/mtp_pack.py` (MIT). `--mtp-model` serves a given file as stored, e.g. the Q8_0 one. When
+  automatic MTP fallback finds no weights for a Qwen GGUF, the server logs where it looked and decodes autoregressively.
   `--speculative-method none` turns drafting off. The MTP layer's experts serve in the types
   the file stores (`--mtp-experts source`) and stay outside the expert pools: the status's type
   counts and pool `layers` cover the decoder's MoE layers only (42 for GLM-5.3-Flash).
@@ -205,36 +290,86 @@ stop tokens and sampling defaults come from the file.
   two plans give hybrid a different set of cached experts.
 - `br checkpoint` conversion from GGUF, per-tensor-scaled GGUFs and floating-point routed experts remain unsupported.
 
-## Experimental DFlash2
+## DFlash2
 
-Flash-Next can use the external
-[DFlash2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)
-on one GPU. This opt-in path keeps the target model's QSA attention and supports
-its NVFP4, bigrabbit-2bit and GGUF loaders. The draft model defaults to BF16 and needs
-additional GPU memory for its weights, attention window and execution buffers.
-MTP remains the default.
+DFlash2 uses an external model to propose tokens for the target model to verify.
+It requires one GPU, BF16 activations and FlashInfer, included in the [`[accel]` installation](install.md).
+The target keeps its own attention implementation. The drafter uses additional GPU memory for its weights, attention window and execution buffers.
+
+**Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5** default to adaptive DFlash2.
+The server looks for the default GGUF file listed below beside the target model, then in the Hugging Face cache.
+If neither has it, the first online start downloads only that file.
+Either `--speculative-method none` or `--speculative-num-steps 0` disables drafting and skips lookup and download.
+
+On both Qwen models, `--speculative-num-steps 3` alone retains native MTP. For adaptive DFlash2 with
+the default maximum, omit the step count. To cap the number of simultaneous drafts, use
+`--speculative-max-requests`.
+
+If the file is unavailable, the download fails or DFlash2 cannot run, the two Qwen models use native MTP
+when available and ordinary decoding otherwise. Glimmer uses ordinary decoding.
+If GPU memory runs out while loading the default drafter, all three use ordinary decoding.
+
+To select DFlash2 explicitly on any of these models,
+pass both `--speculative-method dflash` and `--speculative-draft-model-path`. Startup fails if the requested drafter cannot run.
+
+| Target | Drafter | Weights |
+|---|---|---|
+| Flash-Next, NVFP4, bigrabbit-2bit or GGUF | `Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf` from [incoai/Qwen3.8-Flash-Next-DFlash2-GGUF](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF), default | 4 bit, 345 MiB |
+| | [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) | BF16, 1.1 GiB |
+| Qwen4-35B-A3B, BF16, FP8, NVFP4 or Unsloth GGUF | `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` from [gufo-org/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF), default | 4 bit, 229 MiB |
+| | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | BF16, 754 MiB |
+| Muse Glimmer 1.5 | `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` from the [official GGUF repository](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), default | 4 bit, 1.75 GiB |
+| | [meta-models/Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) | BF16, 5.2 GiB |
+
+These examples use adaptive drafting on Flash-Next and fixed drafting with a local GGUF drafter on Glimmer.
 
 ```bash
-BIGRABBIT_EXPERIMENTAL=1 br serve --model <Flash-Next checkpoint> \
+br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit \
   --speculative-method dflash \
   --speculative-draft-model-path incoai/Qwen3.8-Flash-Next-DFlash2 \
   --speculative-num-steps 3
+
+hf download meta-models/Muse-Glimmer-1.5-30B-GGUF \
+  dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --local-dir ./muse-glimmer
+br serve --model ./muse-glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --max-seq-len-override 32768 --safety-config off \
+  --speculative-method dflash \
+  --speculative-draft-model-path ./muse-glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --dflash-control fixed
 ```
 
-The draft path also accepts a local directory containing `config.json` and its
-Safetensors weights. The checkpoint architecture selects DFlash or DFlash2;
-its eight-position block allows at most seven proposed tokens. The service
-verifies those proposals with the target model and supports batched requests.
-`/v1/stats` identifies this drafter as `dflash2`; cache status reports its
+The draft path accepts a Hugging Face ID, a local directory containing `config.json` and its
+Safetensors weights, or a DFlash GGUF file. A GGUF drafter keeps the quantization of its file.
+The file does not record how many layers its target has, so a drafter made for another model of
+the same width and vocabulary loads without an error, but its proposals rarely match. Nor does
+any drafter record which hidden states of the target it was trained on. The service follows the
+target's model family, so a drafter trained on other states than the ones listed above has the
+same problem.
+
+The drafter can propose up to 7 tokens per round for Flash-Next and Qwen4-35B-A3B,
+or 15 for Muse Glimmer 1.5. The default `--speculative-num-steps` is this limit
+or 4 when experts are offloaded. With more than 8 requests in a round, the available workspace
+allows up to 8 draft tokens per request.
+
+Adaptive DFlash2 has no separate request limit by default. The same applies to fixed mode on Glimmer.
+In fixed mode the two Qwen models default to 16 requests with offloaded experts and 32 with resident experts.
+Available memory determines how many
+requests run together. The server can pause and resume requests as memory use changes. It fits CUDA
+graphs separately, so a batch larger than the largest captured graph can still draft.
+Set [`--speculative-max-requests`](cli.md#batching-and-speculative-decoding) to skip drafting for batches above a chosen size.
+
+`/v1/stats` identifies this drafter as `dflash2`. Cache status reports its
 additional memory. Throughput relative to MTP depends on the workload and GPU.
 
-The default `--dflash-control adaptive` measures draft/verify rounds and can choose
-autoregressive decoding when it is cheaper. For a fixed-length experiment, add
-`--dflash-control fixed`: each round proposes up to `--speculative-num-steps`,
-subject to the existing output-tail, capacity and confidence limits, without the
-cost controller. `/v1/stats` reports `speculative.dflash_control`; its draft-token,
-verification and draft-length counters show the work actually performed. Fixed
-control requires an active DFlash drafter and does not change MTP.
+The default `--dflash-control adaptive` measures the cost of drafting and verification.
+It can choose zero draft tokens for a round when ordinary decoding is cheaper.
+`--dflash-control fixed` requires both `--speculative-method dflash` and an explicit
+`--speculative-draft-model-path`, even on Glimmer. Each round proposes up to
+`--speculative-num-steps` tokens, subject to output-tail, capacity and confidence limits.
+`/v1/stats` reports `speculative.dflash_control` and counts the tokens actually drafted and verified.
+
+With drafts, a greedy reply can differ from run to run where two tokens score nearly the
+same, because the number of drafts per round varies.
 
 `--dflash-dense-quant fp8` or `nvfp4` optionally quantizes the drafter's attention,
 MLP and context-fusion projections, keeping BF16 activations. The default is
@@ -245,7 +380,7 @@ normalization and selector weights stay in BF16. The target model is unchanged.
 Cache status reports the actual drafter `weight_bytes` and `dense_quant`;
 `/v1/stats` reports `speculative.dflash_dense_quant`. These use the existing
 W8A16/W4A16 kernels on Ampere and newer GPUs; speed and draft acceptance must be
-measured for the workload.
+measured for the workload. The option does not apply to a GGUF drafter.
 Use the [same prompts and concurrency settings](../benchmarks/README.md#compare-mtp-and-dflash2) to compare DFlash2 with MTP.
 
 ## Pre-converted checkpoints
@@ -254,3 +389,36 @@ Use the [same prompts and concurrency settings](../benchmarks/README.md#compare-
 faster; `br serve --model <brw_dir>` detects it. BRW serves with one GPU only and without
 MTP drafting (conversion drops the MTP head); keep the original checkpoint for `--tp-size 2`
 or MTP.
+
+## Wan2.1 video
+
+Use a local Diffusers snapshot of [Wan2.1-T2V-1.3B](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers)
+or [Wan2.1-T2V-14B](https://huggingface.co/Wan-AI/Wan2.1-T2V-14B-Diffusers).
+Keep the model index, tokenizer, text encoder, transformer, scheduler and VAE
+directories together. The [video CLI](cli.md#br-video) defaults to 832 × 480,
+81 frames at 16 fps without audio. Both dimensions must be multiples of 16
+and the frame count must be 4n + 1. It uses the snapshot's UniPC scheduler,
+guidance scale 5 and tiled FP32 VAE decoding.
+The [video server](cli.md#br-serve---video)
+keeps the transformer loaded across requests.
+Use a streamed mode for 14B on a 24 GiB card.
+
+## MiniMax-H3 video
+
+`br video` ([CLI](cli.md#br-video)) generates one video with stereo sound from text on one GPU.
+Use the root of [snapshot 12253298](https://huggingface.co/MiniMaxAI/MiniMax-H3/tree/12253298adb81e36757eabebb81d2ba1c0cc70cc)
+with `modular_model_index.json`, `tokenizer/`, `text_encoder/`, `transformer/`, `scheduler/`,
+`audio_scheduler/`, `vae/` and `audio_vae/` (about 134 GiB). `FL2VA/`, `Ref2VA/`,
+`transformer_ref/` and `processor/` are not read. The model is read locally only.
+
+The text encoder and denoiser stream BF16 layers from pinned host memory
+through two GPU slots by default. Offline generation releases each model
+at stage boundaries. The [video server](cli.md#br-serve---video) keeps the
+denoiser and its staging buffers alive alongside the encoder or decoder.
+Every denoising step transfers the denoiser
+weights again, so performance depends on host memory and PCIe bandwidth.
+
+The [model license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/LICENSE)
+restricts where it may be used; check it before downloading. Defaults are 864×480,
+124 frames at 24 fps and 32 kHz stereo. Both dimensions must be multiples of 32.
+Use 17n + 5 frames within the 5–15 second duration range.

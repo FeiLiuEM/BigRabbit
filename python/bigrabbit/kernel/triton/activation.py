@@ -30,6 +30,7 @@ GELU_TANH = 2
 # this file's *_and_mul layout):
 #   y = clamp(gate, max=limit) * sigmoid(alpha * gate) * (clamp(up, +-limit) + 1)
 SWIGLUOAI = 3
+SILU_ROUNDED = 4
 
 _SQRT_2_OVER_PI = 0.7978845608028654  # sqrt(2/pi)
 _GELU_C = 0.044715
@@ -99,6 +100,9 @@ def _act_and_mul_kernel(
     if ACT == 0:  # SILU: x / (1 + exp(-x)) via ex2.approx
         act = gate / (1.0 + _fast_ex2(-gate * _LOG2E))
         y = act * up
+    elif ACT == 4:  # DFlash2 rounds the SiLU result before the product.
+        act = libdevice.div_rn(gate, 1.0 + libdevice.exp(-gate))
+        y = act.to(x_ptr.dtype.element_ty).to(tl.float32) * up
     elif ACT == 2:  # GELU_TANH via tanh.approx
         inner = 0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
         act = 0.5 * gate * (1.0 + _fast_tanh(inner))
@@ -142,9 +146,10 @@ def _act_and_mul(
 
 
 def silu_and_mul(
-    x: torch.Tensor, out: torch.Tensor | None = None, *, limit: float | None = None
+    x: torch.Tensor, out: torch.Tensor | None = None, *, limit: float | None = None,
+    round_before_mul: bool = False,
 ) -> torch.Tensor:
-    return _act_and_mul(SILU, x, out, limit=limit)
+    return _act_and_mul(SILU_ROUNDED if round_before_mul else SILU, x, out, limit=limit)
 
 
 @triton.jit

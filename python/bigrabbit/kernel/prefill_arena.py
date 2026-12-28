@@ -75,10 +75,8 @@ class PrefillArena:
         with torch.cuda.use_mem_pool(self.pool, self.device):
             yield
 
-    def release(self) -> int:
-        """Drop the pool and free its segments; returns the arena bytes still live, held by
-        tensors that outlived it (0: the whole claim can go back)."""
-        self.denied = False
+    def trim(self) -> None:
+        """Drop the pool and free its segments."""
         if self.pool is not None:
             self._retired[self._generation] = self.pool.id
             self.pool = None
@@ -86,6 +84,12 @@ class PrefillArena:
             self._ext.empty_pool(*pool)
             if not self._lib.br_arena_outstanding(generation):
                 del self._retired[generation]
+
+    def release(self) -> int:
+        """Trim, then return the loans; returns the arena bytes still live, held by tensors
+        that outlived the pool (0: the whole claim can go back)."""
+        self.denied = False
+        self.trim()
         live = self.live
         kept = div_ceil(max(0, live - self.size), self.extension.blocks.granularity)
         if kept < self.extension.held:

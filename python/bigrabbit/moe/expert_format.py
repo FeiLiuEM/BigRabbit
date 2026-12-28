@@ -108,6 +108,13 @@ class ExpertMethod:
     speculative_graphs: bool = False
     # Decode writes zero for negative route IDs without reading an expert bank.
     skips_empty_routes: bool = False
+    # Padding weights may be NaN. Only omit the mask if decode never reads them.
+    ignores_empty_weights: bool = False
+    # A shared expert may read the input concurrently with decode.
+    preserves_decode_input: bool = False
+    # Decode route counts accepting workspace["fill"] (copy stream, missing IDs,
+    # missing count, slot owners, first expert ID, experts per layer).
+    copy_overlap_routes: range = range(0)
     # Prefill writes zero for negative route IDs (the hybrid short-prefill split needs it).
     prefill_skips_empty_routes: bool = False
     # Format-owned CPU descriptor preparation; the executor retains the returned
@@ -206,25 +213,43 @@ def _run_nvfp4_tiled(fmt, math, resident, x, rows, weights, banks, shared, *, wo
     ))
 
 
-def _run_nvfp4(math, resident, x, rows, weights, banks, shared, *, workspace=None, out=None,
+def _run_nvfp4(math, grouped, x, rows, weights, banks, shared, *, workspace=None, out=None,
                prefill=False, sort_rows=None, expert_map=None):
-    # Triton inline-dequant kernels over the native ModelOpt rows: no BF16 copy of the experts.
     w = tuple(banks[name] for name in _BANK_SCHEMAS["nvfp4"])
     if prefill:
         from bigrabbit.moe.fused_nvfp4 import fused_experts_nvfp4
 
         return _into(out, fused_experts_nvfp4(
             x, *w, weights, rows, sort_rows, math.activation, math.router_weight_on_input,
-            math.activation_alpha, math.activation_limit, expert_map,
+            math.activation_alpha, math.activation_limit, expert_map, grouped=grouped,
         ))
     from bigrabbit.moe.fused_nvfp4 import fused_experts_decode_nvfp4_expert_once
 
     return _into(out, fused_experts_decode_nvfp4_expert_once(
         x, *w, weights, rows, math.activation, math.router_weight_on_input,
         math.activation_alpha, math.activation_limit,
+        fill=workspace.get("fill") if workspace else None, grouped=grouped,
     ))
 
 
+def _bind_nvfp4(math, layout, requested, device) -> ExpertMethod:
+    from bigrabbit.moe.nvfp4_backends import grouped_limits
+    from bigrabbit.utils import init_logger
+
+    check_expert_math(layout.format, math)
+    grouped = (requested or "auto").strip().lower() == "auto"
+    _, max_routes = grouped_limits(device) if grouped else (0, 0)
+    kernels = ("triton", "nvfp4_grouped") if max_routes else ("triton",)
+    if device.type == "cuda":
+        init_logger(__name__).info(f"NVFP4 expert backend: {', '.join(kernels)}")
+    # The partition kernel reserves one of its 1024 entries for padding.
+    fused_silu = math.activation == "silu" and math.activation_limit is None
+    overlap = range(65, max_routes + 1) if fused_silu and layout.num_experts < 1024 else range(0)
+    return ExpertMethod(
+        partial(_run_nvfp4, math, grouped), _no_workspace, logical_sort=True,
+        speculative_graphs=True, skips_empty_routes=True, ignores_empty_weights=True,
+        preserves_decode_input=True, copy_overlap_routes=overlap, kernel_backends=kernels,
+    )
 
 
 def _run_ds_fp4(math, resident, x, rows, weights, banks, shared, *, workspace=None, out=None,
@@ -343,8 +368,6 @@ _METHODS = {
                           skips_empty_routes=True),
     "fp8_block": ExpertMethod(_run_fp8_block, _no_workspace, logical_sort=True,
                               speculative_graphs=True, skips_empty_routes=True),
-    "nvfp4": ExpertMethod(_run_nvfp4, _no_workspace, logical_sort=True,
-                           speculative_graphs=True, skips_empty_routes=True),
     "nvfp4_marlin": ExpertMethod(partial(_run_nvfp4_tiled, "nvfp4_marlin"), _no_workspace,
                                   speculative_graphs=True),
     "nvfp4_b12x": ExpertMethod(partial(_run_nvfp4_tiled, "nvfp4_b12x"), _no_workspace,
@@ -373,6 +396,8 @@ def bind_expert_method(
         return bind_nowag_method(math, layout, format_state, device=device, backend=backend)
     if layout.format == "gguf":
         return _bind_gguf(math, format_state, backend, layout.num_experts)
+    if layout.format == "nvfp4":
+        return _bind_nvfp4(math, layout, format_state, device)
     if layout.format not in _METHODS:
         raise ValueError(f"no expert compute method for format {layout.format!r}")
     check_expert_math(layout.format, math)

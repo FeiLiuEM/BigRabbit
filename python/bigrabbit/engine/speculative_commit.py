@@ -7,7 +7,9 @@ import torch
 import triton
 
 from bigrabbit.distributed import DistributedCommunicator
-from bigrabbit.kernel.triton.speculative_metadata import greedy_commit_kernel
+from bigrabbit.kernel.triton.speculative_metadata import (
+    commit_argmax_tiles, greedy_commit_kernel, stage_commit_rows,
+)
 
 
 def proposal_slots(cu, requests, batch, width):
@@ -87,8 +89,8 @@ class SpeculativeCommitGraphs:
         self.buffers = [_Buffers(engine, sizes[-1], self.max_rows, width) for _ in range(2)]
         for buffers in self.buffers:
             for size in reversed(sizes):
-                source = runner.speculative.graphs["verify", size, max(runner.speculative.verify_sizes[size])].batch
-                for columns in range(width, 0, -1):
+                source = runner.speculative.verify_batch(size)
+                for columns in range(engine.config.draft_steps(size) + 1, 0, -1):
                     self._capture(buffers, source, size, columns)
         runner.capture_seconds += perf_counter() - started
         runner.speculative_reserved_bytes += max(0, torch.cuda.memory_reserved(engine.device) - before)
@@ -108,14 +110,22 @@ class SpeculativeCommitGraphs:
         packet, retained = buffers.packet[:size, :width + 2], buffers.retained[:size]
 
         def run():
-            # int32: the NCCL plugin broadcasts fp16, bf16 and int32 only.
-            target = self.runner.speculative.buffer.logits[:rows].argmax(-1).int()
-            if self.comm is not None:
-                self.comm.broadcast(target)
+            logits = self.runner.speculative.buffer.logits[:rows]
+            parts = 0
+            if history is None and self.comm is None:
+                # The confidence gate can leave far fewer real rows than the packet width.
+                tile = 2048 if size == 1 else 4096
+                parts = triton.cdiv(logits.shape[1], tile)
+                target = logits.new_empty((rows, 2, parts), dtype=torch.int32)
+                commit_argmax_tiles[(parts, rows)](logits, buffers.cu[size:], target, logits.shape[1], tile)
+            else:
+                target = logits.argmax(-1).int()
+                if self.comm is not None:
+                    self.comm.broadcast(target)
             greedy_commit_kernel[(size,)](target, buffers.proposals, buffers.counts, buffers.cu, buffers.starts,
                 limits, ignore_eos, self.eos.view(torch.int8), self.token_pointer, tables, packet, retained,
                 buffers.next_starts, buffers.terminal.view(torch.int8), buffers.proposals.stride(0),
-                packet.stride(0), self.engine.page_table.shape[1], width, triton.next_power_of_2(width))
+                packet.stride(0), self.engine.page_table.shape[1], width, triton.next_power_of_2(width), parts)
             if state is not None:
                 self.pool.commit_speculative(retained, state)
             if history is not None:
@@ -138,25 +148,42 @@ class SpeculativeCommitGraphs:
             self.eos.zero_().index_fill_(0, eos_ids.long(), True)
             self.bound_pool = token_pool
         reqs, verify = round_.batch.reqs, round_.verify
-        values = ([req.table_idx for req in reqs] + [req.max_device_len for req in reqs]
-                  + [req.sampling_params.ignore_eos for req in reqs]
-                  + [req.linear_slot_idx if req.linear_slot_idx is not None else req.table_idx for req in reqs])
-        buffers.metadata[:4 * size].copy_(torch.tensor(values, dtype=torch.int64, pin_memory=True), non_blocking=True)
-        buffers.starts[:size].copy_(verify.query_starts_device)
-        buffers.counts[:size].copy_(verify.query_lengths_device)
-        buffers.cu[:size + 1].copy_(verify.query_indptr_device)
-        buffers.requests.zero_()
+        graph, history, packet = buffers.graphs[key]
         real = verify.positions.numel()
-        buffers.requests[:real].copy_(verify.query_requests_device)
-        buffers.proposals[:size, :width].copy_(round_.proposals)
+        if size == 1 and history is None:
+            req = reqs[0]
+            table, limit, ignore = req.table_idx, req.max_device_len, int(req.sampling_params.ignore_eos)
+        else:
+            table = limit = ignore = None
+            values = ([req.table_idx for req in reqs] + [req.max_device_len for req in reqs]
+                      + [req.sampling_params.ignore_eos for req in reqs])
+            if history is not None:
+                values.extend(req.linear_slot_idx if req.linear_slot_idx is not None else req.table_idx for req in reqs)
+            host = torch.tensor(values, dtype=torch.int64, pin_memory=True)
+            buffers.metadata[:len(values)].copy_(host, non_blocking=True)
+        copies = ()
+        if round_.state is not None:
+            pairs = zip(buffers.states, round_.state.commit_buffers, strict=True)
+            copies = tuple((dst, src, src.numel()) for dst, src in pairs)
+        if history is None:
+            stage_commit_rows[(size,)](
+                verify.query_starts_device, verify.query_indptr_device, round_.proposals,
+                buffers.metadata, buffers.starts, buffers.counts, buffers.cu, buffers.proposals,
+                table, limit, ignore, width, buffers.proposals.stride(0),
+                triton.next_power_of_2(buffers.proposals.shape[1]), copies, num_warps=1)
+        else:
+            buffers.starts[:size].copy_(verify.query_starts_device)
+            buffers.counts[:size].copy_(verify.query_lengths_device)
+            buffers.cu[:size + 1].copy_(verify.query_indptr_device)
+            buffers.proposals[:size, :width].copy_(round_.proposals)
         target_logits = self.runner.speculative.buffer.logits
         if logits.data_ptr() != target_logits.data_ptr():
             target_logits[:real].copy_(logits)
-        if round_.state is not None:
-            for target, source in zip(buffers.states, round_.state.commit_buffers, strict=True):
-                target[:source.numel()].copy_(source)
-        graph, history, packet = buffers.graphs[key]
         if history is not None:
+            for target, source, n in copies:
+                target[:n].copy_(source)
+            buffers.requests.zero_()
+            buffers.requests[:real].copy_(verify.query_requests_device)
             buffers.positions.zero_()
             buffers.positions[:real].copy_(verify.positions)
             buffers.out_loc[:real].copy_(verify.out_loc)

@@ -48,6 +48,8 @@ class Message(BaseModel):
     reasoning_content: str | None = None
     thinking: str | None = None
     tool_calls: list[ToolCall] | None = None
+    # Who an assistant message addressed: "commentary" (progress) or "user".
+    recipient: str | None = None
 
 
 class ChatCompletionRequest(BaseModel):

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypeAlias
 import torch
 
 from bigrabbit.core import Batch, Req
+from bigrabbit.utils import align_down
 
 if TYPE_CHECKING:
     from bigrabbit.engine import BatchSamplingArgs, ForwardOutput
@@ -28,20 +29,34 @@ class ForwardOOM(Exception):
 
     def __init__(self, batch: Batch, riders: Batch | None):
         self.rows = {r: r.device_len if batch.pages_allocated else r.cached_len for r in batch.reqs}
-        if riders is not None and riders.pages_allocated:
+        self.riders: set[Req] = set()
+        if batch.is_mixed:
+            riders = batch
+        elif riders is not None and riders.pages_allocated:
             self.rows.update((r, r.device_len) for r in riders.reqs)
+        else:
+            return  # a failed wave may not have reached its riders yet
+        self.riders = {r for r in riders.decode_reqs if not r.aborted}
+        # Preparing the failed step already took these forced tokens.
+        for req, token in zip(riders.decode_reqs, riders.forced or ()):
+            if token >= 0:
+                req.forced_taken -= 1
 
 
-def prefill_tiles(reqs: list[Req], limit: int):
-    """Pack FIFO (request, absolute start, end) ranges; a bidirectional block must fit one tile."""
+def prefill_tiles(reqs: list[Req], limit: int, grid: int):
+    """Pack FIFO ranges, keeping image blocks whole and intermediate cuts on a page
+    when a tile can hold one. The recurrent capture interval is a multiple of a page."""
     tile, rows = [], 0
     for index, req in enumerate(reqs):
         start = req.cached_len
         while start < req.device_len:
             end = min(req.device_len, start + limit - rows)
+            alignment = grid if grid <= limit and end < req.device_len else 1
             image = getattr(req, "mm_input", None)
             if image is not None and image.attention_spans:
-                end = image.prefill_end(start, end, limit, 1)
+                end = image.prefill_end(start, end, limit, alignment)
+            else:
+                end = align_down(end, alignment)
             if end == start and not tile:
                 raise ValueError("image block exceeds its admitted execution tile")
             if end > start:

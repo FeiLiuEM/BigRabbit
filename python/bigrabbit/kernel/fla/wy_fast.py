@@ -39,7 +39,9 @@ def recompute_w_u_fwd_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    CHANNEL_FIRST: tl.constexpr,
 ):
+    packed_rows = T
     i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
@@ -64,14 +66,16 @@ def recompute_w_u_fwd_kernel(
     b_g = tl.exp(tl.load(p_g, boundary_check=(0,)))
 
     for i_v in range(tl.cdiv(V, BV)):
-        p_v = tl.make_block_ptr(
-            v + (bos * H + i_h) * V,
-            (T, V),
-            (H * V, 1),
-            (i_t * BT, i_v * BV),
-            (BT, BV),
-            (1, 0),
-        )
+        if CHANNEL_FIRST:
+            p_v = tl.make_block_ptr(
+                v + i_h * V * packed_rows.to(tl.int64) + bos, (T, V), (1, packed_rows),
+                (i_t * BT, i_v * BV), (BT, BV), (0, 1),
+            )
+        else:
+            p_v = tl.make_block_ptr(
+                v + (bos * H + i_h) * V, (T, V), (H * V, 1),
+                (i_t * BT, i_v * BV), (BT, BV), (1, 0),
+            )
         p_u = tl.make_block_ptr(
             u + (bos * H + i_h) * V,
             (T, V),
@@ -126,7 +130,8 @@ def recompute_w_u_fwd(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     BK = 64
     BV = 64
-    u = torch.empty_like(v)
+    channel_first = not v.is_contiguous()
+    u = v.new_empty(v.shape) if channel_first else torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
     recompute_w_u_fwd_kernel[(NT, B * H)](
         k=k,
@@ -147,6 +152,7 @@ def recompute_w_u_fwd(
         BK=BK,
         BV=BV,
         IS_VARLEN=cu_seqlens is not None,
+        CHANNEL_FIRST=channel_first,
         num_warps=4,
         num_stages=3,
     )

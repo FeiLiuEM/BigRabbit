@@ -86,17 +86,17 @@ def check(arguments):
             ("fixed_default_method", ["--dflash-control", "fixed"], True, requires_dflash),
             ("fixed_mtp", ["--dflash-control", "fixed", "--speculative-method", "mtp"], True, requires_dflash),
             ("fixed_none", ["--dflash-control", "fixed", "--speculative-method", "none"], True, requires_dflash),
-            ("fixed_without_experiment", ["--dflash-control", "fixed", *dflash], False, "BIGRABBIT_EXPERIMENTAL=1"),
+            ("fixed_without_experiment", ["--dflash-control", "fixed", *dflash], False, None),
         ]
         for name, extra, experimental, error_text in cases:
             actual = parse_in_subprocess(base + extra, experimental)
-            if error_text is None:
-                expected_control = "fixed" if name == "fixed" else "adaptive"
-                passed = actual["ok"] and actual["dflash_control"] == expected_control
-            else:
+            if error_text:
                 passed = not actual["ok"] and actual["type"] == "ValueError" and error_text in actual["message"]
-            if name == "fixed" and actual["ok"]:
-                passed = passed and actual["speculative_method"] == "dflash" and actual["speculative_num_steps"] == 4
+            elif name in ("fixed", "fixed_without_experiment"):
+                passed = (actual["ok"] and actual["dflash_control"] == "fixed"
+                          and actual["speculative_method"] == "dflash" and actual["speculative_num_steps"] == 4)
+            else:
+                passed = actual["ok"] and actual["dflash_control"] == "adaptive"
             results["cases"].append({"name": name, "experimental": experimental,
                                       "actual": actual, "passed": passed})
     results["passed"] = all(case["passed"] for case in results["cases"])

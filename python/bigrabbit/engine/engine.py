@@ -4,7 +4,9 @@ import contextlib
 import gc
 import math
 import time
+from bisect import bisect_right
 from datetime import timedelta
+from functools import partial
 from typing import Callable, Dict, Iterable, NamedTuple, Sequence, Tuple
 
 import torch
@@ -25,22 +27,25 @@ from bigrabbit.moe.offload_cache import (
     iter_moe_layers,
     iter_offload_moe_layers,
 )
-from bigrabbit.utils import align_ceil, div_ceil, init_logger, mem_GB, torch_dtype
+from bigrabbit.utils import div_ceil, init_logger, mem_GB, torch_dtype
 from bigrabbit.utils.progress import emit_warmup
 
 from .cache_budget import prefill_release_blocks
+from .capacity import RuntimeCapacity, draft_graph_rows, graph_rows, graph_row_bytes, _COUNT_BOUND, _page_table_width
 from .config import AUTO_RUNTIME, MAX_AUTO_RUNNING, EngineConfig
 from .geometry import Geometry
-from .resolve import layered_cache_shortfall, resolve_config
-from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
+from .image_batch import encode_image, gather_image_embeddings, image_spans
+from .resolve import disable_dflash, layered_cache_shortfall, resolve_config
+from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory, graph_bytes
 from .sample import BatchSamplingArgs, Sampler
 from .model_forward import forward_model
-from .table import RequestTables, table_blocks
-from bigrabbit.kvcache import create_kv_pool, resolve_pool_class
+from .table import RequestTables
+from bigrabbit.kvcache import create_kv_pool, resolve_kv_placement, resolve_pool_class
 from bigrabbit.kvcache.base import CacheRebuildRejected
 from bigrabbit.kvcache.linear_state_pool import replay_records
 from bigrabbit.kvcache.prefix_store import transfer_device_bytes
 from bigrabbit.kvcache.residency import HOST_PLACEMENTS
+from bigrabbit.mm.processor import get_mm_processor
 
 logger = init_logger(__name__)
 
@@ -61,14 +66,6 @@ def _require_offload_cache_size(cache_size: int, num_experts: int) -> None:
 def _startup_kv_budget(memory_ratio: float, init_free_memory: int, new_free_memory: int) -> int:
     """Local cache budget after resident allocations, using pre-model free memory as baseline."""
     return int(memory_ratio * init_free_memory) - (init_free_memory - new_free_memory)
-
-
-def _page_table_width(max_seq_len: int, page_size: int) -> int:
-    """Column count for the page table. ``_write_page_table`` writes WHOLE trailing pages, so the
-    highest column touched is ``align_ceil(max_seq_len, page_size) - 1`` -- which the 32-alignment
-    alone does not cover once page_size > 32 (an unaligned --max-seq-len-override on DSV4's P=128
-    or trtllm's forced 64 would index past the row)."""
-    return align_ceil(align_ceil(max_seq_len, page_size), 32)
 
 
 def _make_dummy_weight_state_dict(
@@ -108,9 +105,13 @@ def _materialize_loaded_weight_state_dict(
     *,
     device: torch.device,
     host_weights: tuple[str, ...] = (),
+    stream=None,
 ) -> Dict[str, torch.Tensor]:
     state_dict: Dict[str, torch.Tensor] = {}
     for key, weight in weights:
+        if stream is not None and (view := stream.stage(key, weight)) is not None:
+            state_dict[key] = view
+            continue
         weight_device = torch.device("cpu") if key in host_weights else device
         expected = model_state.get(key)
         if key in host_weights and (expected is None or weight.dtype != expected.dtype):
@@ -120,6 +121,8 @@ def _materialize_loaded_weight_state_dict(
             state_dict[key] = weight.to(device=weight_device)
         else:
             state_dict[key] = weight.to(device=weight_device, dtype=expected.dtype)
+    if stream is not None:
+        state_dict.update(stream.device_views)
     return state_dict
 
 
@@ -136,6 +139,12 @@ class ForwardOutput(NamedTuple):
 
 
 class Engine:
+    dense_stream = None  # the decoder layers streamed from host memory (--stream-layers)
+    split_ffn = None  # the feed-forwards with channels in host memory (--dense-split)
+    elastic_ffn = None  # the same with --dense-split auto: the runtime pool lends them GPU memory
+    _runtime_grows = False  # weights can leave: sized last, by what the graphs and prefill leave of the GPU
+    _draft_graph_limit = None  # what fits beside split weights, independent of the batches that draft
+    context_chosen = False  # none was given and the model's does not fit: the longest that does
     dflash_layout = None  # the drafter's storage layout, set when a DFlash path is given
     dummy_location = 0  # Shared pools pin page zero for graph padding.
     tables: RequestTables | None = None
@@ -156,18 +165,23 @@ class Engine:
             speculative_method=config.speculative_method,
             speculative_num_steps=config.speculative_num_steps,
             speculative_draft_model_path=config.speculative_draft_model_path,
+            enable_gdn_replayssm=config.enable_gdn_replayssm,
             mtp_experts=config.mtp_experts,
             speculative_phase=config.speculative_phase,
             dense_quant=config.dense_quantization,
             embedding_placement=config.embedding_placement,
             kv_dtype=config.kv_dtype,
             kv_placement=config.kv_placement,
+            speculative_max_requests=config.speculative_max_requests,
         )
         if config.tp_info.size > 1 and is_brw_checkpoint(config.model_path):
             # BRW stores dense weights whole, as TP1 loads them; only the model readers shard.
             raise ValueError("BRW checkpoints serve with tensor parallel size 1; "
                              "use the original checkpoint for tensor parallelism")
         auto_moe = config.moe_backend == "auto"
+        # Before the rope table is cut to a given context.
+        self.model_context_tokens = config.model_config.rotary_config.max_position
+        self.requested_context_tokens = config.max_seq_len_override
         self.execution_fallbacks = resolve_config(config)
         torch.manual_seed(42)
         self.stream = stream
@@ -230,14 +244,15 @@ class Engine:
             raise ValueError(
                 f"model {type(self.model).__name__} does not support layer-group prefill"
             )
+        # The drafter's own weights count as resident weights in every budget, also in the one
+        # that decides which of the target's leave.
+        self._load_dflash(config)
         self.model.load_state_dict(self._load_weight_state_dict(config))
         if observer is not None:
             observer.bind(self.ctx, self.model.observation_layers, self.device, self.tp_cpu_group)
         visual = getattr(self.model, "visual", None)
         self.vision_weight_bytes = sum(t.nbytes for t in visual.state_dict().values()
                                        if t.is_cuda) if visual is not None else 0
-        # The drafter's own weights count as resident weights in every budget.
-        self._load_dflash(config)
         self.mtp = None
         if config.speculative_drafter == "mtp":
             from bigrabbit.speculative.mtp import MTPRuntime
@@ -265,13 +280,16 @@ class Engine:
         self.expert_shared_bytes = 0
         self.expert_prepare_report = None
         self._graph_fixed_bytes = self._graph_device_bytes = self._graph_local_bytes = 0
+        self._speculative_max_bs = None
         self._graph_slack_bytes = 0
         self._prefill_peak_bytes = 0  # what experts sized last leave free for the prefill tile
         # Elastic experts: the activation part of that peak lives on reserved expert slots
         # instead (kernel/prefill_arena.py), claimed per batch and returned when prefill stops.
         self._prefill_activation_bytes = self._prefill_history_bytes = 0
         self.prefill_arena = None
-        self._runtime_auto = False  # the runtime was sized automatically (_size_runtime)
+        self.image_limit = None  # (tokens, square side in pixels) of the largest image served
+        self._image_extra_bytes = 0  # set aside for the encoder alone: a wave gets no rows for it
+        self._runtime_auto = False
         if is_offload_moe_backend(config.moe_backend):
             self._init_offload_moe_cache(config)
         elif has_expert_weight_override(config.model_config.expert_quant):
@@ -279,15 +297,20 @@ class Engine:
             # Resident experts are weights: both baselines move past them.
             self._post_weights_free = self._sync_get_memory()[0]
             self._weights_bytes = self._baseline_free - self._post_weights_free
+        elif self.split_ffn is not None and self.split_ffn.split.copy_rows > 1:
+            self.cpu_moe_executor = self.split_ffn.start_cpu(config.moe_cpu_threads)
         emit_warmup("Preparing the execution backend")
         if hasattr(self.model, "prepare_for_runtime"):
             self.model.prepare_for_runtime()
 
         if self.runtime is None:  # Automatic offloaded experts already created their common pool.
+            self._resolve_host_budget(config)
             self._sync_get_memory()
             available = _startup_kv_budget(
                 config.memory_ratio, local_init_free, self._local_free) - transfer_device_bytes(config)
             self._init_runtime(config, available)
+        if self.elastic_ffn is not None:
+            self.elastic_ffn.bind(self.runtime)
         self._alloc_expert_workspace(config)
         num_tokens = self.num_pages * config.page_size
         if num_tokens < config.max_seq_len:
@@ -296,7 +319,9 @@ class Engine:
                 f"{num_tokens}. Increase cache memory or set --max-seq-len-override to at "
                 f"most {num_tokens}")
         self.ctx.kv_cache = self.kv_cache = create_kv_pool(
-            config, self.num_pages, device=self.device, dtype=self.dtype, runtime=self.runtime
+            config, self.num_pages, device=self.device, dtype=self.dtype, runtime=self.runtime,
+            pool_cls=self._pool_cls,
+            draft_window=self.dflash_layout.shared_window_group() if self.dflash_layout is not None else None,
         )
 
         self.max_seq_len = config.max_seq_len
@@ -372,7 +397,7 @@ class Engine:
         if bind_cache is not None:
             bind_cache(self)
         # Only the startup plan may shrink a runtime it sized itself; rebuilds keep theirs.
-        self._fit_prefill_tile(config, shrink=self._runtime_auto)
+        self._fit_prefill(config, shrink=self._runtime_auto)
         if _elastic_experts(config):
             self._fill_shared_cache(config)
         if self.moe_offload_cache is not None:
@@ -382,7 +407,27 @@ class Engine:
     def _capture_graphs(self, config, free_memory, graph_bs=None, graph_bs_limit=None) -> None:
         self._sync_get_memory()
         before = self._local_free
-        self._map_capture_scratch(config, True)
+        if graph_bs_limit is None:
+            graph_bs_limit = draft_graph_rows(config, config.max_running_req)
+            if self._draft_graph_limit is not None:
+                graph_bs_limit = min(graph_bs_limit, self._draft_graph_limit)
+        scratch = None
+
+        def reserve_speculative(rows: int) -> int:
+            nonlocal scratch
+            automatic = self.dflash is not None and self.execution_requested["speculative_method"] is None
+            if not automatic:
+                rows = max(1, rows)
+            # Only single-token pages use slots beyond the pinned dummy page.
+            if rows and self.page_units is not None and config.page_size == 1:
+                pages = range(min(config.verify_rows(rows), self.num_pages))
+                if not self.page_units.acquire(pages):
+                    if automatic:
+                        return 0
+                    raise RuntimeError("shared runtime cannot map graph capture scratch blocks")
+                scratch = pages
+            return rows
+
         drafters = self.drafters
         self.graph_runner = GraphRunner(
             stream=self.stream,
@@ -393,20 +438,29 @@ class Engine:
             cuda_graph_max_bs=config.cuda_graph_max_bs,
             max_running_req=config.max_running_req,
             free_memory=free_memory,
-            max_seq_len=_page_table_width(self.max_seq_len, config.page_size),
+            max_seq_len=self.page_table.shape[1],
             vocab_size=config.model_config.vocab_size,
             dummy_req=self.dummy_req,
             moe_offload_cache=self.moe_offload_cache,
-            speculative_config=config if config.speculative_graphs else None,
+            speculative_config=config if config.speculative_graphs and graph_bs_limit else None,
             graph_bs_limit=graph_bs_limit,
+            measure_free=lambda: self._sync_get_memory()[0],
+            speculative_max_bs=self._speculative_max_bs,
+            reserve_speculative=reserve_speculative,
+            states=self.elastic_ffn,
             mrope=getattr(config.model_config.rotary_config, "mrope_section", None) is not None,
         )
         for drafter in drafters:
             drafter.capture_graphs(self.graph_runner)
         if self.graph_runner.speculative is not None:
+            # A rebuild keeps this limit: memory of destroyed graphs would hide the new ones' cost.
+            self._speculative_max_bs = self.graph_runner.speculative.batch_sizes[-1]
             from .speculative_commit import SpeculativeCommitGraphs
             self.speculative_commit = SpeculativeCommitGraphs(self, self.graph_runner)
-        self._map_capture_scratch(config, False)
+        if self.elastic_ffn is not None:  # captured with every layer away
+            self.graph_runner.select_paths(self.elastic_ffn.skips(len(self.elastic_ffn.layers)))
+        if scratch is not None:
+            self.page_units.release(scratch)
         self._sync_get_memory()
         # What stays reserved after empty_cache is the graphs' private pools: their freed
         # blocks serve only replays, never an eager prefill.
@@ -421,7 +475,7 @@ class Engine:
         if self._select_fp8_gemv(self.graph_runner.graph_bs_list):
             # The capture ran the default kernels; replay the picked ones.
             self._destroy_graphs()
-            self._capture_graphs(config, free_memory, graph_bs, graph_bs_limit)
+            self._capture_graphs(config, free_memory, graph_bs, self.graph_runner.graph_bs_limit)
 
     def _prepare_fp8_gemv(self) -> None:
         """Restore compatible choices before capture. Without decode graphs, pick missing
@@ -492,9 +546,10 @@ class Engine:
 
     def _unpriced_graph_bytes(self, config) -> int:
         """Measured graph bytes beyond what this startup path already set aside."""
-        priced = _graph_rows(config, config.max_running_req) * (
-            4 * config.model_config.vocab_size + 4 * self.page_table.shape[1])
-        if not config.moe_cache_auto and not config.speculative_graphs:
+        priced = graph_rows(config, self.tables.dummy) * graph_row_bytes(config, self.page_table.shape[1])
+        # Without an expert cache, speculative graphs also live in the headroom at startup: charging
+        # them to the runtime would refuse a rebuild of the size that is already serving.
+        if not config.moe_cache_auto and not (config.speculative_graphs and self.moe_offload_cache is not None):
             priced += self._baseline_free - int(config.memory_ratio * self._baseline_free)
         return max(self._graph_device_bytes - priced, 0)
 
@@ -542,10 +597,9 @@ class Engine:
             handles = cache.reserve_prefill(arena) if fits.item() else []
             if not handles:  # no slot addresses or blocks for it: the tile's peak stays outside
                 blocks.release_free(count - plain)
-        limits = self._runtime_limits(
-            config, self._request_budget(blocks.total_bytes),
-            self._shared_cache_room - blocks.total_bytes, self.runtime_limits,
-            cache_size=cache.cache_size, address_budget=blocks.capacity_bytes)
+        limits = self._capacity(config, cache_size=cache.cache_size).limits(
+            self._tp_min(self._request_budget(blocks.total_bytes)), self._shared_cache_room - blocks.total_bytes,
+            prior=self.runtime_limits, addresses=blocks.capacity_bytes)
         if handles:
             from bigrabbit.kernel.prefill_arena import PrefillArena
 
@@ -554,9 +608,14 @@ class Engine:
             reserved = cache.prefill_status()["prefill_reserved_slots"]
             lent = (f"; {reserved} more owned lend {mem_GB(self.prefill_arena.size)} to prefill "
                     "activations while it runs")
+            if config.batching_policy == "wave" and not self.layered_execution_adapter.can_store_state:
+                lent += (". Wave prefill cannot store tile states contiguously. "
+                         "Multi-tile waves may retain extra activation memory.")
         limits["prefill_tile_tokens"] = config.max_extend_tokens
         if self.image_prefill_limit:
             limits["image_block_capacity"] = self.image_prefill_limit
+        if self.image_limit is not None:
+            limits["image_token_limit"] = self.image_limit[0]
         self.runtime_limits = blocks.limits = limits
         object.__setattr__(config, "runtime_cache_gib", blocks.total_bytes / (1 << 30))
         object.__setattr__(config, "max_seq_len_override", limits["context_tokens"])
@@ -626,13 +685,27 @@ class Engine:
         self.dflash_model = self.dflash = None
         if config.speculative_draft_model_path is None:
             return
+        if self.execution_requested["speculative_method"] is not None:
+            self._load_dflash_weights(config)
+            return
+        try:
+            self._load_dflash_weights(config)
+            self._check_draft_room(config)
+        except (ValueError, torch.cuda.OutOfMemoryError) as exc:
+            self.dflash_layout = self.dflash_model = None
+            object.__setattr__(config, "enable_gdn_replayssm", self.execution_requested["enable_gdn_replayssm"])
+            disable_dflash(config, self.execution_fallbacks, str(exc))
+        else:
+            logger.info_rank0(f"DFlash2 enabled with {config.speculative_draft_model_path}")
+
+    def _load_dflash_weights(self, config: EngineConfig) -> None:
         from bigrabbit.speculative.dflash_cache import DFlashLayout
         from bigrabbit.speculative.dflash_model import DFlashModel, read_dflash_config
 
         draft = read_dflash_config(config.speculative_draft_model_path)
         target = config.model_config
         if (draft.hidden_size != target.hidden_size or draft.vocab_size != target.vocab_size
-                or draft.num_target_layers != target.num_layers):
+                or draft.num_target_layers not in (None, target.num_layers)):
             raise ValueError("DFlash checkpoint dimensions do not match the target model")
         if not getattr(self.model, "supports_draft_features", False):
             raise ValueError("Target model does not expose DFlash context features")
@@ -642,46 +715,112 @@ class Engine:
                 or any(not 0 <= layer < target.num_layers for layer in draft.target_layer_ids)
                 or not 0 <= draft.mask_token_id < target.vocab_size):
             raise ValueError("DFlash context layer or mask token is outside the target model")
+        self.dflash_layout = DFlashLayout(config, draft)
         self.dflash_model = DFlashModel(
             config.speculative_draft_model_path, dtype=self.dtype, device=self.device,
             dense_quant=config.dflash_dense_quant,
         )
-        self.dflash_layout = DFlashLayout(config, draft)
+
+    def _check_draft_room(self, config: EngineConfig) -> None:
+        """Before loading target weights, make sure a single request still fits with the drafter."""
+        from bigrabbit.kvcache.runtime_pool import granularity
+
+        room = self._startup_room(config)
+        if config.dense_split != (0, 0):
+            ffn = self.model.feed_forwards(config.model_config)
+            groups = ffn.groups - 1 if config.dense_split is None else sum(config.dense_split)
+            room += ffn.freed(groups, granularity(self.device))
+        if config.dense_split is None and config.runtime_cache_gib is AUTO_RUNTIME:
+            # Automatic sizing may shorten the context to 1K before asking for more space.
+            minimum = config.max_seq_len_override or min(1024, config.max_seq_len)
+            need = self._start_need(config, 1, whole=False, context=minimum) + _SPLIT_PADDING_BYTES
+        else:
+            need = self._startup_history(config, 1)
+        if need > room:
+            raise ValueError("insufficient GPU memory for the drafter and one target request")
+
+    def _resolve_host_budget(self, config: EngineConfig) -> None:
+        # Resolve after loading host banks, before charging transfers or probing capacity.
+        if config.kv_placement not in HOST_PLACEMENTS or config.prefix_cache_host_gib is not None:
+            return
+        from bigrabbit.kvcache.prefix_store import host_budget_bytes
+
+        host_bytes = host_budget_bytes(config, self.tp_cpu_group if config.tp_info.size > 1 else None)
+        placement = resolve_kv_placement(self._pool_cls, self.execution_requested["kv_placement"],
+                                         config.kv_soft_limit, host_enabled=host_bytes > 0)
+        object.__setattr__(config, "prefix_cache_host_gib", host_bytes / (1 << 30))
+        object.__setattr__(config, "kv_placement", placement)
+
+    def _tp_min(self, value: int) -> int:
+        if self.config.tp_info.size == 1:
+            return value
+        limit = torch.tensor([value], dtype=torch.int64)
+        torch.distributed.all_reduce(limit, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
+        return int(limit.item())
+
+    def _capacity(self, config, *, cache_size=None, context=None):
+        from bigrabbit.kvcache.runtime_pool import granularity
+
+        local = partial(self._expert_workspace_bytes, config, cache_size=cache_size)
+        if config.tp_info.size > 1 and getattr(self, "expert_method", None) is not None:
+            # Uneven expert shards need different workspace. Agree once per cache size,
+            # before any search can take a different number of steps on another rank.
+            size = config.moe_cache_size if cache_size is None else cache_size
+            if getattr(self, "_tp_workspace_size", None) != size:
+                costs = torch.tensor([local(n) for n in range(1, _COUNT_BOUND + 1)], dtype=torch.int64)
+                torch.distributed.all_reduce(costs, op=torch.distributed.ReduceOp.MAX, group=self.tp_cpu_group)
+                self._tp_workspace_size, self._tp_workspace = size, costs.tolist()
+            prices = self._tp_workspace
+
+            def workspace(n):
+                return prices[n - 1]
+        else:
+            workspace = local
+        return RuntimeCapacity(config, self._pool_cls, self.dflash_layout, granularity(self.device),
+                               self.tables, self._peak_sampling_bytes, workspace, context)
+
+    def _set_runtime_plan(self, config, budget, limits, default):
+        count = limits["max_running_requests"]
+        limits.update(requested_running_requests=config.max_running_req, default_running_requests=default,
+                      requested_context_tokens=self.requested_context_tokens,
+                      model_context_tokens=self.model_context_tokens)
+        self.runtime_limits = limits
+        self._runtime_auto = config.runtime_cache_gib is AUTO_RUNTIME
+        object.__setattr__(config, "runtime_cache_gib", budget / (1 << 30))
+        object.__setattr__(config, "max_seq_len_override", limits["context_tokens"])
+        object.__setattr__(config, "max_running_req", count)
+        if config.cuda_graph_bs is None:
+            object.__setattr__(config, "cuda_graph_max_bs", graph_rows(config, count))
+        for attr, value in self._pool_cls.config_overrides(config).items():
+            object.__setattr__(config, attr, value)
 
     def _resolve_runtime(self, config: EngineConfig, expert_bytes: int,
                          available: int | None = None) -> None:
         """Size request storage alongside explicit expert banks or resident model weights."""
-        from bigrabbit.engine.cache_budget import net_cache_budget_bytes
-
-        net = net_cache_budget_bytes(config.memory_ratio, self._baseline_free, self._weights_bytes,
-                                     transfer_device_bytes(config) + self.expert_shared_bytes)
-        execution = net - expert_bytes
-        if config.runtime_cache_gib is AUTO_RUNTIME:
-            if available is not None:
-                execution = min(execution, available)
-            limits = self._size_runtime(
-                config, execution if available is None else available,
-                fill=available is not None, execution=execution)
+        plan = self._capacity(config)
+        room = self._tp_min(self._runtime_available(config, expert_bytes))
+        if config.runtime_cache_gib is not AUTO_RUNTIME:
+            budget = int(config.runtime_cache_gib * (1 << 30))
+            limits = plan.limits(budget, room - budget, requested=config.max_running_req)
+        elif self._runtime_grows:
+            # Only addresses span the full budget. Map the minimum until actual peaks are known.
+            count = self._fit_start(config, available)
+            plan = self._capacity(config)
+            budget = available // plan.g * plan.g
+            room = budget + plan.execution(count, budget)
+            limits = plan.limits(budget, room - budget, requested=count)
         else:
-            budget = int(config.runtime_cache_gib * (1 << 30))
-            limits = self._runtime_limits(config, budget, execution - budget, {})
-        default = limits["max_running_requests"]
-        if config.max_running_req is None and config.wide_admission:
-            budget = int(config.runtime_cache_gib * (1 << 30))
-            limits = self._runtime_limits(config, budget, execution - budget, dict(
-                requested_running_requests=_wide_rows(limits)))
-        limits["default_running_requests"] = default
-        budget = int(config.runtime_cache_gib * (1 << 30))
-        self.runtime_limits = limits
-        self._runtime_execution = execution - budget  # a smaller runtime is re-derived on this
-        object.__setattr__(config, "max_seq_len_override", limits["context_tokens"])
-        object.__setattr__(config, "max_running_req", limits["max_running_requests"])
-        if config.cuda_graph_bs is None:
-            # Short requests can fill every runtime row; 8K capacity is not a batch cap.
-            object.__setattr__(config, "cuda_graph_max_bs",
-                               _graph_rows(config, limits["max_running_requests"]))
-        for attr, value in self._pool_cls.config_overrides(config).items():
-            object.__setattr__(config, attr, value)
+            if available is not None:
+                room = min(room, available)
+            budget, limits = plan.automatic(room, limit=config.max_running_req or MAX_AUTO_RUNNING,
+                                            fill=available is not None)
+        if config.runtime_cache_gib is AUTO_RUNTIME:
+            rows = limits["max_running_requests"]
+            # Don't let speculative graphs use space promised to a full history.
+            floor = plan.minimum(rows) if self._runtime_grows else limits["context_floor_bytes"]
+            self._shared_cache_initial = min(budget, max(floor, plan.capture_bytes(rows)))
+        self._runtime_execution = room - budget
+        self._set_runtime_plan(config, budget, limits, limits["max_running_requests"])
 
     def _arena_headroom(self, config) -> int:
         """With a prefill arena the activation headroom (1 - memory_ratio of the baseline) can
@@ -690,57 +829,30 @@ class Engine:
         return self._baseline_free - int(config.memory_ratio * self._baseline_free)
 
     def _plan_shared_cache(self, config, capacity: int, minimum: int) -> None:
-        """Fix execution shapes first; reserve addresses for the pool measured after capture."""
-        from bigrabbit.engine.cache_budget import net_cache_budget_bytes
-        from bigrabbit.kvcache.runtime_pool import granularity
-
-        asked, requested = config.runtime_cache_gib, config.max_running_req
-        room = net_cache_budget_bytes(config.memory_ratio, self._baseline_free, self._weights_bytes,
-                                      transfer_device_bytes(config) + self.expert_shared_bytes)
+        """Protect the expert floor. Idle blocks are lent back after probing execution."""
+        plan = self._capacity(config, cache_size=capacity)
+        room = self._tp_min(self._runtime_available(config, 0))
+        minimum = -self._tp_min(-minimum)
+        requested = config.max_running_req
         if requested is None:
-            # Preserve the bounded default admission plan, not all rows a large cache could hold.
-            prior = self._size_runtime(config, room - minimum, fill=False,
-                                       execution=room - minimum, cache_size=capacity)
-            running = prior["max_running_requests"]
+            budget = plan.compact(room - minimum)
+            default = plan.limits(budget, room - minimum - budget)["max_running_requests"]
         else:
-            running = requested
-        room += self._arena_headroom(config)  # after the default concurrency: it stays as planned
-        self._runtime_auto = asked is AUTO_RUNTIME
-        ceiling = room if self._runtime_auto else int(asked * (1 << 30))
-        if ceiling <= minimum:
-            raise ValueError(f"common cache {mem_GB(ceiling)} cannot hold its "
-                             f"{mem_GB(minimum)} expert execution minimum and request state")
-        prior = dict(requested_running_requests=running)
-        limits = self._runtime_limits(config, ceiling - minimum, room, prior,
-                                      cache_size=capacity, address_budget=ceiling)
-        if requested is None and config.wide_admission:
-            prior = dict(requested_running_requests=_wide_rows(limits))
-            limits = self._runtime_limits(config, ceiling - minimum, room, prior,
-                                          cache_size=capacity, address_budget=ceiling)
-        g = granularity(self.device)
-        # Addresses reach the headroom; what is mapped stays within memory_ratio's share.
-        self._fill_limit = min(ceiling, room - limits["execution_bytes"] - self._arena_headroom(config))
-        ceiling = min(ceiling, room - limits["execution_bytes"]) // g * g
-        limits = self._runtime_limits(config, ceiling - minimum, room - ceiling, prior,
-                                      cache_size=capacity, address_budget=ceiling)
-        limits.update(requested_running_requests=requested, default_running_requests=running)
-        self.runtime_limits = limits
+            default = requested
+        headroom = self._arena_headroom(config)
+        room += headroom
+        ceiling = None if config.runtime_cache_gib is AUTO_RUNTIME else int(config.runtime_cache_gib * (1 << 30))
+        budget, limits = plan.automatic(room, limit=default, reserved=minimum, ceiling=ceiling)
+        if requested is None and config.wide_admission and (wide := _wide_rows(limits)) > default:
+            budget, limits = plan.automatic(room, limit=wide, reserved=minimum, ceiling=ceiling)
+        # The address range includes blocks borrowed from the activation arena.
+        self._fill_limit = min(budget + minimum, room - limits["execution_bytes"] - headroom)
         self._shared_cache_room = room
-        self._runtime_execution = room - ceiling
-        layout = self._runtime_layout(config)
-        window = (self.dflash_layout.request_window() if self.dflash_layout is not None
-                  and self.dflash_layout.window_layers else self._pool_cls.runtime_request_window(config))
-        count = limits["max_running_requests"]
-        width = _page_table_width(limits["context_tokens"], config.page_size)
-        reserved = _request_blocks(layout, window, count, count) + table_blocks(count, count, width, g)
-        self._shared_cache_initial = minimum + reserved * g
-        object.__setattr__(config, "runtime_cache_gib", ceiling / (1 << 30))
-        object.__setattr__(config, "max_running_req", count)
-        object.__setattr__(config, "max_seq_len_override", limits["context_tokens"])
-        if config.cuda_graph_bs is None:
-            object.__setattr__(config, "cuda_graph_max_bs", _graph_rows(config, count))
-        for attr, value in self._pool_cls.config_overrides(config).items():
-            object.__setattr__(config, attr, value)
+        self._runtime_execution = room - budget - minimum
+        rows = limits["max_running_requests"]
+        initial = max(plan.requests(rows), plan.capture_bytes(rows))
+        self._shared_cache_initial = minimum + min(budget, initial)
+        self._set_runtime_plan(config, budget + minimum, limits, default)
 
     def _init_runtime(self, config: EngineConfig, available: int) -> None:
         """--runtime-cache-gib: one set of physical blocks behind the target KV, GDN states and
@@ -748,253 +860,20 @@ class Engine:
         the whole runtime could fill; memory is mapped as units are allocated."""
         from bigrabbit.kvcache.runtime_pool import PhysicalBlocks
 
+        available = self._tp_min(available)
         if self.runtime_limits is None:
-            room = torch.tensor([available], dtype=torch.int64)
-            if config.runtime_cache_gib is AUTO_RUNTIME and config.tp_info.size > 1:
-                # One plan before deriving context, concurrency and graphs.
-                torch.distributed.all_reduce(room, op=torch.distributed.ReduceOp.MIN,
-                                             group=self.tp_cpu_group)
-            self._resolve_runtime(config, 0, available=int(room.item()))
+            self._resolve_runtime(config, 0, available=available)
         budget = int(config.runtime_cache_gib * (1 << 30))
-        fits = torch.tensor([int(budget <= available)], dtype=torch.int64)
-        if config.tp_info.size > 1:  # every rank must hold its R, or none starts
-            torch.distributed.all_reduce(fits, op=torch.distributed.ReduceOp.MIN,
-                                         group=self.tp_cpu_group)
-        if not fits.item():
+        if budget > available:
             raise ValueError(
                 f"--runtime-cache-gib {config.runtime_cache_gib} needs {mem_GB(budget)}; a GPU "
                 f"has only {mem_GB(available)} left after weights and experts")
         initial = getattr(self, "_shared_cache_initial", budget)
         self.runtime = PhysicalBlocks(initial, self.device, self.stream, capacity_bytes=budget)
         self.runtime.limits = self.runtime_limits
-        self.num_pages = self._runtime_pages(config, self.runtime.capacity_bytes)
+        self.num_pages = self._capacity(config).address_pages(self.runtime.capacity_bytes)
         logger.info_rank0(f"Shared cache addresses {mem_GB(budget)} ({config.kv_placement} KV): "
                           f"{self.runtime_limits}")
-
-    def _runtime_layout(self, config: EngineConfig):
-        """The pools' runtime layouts, as each component describes its own."""
-        from bigrabbit.kvcache.linear_state_pool import record_banks, state_banks
-        from bigrabbit.kvcache.runtime_pool import RuntimeLayout, granularity
-
-        draft = self.dflash_layout
-        return RuntimeLayout(
-            granularity(self.device),
-            pages=self._pool_cls.runtime_banks(config) + (draft.page_banks() if draft else []),
-            windows=self._pool_cls.runtime_window_banks(config) + (draft.window_banks() if draft else []),
-            scratch=self._pool_cls.runtime_scratch_banks(config),
-            writable=self._pool_cls.runtime_write_banks(config),
-            states=state_banks(config), rows=record_banks(config))
-
-    def _size_runtime(self, config: EngineConfig, room: int, *, fill: bool,
-                      execution: int, cache_size: int | None = None) -> dict:
-        """Size automatic memory and concurrency without changing the configured context.
-        Offloaded experts keep the room beyond one request's configured history; without
-        them, fill the available room. History follows the pool's GPU or tiered placement."""
-        from bigrabbit.kvcache.runtime_pool import granularity
-
-        g = granularity(self.device)
-        target = config.max_seq_len_override or config.max_seq_len
-        prior = dict(requested_context_tokens=config.max_seq_len_override,
-                     model_context_tokens=target)
-
-        def limits(blocks: int, execution: int) -> dict | None:
-            try:
-                return self._runtime_limits(config, blocks * g, execution, prior,
-                                            cache_size=cache_size, measure_context=True,
-                                            resident=resident)
-            except ValueError:
-                return None
-
-        # Keep the GPU-resident admission plan when it fits; the host tier is a last resort.
-        for resident in (True, False):
-            blocks = max(room // g, 0)
-            if not fill:  # the fewest blocks holding the target context
-                low = 1
-                while low < blocks:
-                    mid = (low + blocks) // 2
-                    got = limits(mid, 1 << 62)
-                    low, blocks = ((low, mid) if got and got["context_tokens"] >= target
-                                   else (mid + 1, blocks))
-            while blocks > 1 and limits(blocks, execution - blocks * g) is None:
-                blocks = blocks * 9 // 10  # its execution buffers must fit beside it
-            got = limits(blocks, execution - blocks * g)
-            if (got and got["context_tokens"] >= target) or config.kv_placement not in HOST_PLACEMENTS:
-                break
-        if got is None:
-            raise ValueError(f"{mem_GB(room)} beside the weights and experts holds no shared "
-                             "runtime; free GPU memory or lower the requested context")
-        # Probes can measure a shorter supported length; the published plan must hold the target.
-        got = self._runtime_limits(config, blocks * g, execution - blocks * g, prior,
-                                   cache_size=cache_size)
-        object.__setattr__(config, "runtime_cache_gib", blocks * g / (1 << 30))
-        self._runtime_auto = True
-        logger.info_rank0(f"Shared runtime sized automatically: {mem_GB(blocks * g)}")
-        return got
-
-    def _runtime_pages(self, config: EngineConfig, budget: int) -> int:
-        """Logical pages cannot exceed the unique history the GPU and host can store."""
-        layout = self._runtime_layout(config)
-        index, payload = layout.unit_bytes("pages"), layout.unit_bytes("writable")
-        pages = budget // index
-        if payload:
-            host = int(config.prefix_cache_host_gib * (1 << 30))
-            pages = min(pages, (budget + host) // (index + payload))
-        return pages
-
-    def _runtime_limits(self, config: EngineConfig, budget: int, execution: int,
-                        prior: dict, *, cache_size: int | None = None,
-                        measure_context: bool = False, resident: bool = False,
-                        address_budget: int | None = None) -> dict:
-        """The longest request a runtime of ``budget`` bytes holds alone, and how many it holds
-        at their minimum (a page, a GDN state, index and record rows, a drafter window each): the
-        context and concurrency limits. Each request's drafter index lists and sampling
-        logits/probabilities (``execution_bytes``) must fit ``execution``. A context the user
-        fixed, or (``prior`` limits, on a rebuild) the running concurrency, must fit. Context
-        always stays configured; only sizing probes may measure a shorter supported length.
-        The pool's layout determines which history can live on the host."""
-        from bigrabbit.kvcache.prefix_policy import POLICIES
-        from bigrabbit.utils import div_ceil as up
-
-        if config.kv_placement in HOST_PLACEMENTS and config.prefix_cache_host_gib is None:
-            from bigrabbit.kvcache.prefix_store import host_budget_bytes
-
-            # The host banks are loaded now; use this same budget when the scheduler starts.
-            host_bytes = host_budget_bytes(config, self.tp_cpu_group if config.tp_info.size > 1 else None)
-            object.__setattr__(config, "prefix_cache_host_gib", host_bytes / (1 << 30))
-            if not host_bytes and self.execution_requested["kv_placement"] == "auto":
-                object.__setattr__(config, "kv_placement", "gpu")
-        layout = self._runtime_layout(config)
-        total = budget // layout.granularity
-        ps, steps, draft = config.page_size, config.speculative_num_steps or 0, self.dflash_layout
-        window = (draft.request_window() if draft is not None and draft.window_layers
-                  else self._pool_cls.runtime_request_window(config))  # units of one page
-
-        def largest(fits, high):
-            low = 0
-            while low < high:
-                mid = (low + high + 1) // 2
-                low, high = (mid, high) if fits(mid) else (low, mid - 1)
-            return low
-
-        # One request alone, at its minimum legal progress (an AR step; SD rounds shrink to
-        # what fits): its tokens and the next, the dummy page, the padding state and its own,
-        # the reused checkpoint still locked while its new checkpoints are reserved, its record
-        # row (rows are handed out from 0), the window sentinel and its window.
-        checkpoints = 0
-        if config.cache_type != "naive":
-            policy = POLICIES[getattr(config, "prefix_cache_policy", "baseline")]
-            checkpoints = 1 + policy.max_prefill_checkpoints
-        asked = prior.get("requested_context_tokens", config.max_seq_len_override)
-        model_max = prior.get("model_context_tokens", config.max_seq_len)
-        required = model_max if asked is None else asked
-        host_bytes = host_page_bytes = 0
-        if layout.unit_bytes("writable"):
-            # Pausing saves target/index, draft history/window and one recurrent snapshot.
-            host_bytes = int(config.prefix_cache_host_gib * (1 << 30))
-            host_page_bytes = self._pool_cls.page_bytes(config)
-            if draft is not None:
-                host_page_bytes += sum(banks * unit for banks, unit in draft.page_banks())
-
-        # A smaller admission ceiling after capture does not move the padding row.
-        width = _page_table_width(required, ps)
-        fixed_requests = self.tables.dummy if self.tables is not None else 1
-
-        def index_blocks(rows, capacity=0):
-            return table_blocks(rows, max(rows, capacity, fixed_requests), width, layout.granularity)
-
-        def context_blocks(length, capacity=1):
-            pages = up(length + 1, ps)
-            counts = dict(pages=pages + 1, windows=1 + min(pages, window),
-                          states=2 + checkpoints, rows=1, scratch=max(fixed_requests, capacity) + 1,
-                          writable=pages + 1)
-            tables = index_blocks(1, capacity)
-            host_need = (pages * host_page_bytes + min(pages, window) * layout.unit_bytes("windows")
-                         + layout.unit_bytes("states"))
-            if not resident and host_bytes > 0 and host_need <= host_bytes:
-                counts["writable"] = 0
-                return tables + layout.blocks(**counts) + layout.blocks_at("writable", (0, pages))
-            return tables + layout.blocks(**counts)
-
-        def alone(length):
-            return context_blocks(length) <= total
-
-        def check_context(context):
-            if context < 1 or (not measure_context and context < required):
-                suggestion = (f" or set --max-seq-len-override to at most {context}"
-                              if context else "")
-                raise ValueError(
-                    f"configured context is {required} tokens; {mem_GB(budget)} of runtime "
-                    f"with the configured KV placement and host budget holds one request of "
-                    f"{context} tokens. Increase cache memory{suggestion}")
-
-        context = largest(alone, required)
-        check_context(context)
-        # Sampling logits and probabilities (an SD round's verify rows). Request
-        # indices consume shared blocks, not a second set of execution buffers.
-        vocab = config.model_config.vocab_size
-        row_bytes = 2 * 4 * (steps + 1) * vocab
-        # A target's address table spans the pool ceiling even when some blocks belong to experts.
-        address_pages = self._runtime_pages(config, budget if address_budget is None else address_budget)
-        cache_metadata = self._pool_cls.runtime_metadata_bytes(config, address_pages)
-        draft_pages = self._runtime_pages(config, budget) if draft else 0
-        draft_execution = (lambda c: sum(draft.execution_bytes(
-            draft_pages, c, width).values())) if draft else lambda c: 0
-        # Each graph-captured batch row: fp32 logits and the attention backend's page-table row.
-        executing = lambda c: ((c + 1) * row_bytes
-                               + cache_metadata + draft_execution(c)
-                               + _graph_rows(config, c) * (4 * vocab + 4 * width)
-                               + self._expert_workspace_bytes(config, c, cache_size=cache_size))
-
-        def fits(count):
-            blocks = _request_blocks(layout, window, count, fixed_requests) + index_blocks(count)
-            return blocks <= total and executing(count) <= execution
-
-        resource = largest(fits, MAX_AUTO_RUNNING)
-        requested = prior.get("requested_running_requests", config.max_running_req)
-        effective = resource if requested is None else min(requested, resource)
-        # A lone request and a distant padding row can span more blocks than two
-        # adjacent rows. Their cost is not monotone in the padding row's position.
-        # Size probes can grow the pool instead of giving up concurrency.
-        if not measure_context:
-            while effective > 1 and context_blocks(context, effective) > total:
-                effective -= 1
-        if effective < 1 and not prior and executing(1) > execution:
-            # A larger runtime would leave even less of this memory.
-            raise ValueError(
-                f"{mem_GB(max(execution, 0))} of GPU memory beside the weights, the expert cache "
-                f"and the {mem_GB(budget)} runtime cannot hold one request's execution buffers "
-                f"({mem_GB(executing(1))}); free GPU memory, e.g. with a smaller --moe-cache-size")
-        if effective < prior.get("max_running_requests", 1):
-            raise ValueError(
-                f"{mem_GB(budget)} of runtime holds {resource} requests at their minimum; "
-                f"{prior.get('max_running_requests', 1)} are required"
-                + (" (the concurrency the server started with is kept; start it with a lower "
-                   "--max-running-requests to allow a smaller runtime)"
-                   if "max_running_requests" in prior else ""))
-        effective = prior.get("max_running_requests", effective)
-        # Scratch for every table row stays mapped even when only one request runs.
-        fixed_requests = max(fixed_requests, effective)
-        if measure_context:
-            context = largest(alone, context)
-            check_context(context)
-
-        def holds(length):  # requests of ``length`` tokens held at once, whole history on the GPU
-            pages = up(length + 1, ps)
-            return largest(lambda c: layout.blocks(
-                pages=c * pages + 1, windows=1 + c * min(pages, window),
-                states=c * (1 + checkpoints) + 1, rows=c, scratch=fixed_requests + 1,
-                writable=c * pages + 1) + index_blocks(c) <= total, MAX_AUTO_RUNNING)
-
-        # A context below 8K reports itself, so that wide admission (_wide_rows) can count it.
-        typical = ({str(n): holds(n) for n in (8192, 32768, 131072) if n <= context}
-                   or {str(context): holds(context)})
-        return dict(context_tokens=context, max_running_requests=effective,
-                    running_requests_at_context=typical,
-                    requested_running_requests=requested, resource_running_requests=resource,
-                    requested_context_tokens=asked, model_context_tokens=model_max,
-                    context_floor_bytes=context_blocks(context) * layout.granularity,
-                    execution_bytes=executing(effective),
-                    default_running_requests=prior.get("default_running_requests", effective))
 
     def _bind_tables(self) -> None:
         self.tables.bind(self.runtime)
@@ -1013,36 +892,22 @@ class Engine:
         if residency is not None:
             residency.initialize_dummy()
 
-    def _map_capture_scratch(self, config: EngineConfig, mapped: bool) -> None:
-        """Only single-token pages use slots beyond the pinned dummy page in capture."""
-        from .speculative_graph import MAX_BATCH
-
-        steps = config.speculative_num_steps or 0
-        if self.page_units is None or not steps or not config.speculative_graphs or config.page_size > 1:
-            return
-        rows = min(_graph_rows(config, config.max_running_req), MAX_BATCH)
-        scratch = range(min(rows * (steps + 1), self.num_pages))
-        if mapped:
-            if not self.page_units.acquire(scratch):
-                raise RuntimeError("shared runtime cannot map graph capture scratch blocks")
-        else:
-            self.page_units.release(scratch)
-
     def _fit_runtime_rebuild(self, config: EngineConfig, gib: float, expert_bytes: int,
                              cache_size: int):
         """A new runtime total must fit beside the weights and target experts, and still hold
         the configured context and running requests; checked before anything is freed."""
         budget = int(gib * (1 << 30))
-        available = self._runtime_available(config, expert_bytes)
+        available = self._tp_min(self._runtime_available(config, expert_bytes))
         if budget <= 0:
             raise CacheRebuildRejected(f"runtime_cache_gib must be > 0, got {gib}")
         if budget > available:
             raise CacheRebuildRejected(
                 f"runtime_cache_gib {gib} needs {mem_GB(budget)}; {mem_GB(available)} is left "
                 "beside the weights and experts; old cache kept, still serving")
+        execution = available - budget + (self._arena_headroom(config) if self._runtime_grows else 0)
         try:
-            return budget, self._runtime_limits(config, budget, available - budget,
-                                                self.runtime_limits, cache_size=cache_size)
+            return budget, self._capacity(config, cache_size=cache_size).limits(
+                budget, execution, prior=self.runtime_limits)
         except ValueError as error:
             raise CacheRebuildRejected(f"{error}; old cache kept, still serving") from error
 
@@ -1060,56 +925,64 @@ class Engine:
         if _elastic_experts(config):
             return  # The common pool grows only after graph/private execution memory is measured.
         blocks = self.runtime
-        count = div_ceil(self._graph_slack_bytes, blocks.granularity)
-        if not count:
+        if self._runtime_grows:
+            # The first estimate preceded backend plan allocation. Physical growth
+            # is limited separately by the free memory measured after prefill.
+            self._runtime_execution = self._capacity(config).execution(config.max_running_req, blocks.capacity_bytes)
             return
         asked = blocks.total_bytes
-        size, per_expert = self._target_moe_and_expert_bytes(None)
-        if self._runtime_auto and self.moe_offload_cache is not None:
-            # A fixed expert cache can leave execution room beyond its buffers. Price the
-            # graphs there before taking blocks from the minimum one-context runtime.
-            execution = self._runtime_available(config, size * per_expert) - asked
-            try:
-                self._runtime_limits(config, asked, execution, self.runtime_limits,
-                                     cache_size=size)
-            except ValueError:
-                pass
-            else:
-                self._runtime_execution = execution
-                return
-        self._shrink_runtime(config, count, "stays in the CUDA graph pools, which only graph "
-                             "replays reuse")
-        blocks.graph_slack_bytes = asked - blocks.total_bytes
+        _, expert_bytes = self._target_moe_and_expert_bytes(None)
+        # _runtime_available already deducts graph memory outside the startup
+        # headroom. Only return blocks for a remaining execution deficit.
+        room = self._tp_min(self._runtime_available(config, expert_bytes))
+        plan = self._capacity(config)
+        rows = config.max_running_req
+        cost = plan.execution(rows, blocks.capacity_bytes)
+        # Keep room for the admitted rows during the prefill probe. Only the
+        # excess beyond that working set is available for extra history later.
+        target = plan.minimum(rows) if self._runtime_auto else asked
+        change = (min(target, room - cost) - asked) // blocks.granularity
+        change = max(change, -self._releasable_blocks())
+        self._runtime_execution = room - asked - change * blocks.granularity
+        self._resize_runtime(config, change, "stays in the CUDA graph pools" if change < 0 else "after capture")
+        blocks.graph_slack_bytes = max(0, asked - blocks.total_bytes)
 
     def _request_budget(self, budget: int) -> int:
         """Exclude the experts' non-reclaimable slots from the common budget."""
         return budget - self.moe_offload_cache.owned_bytes if _elastic_experts(self.config) else budget
 
-    def _shrink_runtime(self, config: EngineConfig, count: int, held: str) -> None:
-        """Give ``count`` free runtime blocks back to the device for what ``held`` names and
-        re-derive the runtime's limits. Never above the startup concurrency: the page table,
+    def _releasable_blocks(self):
+        blocks = self.runtime
+        spare = self._request_budget(blocks.total_bytes) - self.runtime_limits["context_floor_bytes"]
+        return self._tp_min(min(len(blocks.free), max(0, spare // blocks.granularity)))
+
+    def _resize_runtime(self, config: EngineConfig, change: int, why: str) -> None:
+        """Take ``change`` more blocks into the runtime, or give ``-change`` free ones back to the
+        device, and re-derive its limits. Never above the startup concurrency: the page table,
         the dummy row, scratch rows and graphs were all sized for it."""
         blocks, started = self.runtime, self.runtime_limits
         asked = blocks.total_bytes
-        budget = asked - count * blocks.granularity
+        budget = asked + change * blocks.granularity
         size, _ = self._target_moe_and_expert_bytes(None)
-        prior = {k: v for k, v in started.items() if k != "max_running_requests"}
-        prior["requested_running_requests"] = started["max_running_requests"]
         try:
-            limits = self._runtime_limits(config, self._request_budget(budget), self._runtime_execution, prior,
-                                          cache_size=size or None, address_budget=blocks.capacity_bytes)
+            limits = self._capacity(config, cache_size=size or None).limits(
+                self._tp_min(self._request_budget(budget)), self._runtime_execution,
+                requested=started["max_running_requests"], addresses=blocks.capacity_bytes)
         except ValueError as error:
             raise ValueError(f"{error}: of the {mem_GB(asked)} asked, "
-                             f"{mem_GB(asked - budget)} {held}") from error
-        limits["requested_running_requests"] = started["requested_running_requests"]
-        blocks.release_free(count)
+                             f"{mem_GB(asked - budget)} {why}") from error
+        limits = {**started, **limits}
+        if change > 0:
+            blocks.grow(change)
+        else:
+            blocks.release_free(-change)
         blocks.limits = self.runtime_limits = limits
         object.__setattr__(config, "runtime_cache_gib", budget / (1 << 30))  # what rebuilds check
         object.__setattr__(config, "max_running_req", limits["max_running_requests"])
         object.__setattr__(config, "max_seq_len_override", limits["context_tokens"])
         self.max_seq_len = min(self.max_seq_len, limits["context_tokens"])
-        logger.info_rank0(f"Shared runtime holds {mem_GB(budget)} of the {mem_GB(asked)} asked: "
-                          f"{mem_GB(asked - budget)} {held}: {limits}")
+        part = f" of the {mem_GB(asked)} asked: {mem_GB(asked - budget)}" if change < 0 else ""
+        logger.info_rank0(f"Shared runtime holds {mem_GB(budget)}{part} {why}: {limits}")
 
     def _replace_runtime(self, config: EngineConfig, budget: int, limits: dict) -> None:
         """Swap the physical blocks under idle pools, which re-create their views on them."""
@@ -1119,16 +992,18 @@ class Engine:
         self.runtime.limits = self.runtime_limits = limits
         object.__setattr__(config, "runtime_cache_gib", budget / (1 << 30))
         object.__setattr__(config, "max_seq_len_override", limits["context_tokens"])
-        self.num_pages = self._runtime_pages(config, self.runtime.total_bytes)
+        self.num_pages = self._capacity(config).address_pages(self.runtime.total_bytes)
         if self.kv_cache.needs_rebind_on_rebuild:
             self.model.mark_for_rebind()
         self.kv_cache.rebuild(self.num_pages + 1, runtime=self.runtime)
         if self.linear_state_pool is not None:
             self.linear_state_pool.rebuild(self._runtime_state_slots(config), runtime=self.runtime)
+        if self.elastic_ffn is not None:
+            self.elastic_ffn.bind(self.runtime)
 
     def _runtime_state_slots(self, config: EngineConfig) -> int:
         """State slots the runtime could hold, plus the padding sink."""
-        return self.runtime.capacity_bytes // self._runtime_layout(config).unit_bytes("states") + 1
+        return self.runtime.capacity_bytes // self._capacity(config).layout.unit_bytes("states") + 1
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
         if config.tp_info.size == 1 or config.use_pynccl:
@@ -1156,26 +1031,178 @@ class Engine:
         return tp_cpu_group
 
     def _load_weight_state_dict(self, config: EngineConfig) -> Dict[str, torch.Tensor]:
+        if config.dense_split != (0, 0):
+            self._split_feed_forwards(config)
         model_state = self.model.state_dict()
         if config.use_dummy_weight:
             return _make_dummy_weight_state_dict(
                 model_state, device=self.device, host_weights=self._host_weight_names)
+        if config.stream_layers:
+            from bigrabbit.runtime.dense import build_dense_stream
+            from bigrabbit.runtime.shards import ShardReader
+
+            build = partial(build_dense_stream, backend=config.stream_backend, device=self.device,
+                            open_reader=partial(ShardReader, config.model_path, torch.device("cpu")))
+            self.dense_stream = self.model.setup_dense_stream(config.stream_layers, build)
         # _materialize casts each loaded tensor to its model-param dtype (model_state), so
         # models declaring per-tensor dtypes (e.g. DSV4's mixed fp8/fp32/bf16) are preserved;
         # offload models exclude experts (served from the offload cache, not dense weights).
+        # Streamed layers are staged in host memory, so the reader stays on the CPU.
+        stream = self.dense_stream or self.split_ffn
         return _materialize_loaded_weight_state_dict(
             model_state,
             load_weight(
                 config.model_path,
-                self.device,
+                self.device if stream is None else torch.device("cpu"),
                 include_moe_experts=not is_offload_moe_backend(config.moe_backend)
                 and not has_expert_weight_override(config.model_config.expert_quant),
                 dense_precision=config.model_config.dense_precision,
                 model_config=config.model_config,
+                skip_names=self.dense_stream.checkpoint_keys if self.dense_stream is not None else frozenset(),
             ),
             device=self.device,
             host_weights=self._host_weight_names,
+            stream=stream,
         )
+
+    def _split_feed_forwards(self, config: EngineConfig) -> None:
+        """Give the last channels of every feed-forward to host memory, before any weight loads:
+        as many as --dense-split asks, or as few as the start needs. The latter come back while
+        the runtime pool has room for them."""
+        from bigrabbit.kvcache.runtime_pool import granularity
+        from bigrabbit.models.gguf.types import bench_key
+        from bigrabbit.moe.benchbw import dense_speeds
+        from bigrabbit.moe.cpu_executor import bind_cpus
+        from bigrabbit.runtime.dense_ffn import ElasticFeedForwards, SplitFeedForwards
+        from bigrabbit.runtime.dense_split import DenseSplit, copy_rows, plan_split
+
+        ffn = self.model.feed_forwards(config.model_config)
+        freed = partial(ffn.freed, block=granularity(self.device))
+        short = (self._startup_history(config, config.max_running_req) - self._startup_room(config)
+                 if config.dense_split is None else 0)
+        if config.dense_split is None and short <= 0:
+            return
+        if config.dense_split is None and config.runtime_cache_gib is AUTO_RUNTIME:
+            self._runtime_grows = True
+            # Prompts in longer pieces were no faster, and the pieces' memory is the runtime's.
+            self._asked_extend = min(config.max_extend_tokens, 4096)
+            images = get_mm_processor(config.model_path, config.text_model_only, config.mmproj)
+            self._asked_image = images.max_image_tokens if images is not None else 0
+            room, most = self._startup_room(config) - _SPLIT_PADDING_BYTES, freed(ffn.groups - 1)
+            rows = self._fit_start(config, room + most, sizing_split=True)
+            if config.speculative_graphs:
+                self._draft_graph_limit = self._fit_draft_graphs(config, rows, room, ffn)
+            short = self._start_need(config, rows) - room
+            if short > most >= self._start_need(config, 1, whole=False) - room:
+                short = most  # with every weight away, prompts and images in smaller pieces
+            short = max(short, 1)
+        speeds = dense_speeds(bench_key(ffn.types), self.device.index, self.cpu_pool)
+        if config.dense_split is None:
+            split = plan_split(short, freed, ffn.groups - 1, speeds)
+            why = f"the GPU is {mem_GB(short)} short"
+        else:
+            split = DenseSplit(*config.dense_split, copy_rows(*config.dense_split, speeds))
+            why = "--dense-split"
+        bind_cpus(self.cpu_pool["cpus"])  # as for the host expert banks: pages on the GPU's node
+        if config.dense_split is None:
+            self.split_ffn = self.elastic_ffn = ElasticFeedForwards(self.model, ffn, split, self.device, self.stream)
+        else:
+            self.split_ffn = SplitFeedForwards(self.model, ffn, split, self.device)
+        self._split_status = dict(copy=split.copy, cpu=split.cpu, copy_rows=split.copy_rows, groups=ffn.groups,
+                                  model_context_tokens=self.model_context_tokens,
+                                  short_bytes=short, host_bytes=self.split_ffn.stream.host_bytes,
+                                  device_bytes=self.split_ffn.stream.device_bytes, speeds=speeds)
+        logger.info(f"Dense split {split.copy}+{split.cpu} ({why}): of the {ffn.groups} groups of every "
+                    f"feed-forward {split.copy} are copied to the GPU in each step and {split.cpu} computed by "
+                    f"the CPU; steps of {split.copy_rows} or more tokens copy all. Measured speeds: {speeds}")
+
+    def _fit_start(self, config: EngineConfig, room: int, *, sizing_split=False) -> int:
+        """Size the split for short requests, then admit what fits after loading."""
+        # The padding row can straddle fewer blocks at a larger count or context.
+        # Neither total cost is monotone. Only shorten an automatic context.
+        if self.context_chosen or config.max_seq_len_override is None:
+            context = config.max_seq_len
+            while context > 1024 and self._start_need(config, context=context) > room:
+                context = (context - 1) // 1024 * 1024
+            if context < config.max_seq_len:
+                self.context_chosen = True
+                object.__setattr__(config, "max_seq_len_override", context)
+        most = min(config.running_bound, _COUNT_BOUND)
+        if sizing_split and config.max_running_req is None:
+            most = self._capacity(config).short_rows()
+        return next((n for n in range(most, 1, -1) if self._start_need(config, n) <= room), 1)
+
+    def _fit_draft_graphs(self, config: EngineConfig, rows: int, room: int, ffn) -> int:
+        """Fit graphs beside the admitted rows, keeping weights on the GPU at idle when possible.
+        Larger batches still draft and verify eagerly."""
+        from bigrabbit.kvcache.runtime_pool import granularity
+
+        limit, block = draft_graph_rows(config, rows), granularity(self.device)
+
+        def need(size: int) -> int:
+            return self._start_need(config, rows, draft_graphs=size) - room
+
+        def missing(size: int) -> int:
+            short = need(size)
+            away = next((n for n in range(1, ffn.groups) if ffn.freed(n, block) >= short), ffn.groups - 1)
+            return (self._start_need(config, rows, idle=True, draft_graphs=size) - room
+                    + ffn.returning(away, block) - ffn.freed(away, block))
+
+        fitting = bisect_right(range(1, limit + 1), ffn.freed(ffn.groups - 1, block), key=need)
+        # Real starts took 230 to 530 MiB less than the estimate, the most with 64 requests: what lacks
+        # less than 300 stays as it is.
+        if fitting and missing(fitting) > 300 << 20:
+            fitting = bisect_right(range(1, fitting + 1), 0, key=missing) or fitting
+        return fitting
+
+    def _start_need(self, config: EngineConfig, rows: int | None = None, whole: bool = True,
+                    idle: bool = False, draft_graphs: int | None = None, context: int | None = None) -> int:
+        """What a start with this context and ``rows`` requests at once, by default the short batch, takes
+        of --memory-ratio's share: the smallest runtime (``idle``: for one request of a prompt piece),
+        and what does not fit outside the share of the request buffers, the graphs, the larger of the
+        longest prompt piece and image (not ``whole``: the shortest piece) and the reserve."""
+        model, context = config.model_config, context or config.max_seq_len
+        plan = self._capacity(config, context=context)
+        rows = rows or plan.short_rows()
+        runtime = plan.minimum(rows)
+        execution = plan.execution(rows, runtime)
+        if idle:
+            runtime = self._capacity(config, context=min(self._asked_extend, context)).minimum(1)
+        ffn, tile = self.model.feed_forwards(model), min(self._asked_extend if whole else 1, context)
+        prefill = ffn.prefill_bytes(tile)
+        if config.kv_dtype == "int8":
+            from bigrabbit.attention.triton import int8_prefill_bytes
+
+            prefill = max(prefill, int8_prefill_bytes(model, tile, context))
+        if self.dflash_model is not None:  # the outputs of the target's layers that the drafter reads
+            prefill += self.dtype.itemsize * model.hidden_size * len(self.dflash_model.target_layer_ids) * tile
+        if whole and self._asked_image:
+            prefill = max(prefill, self.model.encode_bytes(min(self._asked_image, context)))
+        if draft_graphs is None:
+            draft_graphs = self._draft_graph_limit or 0
+        graphs = graph_bytes(config, rows, ffn.graph_mib, draft_graphs)
+        beside = execution + graphs + 4 * model.vocab_size * rows + prefill + _RUNTIME_RESERVE_BYTES
+        return runtime + max(0, beside - self._arena_headroom(config))
+
+    def _startup_room(self, config: EngineConfig) -> int:
+        """What every weight on the GPU would leave of --memory-ratio's share. The meta model
+        declares its weights at their loaded size."""
+        weights = sum(t.nbytes for name, t in self.model.state_dict().items()
+                      if name not in self._host_weight_names)
+        room = _startup_kv_budget(config.memory_ratio, self._baseline_free, self._sync_get_memory()[0])
+        return room - weights - transfer_device_bytes(config)
+
+    def _startup_history(self, config: EngineConfig, count: int | None) -> int:
+        """Use the same minimum as admission before deciding whether weights must move."""
+        plan = self._capacity(config)
+        if config.runtime_cache_gib is AUTO_RUNTIME:
+            count = count or 1
+            budget = plan.minimum(count)
+        else:
+            budget = int(config.runtime_cache_gib * (1 << 30))
+            count = plan.limits(budget, math.inf, requested=count)["max_running_requests"]
+        # Graph-private allocations and split-weight padding are only known after loading.
+        return budget + plan.execution(count, budget) + ((48 + 2 * count) << 20)
 
     def _gather_expert_geometry(self) -> dict | None:
         """``geometry.experts`` for /v1/cache/status: the bound format and each TP rank's
@@ -1271,7 +1298,7 @@ class Engine:
         method = getattr(self, "expert_method", None)
         if method is None:
             return {}
-        rows = max(running, _graph_rows(config, running), 1) * ((config.speculative_num_steps or 0) + 1)
+        rows = config.verify_rows(max(running, graph_rows(config, running), 1))
         bank_rows = config.model_config.num_experts
         if is_offload_moe_backend(config.moe_backend):
             bank_rows = max(bank_rows, config.moe_cache_size if cache_size is None else cache_size)
@@ -1286,12 +1313,14 @@ class Engine:
         """Reserve the decode stream's expert scratch once the concurrency is settled."""
         from bigrabbit.layers import MoELayer
 
-        spec = self._expert_workspace_spec(config, config.max_running_req)
+        # Rebuilds recapture the original graph sizes even after lowering admission.
+        running = self.tables.dummy if self.tables is not None else config.max_running_req
+        spec = self._expert_workspace_spec(config, running)
         if not spec:
             return
         workspace = {name: torch.empty(shape, dtype=dtype, device=self.device)
                      for name, (shape, dtype) in spec.items()}
-        self.expert_workspace_bytes = self._expert_workspace_bytes(config, config.max_running_req)
+        self.expert_workspace_bytes = sum(t.nbytes for t in workspace.values())
         layers = (iter_offload_moe_layers(self.model) if self.moe_offload_cache is not None
                   else iter_moe_layers(self.model, MoELayer))
         for layer in layers:
@@ -1435,6 +1464,7 @@ class Engine:
                 expert_budget=self._expert_budget_estimate(config),
                 min_pool_slots=_pool_floor(config),
             )
+            self._resolve_host_budget(config)
             self._expert_cache_bytes = _expert_cache_price(config, banks)
             self._bind_experts(config, list(iter_offload_moe_layers(self.model)),
                                banks.quant_format, banks.format_state)
@@ -1450,8 +1480,8 @@ class Engine:
 
                 room = net_cache_budget_bytes(config.memory_ratio, self._baseline_free,
                                                self._weights_bytes, self.expert_shared_bytes)
-                size = min(capacity, max_pages(self._expert_cache_bytes,
-                                               room + self._arena_headroom(config)))
+                size = self._tp_min(min(capacity, max_pages(self._expert_cache_bytes,
+                                                           room + self._arena_headroom(config))))
                 minimum = len(set(banks.pool_of_layer or [0])) * _pool_floor(config)
                 if size < minimum:
                     raise ValueError(f"common cache holds {size} expert slots; "
@@ -1729,8 +1759,7 @@ class Engine:
         # Decode batches never exceed max_running_req, but CUDA-graph padding can
         # round a batch up to the largest captured size; cover both. Verification
         # runs every draft position of each row.
-        max_tokens = max(config.max_running_req, _graph_rows(config, config.max_running_req), 1)
-        max_tokens *= config.speculative_num_steps + 1
+        max_tokens = config.verify_rows(max(config.max_running_req, graph_rows(config, config.max_running_req), 1))
         executor = CpuMoeExecutor(
             cache,
             top_k=sample.top_k,
@@ -1758,12 +1787,12 @@ class Engine:
         return min_free_memory, max_free_memory
 
     def _target_moe_and_expert_bytes(self, moe_cache_size: int | None) -> tuple[int, int]:
-        """The target slot count and its bytes per slot, as the pools split that count."""
+        """The target slot count and its total bytes across all expert pools."""
         cache = self.moe_offload_cache
         target_moe = moe_cache_size if moe_cache_size is not None else (cache.cache_size if cache else 0)
         if cache is None or not target_moe:
             return target_moe, 0
-        return target_moe, div_ceil(cache.slots_bytes(target_moe), target_moe)
+        return target_moe, cache.slots_bytes(target_moe)
 
     @torch.inference_mode()
     def rebuild_runtime_cache(
@@ -1790,11 +1819,11 @@ class Engine:
                 self.moe_offload_cache.validate_rebuild(moe_cache_size)
             except ValueError as e:
                 raise CacheRebuildRejected(str(e)) from e
-        target_moe, per_expert_bytes = self._target_moe_and_expert_bytes(moe_cache_size)
+        target_moe, expert_bytes = self._target_moe_and_expert_bytes(moe_cache_size)
         gib = config.runtime_cache_gib if runtime_cache_gib is None else runtime_cache_gib
 
         def check_budget():
-            return self._fit_runtime_rebuild(config, gib, target_moe * per_expert_bytes, target_moe)
+            return self._fit_runtime_rebuild(config, gib, expert_bytes, target_moe)
 
         budget, limits = check_budget()
         torch.cuda.synchronize(self.device)
@@ -1839,7 +1868,7 @@ class Engine:
                 # Teardown already happened: the scheduler must restore the old geometry.
                 raise RuntimeError(str(error)) from error
             self.runtime.limits = self.runtime_limits = limits
-            self._fit_prefill_tile(config)
+            self._fit_prefill(config)
             self.expert_geometry = self._gather_expert_geometry()
         except Exception:
             # A larger failed plan must not price the previously serving geometry out of
@@ -1858,10 +1887,10 @@ class Engine:
                 if batch.draft_experts is not None or batch.is_speculative_verify:
                     self.graph_runner.eager_counts[
                         "verify" if batch.is_speculative_verify else "draft"] += 1
+                self.encode_images(batch)
                 with self.prefill_scope(batch) if batch.has_prefill else contextlib.nullcontext():
                     self.embed_images(batch)
                     logits = forward_model(self.model)
-                    batch.mm_embeds = None
         if self.cpu_moe_executor is not None:
             # One pinned read: surfaces a fired flag-handshake watchdog (dead coordinator
             # -> stale expert outputs) as a loud error instead of silent corruption.
@@ -1873,8 +1902,9 @@ class Engine:
         base, _ = self._wave_peak
         slope = self._segment_per_row
         if wave is None:
-            # Unlike a prompt probe, eager verification projects every candidate row.
-            retained = self.sampling_bytes(rows) if verify else 0
+            # Only the forward runs inside this arena. The drafter and rejection
+            # sampler use the execution space outside it.
+            retained = 4 * rows * self.config.model_config.vocab_size if verify else 0
         else:
             # Include the whole admitted wave, even when a loan extends it past wave_tokens.
             retained = (rows + wave.decode_rows) * self._prefill_retained_bytes(self.config)
@@ -1887,37 +1917,49 @@ class Engine:
         return _arena_need(math.ceil(base + rows * slope) + self._prefill_history_bytes + retained)
 
     @contextlib.contextmanager
-    def prefill_scope(self, batch: Batch | None):
-        """Run eager activations of a batch (None: a whole wave) on the prefill arena,
-        claiming the expert slots they need first; the claim stays until return_prefill."""
+    def prefill_scope(self, batch: Batch | None, scratch: int = 0):
+        """Run eager activations of a batch (None: a whole wave, or an image encoder's
+        ``scratch`` bytes) on the prefill arena, claiming the expert slots they need first;
+        the claim stays until return_prefill."""
         arena = self.prefill_arena
         if arena is None:
             yield
             return
-        need = arena.size
+        need = arena.live + _arena_need(scratch) if scratch else arena.size
         if batch is not None and not arena.borrowed:
             need = arena.live + self.prefill_bytes(batch.input_ids.numel(), verify=batch.is_speculative_verify)
+            if not batch.is_speculative_verify:
+                # The single-sequence probe includes one logits row. Each other request needs its own.
+                need += (batch.size - 1) * self.config.model_config.vocab_size * self.dtype.itemsize
         if need > arena.claimed:
             arena.claimed = self.moe_offload_cache.claim_prefill(need)
         with arena.route():
+            if scratch:  # Tensors cut from one segment reuse its holes; whole segments could not.
+                torch.empty(scratch, dtype=torch.uint8, device=self.device)
             yield
+        if scratch:
+            arena.trim()
 
     def can_recover_oom(self, exc: BaseException) -> bool:
         if self.config.tp_info.size > 1 or exc.__context__ is not None:
             return False  # peers may still be in a collective, or cleanup itself failed
         if isinstance(exc, torch.OutOfMemoryError):
             return True
-        # TVM FFI reports a rejected arena allocation as Python's MemoryError.
+        # TVM FFI can map both arena and CUDA allocator failures to Python's MemoryError.
+        if type(exc) is not MemoryError:
+            return False
         arena = self.prefill_arena
-        return type(exc) is MemoryError and arena is not None and arena.denied
+        return (arena is not None and arena.denied) or str(exc).startswith("CUDA out of memory.")
 
     def abort_forward(self) -> None:
-        """After device synchronization, drop partial features and finish submitted expert work."""
+        """After device synchronization, drop partial features and finish submitted CPU work."""
         if self.dflash is not None:
             self.dflash.context.clear_features()
-        if self.moe_offload_cache is not None:
-            with torch.cuda.stream(self.stream):
+        with torch.cuda.stream(self.stream):
+            if self.moe_offload_cache is not None:
                 self.moe_offload_cache.abort_forward()
+            elif self.cpu_moe_executor is not None:
+                self.cpu_moe_executor.drain()
 
     def return_prefill(self) -> None:
         """Give the claimed slots back to the experts once nothing allocated on them lives,
@@ -2026,17 +2068,22 @@ class Engine:
 
     def embed_images(self, batch: Batch) -> None:
         if batch.mm_slices:
-            from .image_batch import gather_image_embeddings
+            gather_image_embeddings(batch, self.device)
 
-            gather_image_embeddings(batch, self.model, self.device)
+    def encode_images(self, batch: Batch) -> None:
+        """Encode new images one at a time before anything of their prefill is allocated, so
+        the encoder's scratch and the prefill's activations take turns in the same memory."""
+        for req in batch.prefill_reqs:
+            for item, *_ in image_spans(req):
+                if item.embeddings is None:
+                    with self.prefill_scope(None, math.ceil(self._image_scratch * item.num_tokens)):
+                        encode_image(item, self.model, self.device)
 
     def begin_layer_group_prefill(self, batch: Batch):
         """Embed one eager decode, prefill, or mixed layer-group state."""
         self.embed_images(batch)
         with self.ctx.forward_batch(batch):
-            state = self.model.begin_layer_group_prefill(batch.input_ids)
-            batch.mm_embeds = None
-            return state
+            return self.model.begin_layer_group_prefill(batch.input_ids)
 
     def restore_linear_states(self, batch: Batch) -> None:
         """Restore request-owned recurrent state immediately before embedding."""
@@ -2096,12 +2143,15 @@ class Engine:
                 drafter=self.dflash.name if self.dflash is not None else config.speculative_drafter,
                 mtp_experts=config.mtp_experts if config.speculative_drafter == "mtp" else None,
                 speculative_num_steps=steps,
+                speculative_max_requests=config.speculative_max_requests if steps else None,
                 speculative_phase=(config.speculative_phase if layered else "outwave") if steps else None,
                 thinking_budget_ratio=(getattr(config, "thinking_budget_ratio", None)
-                                       if getattr(config, "reasoning_parser", None) else None),
+                                       if getattr(config, "reasoning_parser", None)
+                                       or getattr(config, "segmented", False) else None),
                 cuda_graph=dict(
                     batch_sizes=list(runner.graph_bs_list),
                     speculative=runner.speculative is not None,
+                    speculative_max_bs=runner.speculative.batch_sizes[-1] if runner.speculative else 0,
                 ),
             ),
             fallback_reasons=[dict(fallback) for fallback in self.execution_fallbacks],
@@ -2113,7 +2163,7 @@ class Engine:
         executor = self.cpu_moe_executor
         tables = (self.model.host_table_status() if hasattr(self.model, "host_table_status") else
                   dict(effective_backend=None, fallback_reason="model has no host tables", tables=[]))
-        return dict(
+        status = dict(
             host_tables=dict(rank=self.config.tp_info.rank,
                              requested_backend=self.config.host_table_backend,
                              **{"resident_value_bytes": 0, **tables}),
@@ -2125,6 +2175,12 @@ class Engine:
                 self, "expert_method", None) is not None and self.expert_method.observe
                 is not None else None),
         )
+        if (stream := self.dense_stream) is not None:
+            status["dense_stream"] = dict(layers=stream.layers, host_bytes=stream.host_bytes,
+                                          device_bytes=stream.device_bytes)
+        if self.split_ffn is not None:
+            status["dense_split"] = self._split_status | {"context_tokens": self.max_seq_len}
+        return status
 
     def _join_layered_expert_work(self) -> None:
         cache = self.moe_offload_cache
@@ -2259,10 +2315,50 @@ class Engine:
         if self.moe_offload_cache is not None:
             self.moe_offload_cache.reset()
 
-    def _fit_prefill_tile(self, config, shrink: bool = False) -> None:
+    def _fit_prefill(self, config, shrink: bool = False) -> None:
+        """Size the prefill tile and the images, then lend what the runtime has free to the weights."""
+        weights = self.elastic_ffn
+        if weights is not None:  # with 3 layers all on the GPU a prefill needs as much as with more
+            weights.lend(weights.available_loan_slots(limit=3))
+        # A rebuild may use the reserve: its pool is at full size, and the last few MiB would cost a shorter tile.
+        self._fit_prefill_tile(config, shrink, _RUNTIME_RESERVE_BYTES if shrink and self._runtime_grows else 0)
+        self._fit_image(config, shrink)
+        if shrink and not _elastic_experts(config):
+            self._grow_runtime(config)
+        if weights is not None:
+            weights.lend(weights.available_loan_slots())
+            logger.info(f"Feed-forward weights: {weights.lent_slots} of {len(weights.layers)} layers start "
+                        "all on the GPU; the others and the requests take turns in its memory"
+                        + ("; a smaller --max-seq-len-override keeps more of these weights there and is faster"
+                           if weights.lent_slots < len(weights.layers) else ""))
+        if self.context_chosen:
+            logger.warning("No context was given and the model's "
+                           f"{self.model_context_tokens} tokens do not fit on this GPU: "
+                           f"the context is {self.max_seq_len} tokens")
+
+    def _grow_runtime(self, config) -> None:
+        """Give the runtime, up to memory_ratio's share, what the graphs and the largest prefill or
+        image leave of the GPU."""
+        blocks, room = self.runtime, self._sync_get_memory()[0] - self._prefill_peak_bytes
+        if self._runtime_grows:
+            sampling = self._peak_sampling_bytes(config.max_running_req)
+            self._probe_prefill(config.max_extend_tokens, beside=sampling)
+            room = min(room, torch.cuda.mem_get_info(self.device)[0] - _RUNTIME_RESERVE_BYTES)
+            torch.cuda.empty_cache()
+        else:
+            room = min(room, self._runtime_execution - self.runtime_limits["execution_bytes"])
+        room = min(room, blocks.capacity_bytes - blocks.total_bytes)
+        count = self._tp_min(max(0, room // blocks.granularity))
+        if not self._runtime_grows:
+            if not count:
+                return
+            self._runtime_execution -= count * blocks.granularity
+        self._resize_runtime(config, count, "beside the graphs and prefill")
+
+    def _fit_prefill_tile(self, config, shrink: bool = False, reserve: int = 0) -> None:
         """Shared runtime or wave: the largest prefill tile, up to
         --max-extend-tokens, whose activation peak fits the memory left beside the runtime,
-        weights, experts and the sampling rows that can run alongside prefill.
+        weights, experts, the sampling rows that can run alongside prefill and ``reserve``.
         Two small probes give the peak's per-token growth; component workspace sizes account
         for jumps beyond those rows before the predicted tile runs to confirm it.
         One-token requests, against one sequence of as many tokens, give
@@ -2276,10 +2372,13 @@ class Engine:
         # Out-of-wave verification never coexists with prefill. Each prompt or
         # rider samples just one row while the wave's activations are live.
         wave = config.batching_policy == "wave"
-        steps = config.speculative_num_steps or 0
-        sampling = self.sampling_bytes(config.max_running_req)
-        verify = sampling * steps if wave and config.speculative_phase == "outwave" else 0
-        budget = self._baseline_free - sampling * (steps + 1) - self._prefill_history_bytes
+        sampling = self._peak_sampling_bytes(config.max_running_req)
+        # A pool filled after probing lends its activation blocks to weights.
+        # Keep sampling outside those blocks when sizing a non-wave prefill.
+        separate = (config.speculative_phase == "outwave" if wave
+                    else not (_elastic_experts(config) or self._runtime_grows))
+        verify = sampling - self._ordinary_sampling_bytes(config.max_running_req) if separate else 0
+        budget = self._baseline_free - sampling - self._prefill_history_bytes - reserve
         budget += verify
         # The user's --max-extend-tokens bounds every refit; earlier fits only narrowed it.
         self._asked_extend = getattr(self, "_asked_extend", config.max_extend_tokens)
@@ -2324,52 +2423,58 @@ class Engine:
             free = budget - self._synced_used_bytes()
             return _wave_room(free) if wave else free
 
-        room = available() - base
-        # Image attention spans can end within a KV page. Probe their logical rows;
-        # the ordinary prefill cap below still ends on a whole page.
-        unit = 1 if config.image_prefill_bound else ps
-        tile = min(high, int(room // per_token)) if per_token else high
-        low, upper = 0, max(tile // unit, 0)
-        while low < upper:
-            units = (low + upper + 1) // 2
-            rows = units * unit
-            # The measured slope already includes linear workspace growth; add only its jumps.
+        def padded(size):  # available() holds the margin of a wave, the probe below that of elastic weights
+            return size if wave or self.elastic_ffn is not None else _arena_need(size)
+
+        def estimate(rows):
+            # The measured slope already includes linear workspace growth. Add only its jumps.
             extra = max(0, self._prefill_workspace_bytes(rows)
                         - workspace_a - (rows - small) * workspace_slope)
-            if rows * per_token + extra <= room:
-                low = units
-            else:
-                upper = units - 1
-        tile = max(low * unit, ps)
+            return padded(base + rows * per_token + extra)
+
+        # Use the same allocator margin when choosing the tile and checking it.
+        # Only the image probe may end within a page.
+        room = available()
+        unit = 1 if config.image_prefill_bound else ps
+        tile = bisect_right(range(unit, high + 1, unit), room, key=estimate)
+        fitted = tile > 0
+        tile = max(tile * unit, ps)
+
         while True:
-            peak = self._probe_prefill(tile)
+            peak = self._probe_prefill(tile, beside=sampling + reserve if self.elastic_ffn is not None else 0)
             remaining = available()
             required = None
             if peak is not None:
                 required = peak + tile * retained
                 if wave:  # Admission uses the fitted line even below the smallest probe.
                     required = max(required, base + tile * per_token)
-                if max(required, verify) <= remaining:
+                peak_bytes = max(padded(required), verify)
+                if peak_bytes <= remaining:
                     break
+                # A successful probe can exceed the estimate by a few blocks.
+                # Settle that measured difference before halving a working tile.
+                if shrink and fitted:
+                    need = prefill_release_blocks(peak_bytes, None, remaining, self.runtime.granularity, wave=wave)
+                    if 0 < need <= self._releasable_blocks():
+                        self._resize_runtime(config, -need, "goes to the prefill tile")
+                        break
             if tile > ps and verify <= remaining:
-                tile = max(ps, tile // 2 // unit * unit)
+                # A runtime that was counted to leave room for the tile lacks little at most.
+                tile = max(ps, (tile * 7 // 8 if self._runtime_grows else tile // 2) // unit * unit)
                 continue
             if shrink:
                 # The automatic runtime is sized before the graphs; speculative graphs can take
                 # the room left for prefill (NoWAG + MTP on 24 GB: ~2.3 GiB of verify, draft and
                 # commit graphs beyond the logged capture). Give free runtime blocks back for the
                 # asked tile, re-derive the context and concurrency, and fit once more.
-                extra = max(0, self._prefill_workspace_bytes(high) - workspace_a
-                            - (high - small) * workspace_slope)
-                need = prefill_release_blocks(max(base + high * per_token + extra, verify), required,
+                need = prefill_release_blocks(max(estimate(high), verify), required,
                                               remaining, self.runtime.granularity, wave=wave)
                 # The requested tile is a ceiling. Keep enough for the full
                 # context, even if a smaller tile is all that will fit beside it.
-                spare = self._request_budget(self.runtime.total_bytes) - self.runtime_limits["context_floor_bytes"]
-                give = min(need, len(self.runtime.free), spare // self.runtime.granularity)
+                give = min(need, self._releasable_blocks())
                 if give > 0:
-                    self._shrink_runtime(config, give, "goes to the prefill tile")
-                    return self._fit_prefill_tile(config, shrink=False)
+                    self._resize_runtime(config, -give, "goes to the prefill tile")
+                    return self._fit_prefill_tile(config, reserve=reserve)
             raise ValueError(
                 f"a {tile}-token prefill does not fit the {mem_GB(max(0, remaining))} of execution "
                 "memory left after runtime, weights, experts, graphs and SD workspace; "
@@ -2377,7 +2482,9 @@ class Engine:
         self.image_prefill_limit = tile if config.image_prefill_bound else 0
         object.__setattr__(config, "max_extend_tokens", min(text_limit, tile) // ps * ps)
         # Keep out-of-wave sampling headroom outside the prefill activation budget.
-        self._prefill_peak_bytes = math.ceil(self._baseline_free - budget + verify + required)
+        reserve_peak = (verify + required if _elastic_experts(config) or self._runtime_grows
+                        else max(verify, padded(required)))
+        self._prefill_peak_bytes = math.ceil(self._baseline_free - budget + reserve_peak)
         self._prefill_activation_bytes = math.ceil(required + request_rows + self._prefill_history_bytes)
         self.runtime.limits["prefill_tile_tokens"] = config.max_extend_tokens
         if config.image_prefill_bound:
@@ -2391,9 +2498,83 @@ class Engine:
         # workspaces: ~0.5 GiB on the first request) need that memory free at the driver.
         torch.cuda.empty_cache()
 
+    def _fit_image(self, config, shrink: bool = False) -> None:
+        """The largest image served: the checkpoint's own if the encoder's scratch fits where a
+        prefill runs. The runtime gives blocks for that down to one full context."""
+        images = get_mm_processor(config.model_path, config.text_model_only, config.mmproj)
+        if images is None:
+            return
+        blocks, g, elastic = self.runtime, self.runtime.granularity, _elastic_experts(config)
+        tokens, price, given = min(images.max_image_tokens, self.max_seq_len), 0, 0
+
+        def need() -> int:
+            scratch = math.ceil(price * tokens)
+            return _arena_need(scratch) if elastic else scratch
+
+        # Scratch is linear in the tokens: a small image prices the largest before that must fit.
+        size = max(1, tokens // 16)
+        while tokens > 0:
+            item, side = images.blank_image(size)
+            scratch = self._probe_image(item)
+            price = scratch or price
+            spare = self._tp_min(self._request_budget(blocks.total_bytes)) - self.runtime_limits["context_floor_bytes"]
+            room = self._execution_budget - self._synced_used_bytes()
+            if elastic:  # Expert slots take the rest later, but not what the context still lacks.
+                room += min(spare, 0) - _EXPERT_RESERVE_BYTES
+            if shrink and need() > room:
+                give = min(div_ceil(need() - room, g), self._releasable_blocks())
+                if give > 0:
+                    self._resize_runtime(config, -give, "goes to the image encoder")
+                    room += give * g
+                    given += give * g
+            if size == tokens:
+                if scratch and need() <= room:
+                    break
+                tokens = min(tokens * 15 // 16, int(room // price)) if price else tokens // 2
+            size = tokens
+        else:
+            tokens = side = price = 0
+        self.image_limit, self._image_scratch = (tokens, side), price
+        more = max(0, math.ceil(price * tokens) - self._prefill_activation_bytes)
+        self._prefill_peak_bytes += more
+        self._prefill_activation_bytes += more
+        self._image_extra_bytes = more if elastic else given  # elastic experts take back what was given
+        blocks.limits["image_token_limit"] = tokens
+        torch.cuda.empty_cache()
+        logger.info_rank0(f"Largest image: {tokens} of the checkpoint's {images.max_image_tokens} tokens "
+                          f"({side}x{side} pixels), {mem_GB(price * tokens)} to encode")
+
+    def _probe_image(self, item) -> float | None:
+        """Encoder scratch per token across ranks, allocator padding included, or None on OOM."""
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(self.device)
+        before, failed = torch.cuda.memory_reserved(self.device), False
+        try:
+            encode_image(item, self.model, self.device)
+        except torch.OutOfMemoryError:  # No peer waits: an encoder runs no TP collective.
+            failed = True
+        result = torch.tensor([failed, torch.cuda.max_memory_reserved(self.device) - before])
+        if self.config.tp_info.size > 1:
+            torch.distributed.all_reduce(result, op=torch.distributed.ReduceOp.MAX, group=self.tp_cpu_group)
+        return None if result[0] else result[1].item() / item.num_tokens
+
     def sampling_bytes(self, rows: int, *, rejection: bool = False) -> int:
         """FP32 logits and probabilities, plus draft and reordered target rows for rejection."""
-        return (4 if rejection else 2) * 4 * rows * self.config.model_config.vocab_size
+        # One extra output row receives padding during the reorder.
+        return (4 * rows + 1 if rejection else 2 * rows) * 4 * self.config.model_config.vocab_size
+
+    def _ordinary_sampling_bytes(self, count: int) -> int:
+        # The top-k and top-p combination keeps logits, probabilities and their filtered copy.
+        return 3 * count * 4 * self.config.model_config.vocab_size
+
+    def _peak_sampling_bytes(self, count: int) -> int:
+        """The larger of ordinary decoding and the widest legal verification round."""
+        config = self.config
+        ordinary = self._ordinary_sampling_bytes(count)
+        if not config.speculative_num_steps:
+            return ordinary
+        drafting = min(count, config.speculative_max_requests or count)
+        return max(ordinary, self.sampling_bytes(config.verify_rows(drafting), rejection=True))
 
     def _request_bytes(self, n: int) -> float:
         """What each request adds to a prefill batch's peak (its logits row, its rounded-up
@@ -2413,9 +2594,10 @@ class Engine:
         base + b * per_row + N * retained <= room. Admission fits the actual
         uncached rows and their whole segments together with the request's KV."""
         if self.prefill_arena is not None:
-            room = (self.prefill_arena.size - (64 << 20)) * 16 // 17 - self._prefill_history_bytes
+            room = ((self.prefill_arena.size - (64 << 20)) * 16 // 17 - self._prefill_history_bytes
+                    - self._image_extra_bytes)
             return room, *self._wave_peak, self._prefill_retained_bytes(self.config)
-        room = self._execution_budget - self._synced_used_bytes()
+        room = self._execution_budget - self._synced_used_bytes() - self._image_extra_bytes
         if self.config.tp_info.size > 1:  # rank 0 plans for every rank: the least room
             tensor = torch.tensor([room])
             torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MIN,
@@ -2457,14 +2639,21 @@ class Engine:
                                          group=self.tp_cpu_group)
         return int(used.item())
 
-    def _probe_prefill(self, tile: int, count: int = 1) -> int | None:
-        """Peak bytes across ranks, or None on a single-rank OOM."""
+    def _probe_prefill(self, tile: int, count: int = 1, beside: int = 0) -> int | None:
+        """Peak bytes across ranks, or None on a single-rank OOM. With ``beside`` bytes held next to
+        it, None as well when the allocator had to return segments to the driver: a prefill that
+        is this short of memory does so in every layer, and takes three times as long."""
+        if beside:  # the trial that decides: smaller ones left segments that do not fit it
+            torch.cuda.empty_cache()
+        returned = lambda: torch.cuda.memory_stats(self.device)["num_alloc_retries"]
         torch.cuda.reset_peak_memory_stats(self.device)
+        retries, held = returned(), torch.empty(beside, dtype=torch.uint8, device=self.device)
         before = torch.cuda.memory_allocated(self.device)
         failed = False
         try:
             self._dummy_prefill(tile, count)
-        except (torch.OutOfMemoryError, MemoryError) as exc:
+            failed = held.nbytes > 0 and returned() > retries
+        except (torch.OutOfMemoryError, MemoryError) as exc:  # the latter from a kernel's own buffers
             if not self.can_recover_oom(exc):
                 raise
             failed = True
@@ -2550,6 +2739,10 @@ def _resolve_cpu_layers(config: EngineConfig, num_moe_layers: int) -> frozenset[
     return _parse_cpu_layers_spec(spec, num_moe_layers)
 
 
+_EXPERT_PREPARE_SECONDS = 30.0
+# Left free beside a runtime sized last: PyTorch took up to 100 MiB more segments while serving.
+_RUNTIME_RESERVE_BYTES = 150 << 20
+_SPLIT_PADDING_BYTES = 64 << 20  # Padding of split weights is known only after loading.
 _EXPERT_RESERVE_BYTES = 512 << 20  # left free beside the expert cache sized last
 
 
@@ -2561,7 +2754,8 @@ def _wave_room(available: int) -> int:
 
 def _arena_need(nbytes: int) -> int:
     """Keep segment rounding room: a mixed batch can need different sizes from the
-    single-sequence probe (20 MiB segments for mid-size tensors)."""
+    single-sequence probe (20 MiB segments for mid-size tensors), and the driver never
+    hands out the last ~50 MiB it reports free."""
     return nbytes * 17 // 16 + (64 << 20)
 
 
@@ -2570,37 +2764,11 @@ def _elastic_experts(config) -> bool:
     return config.moe_cache_auto and is_offload_moe_backend(config.moe_backend)
 
 
-_GRAPH_ROWS = 160  # the default largest captured decode batch (engine/graph.py)
-
-
 def _wide_rows(limits: dict) -> int:
-    """Request rows for wide admission: as many requests as the default plan's runtime
-    (``limits``) holds with 8K tokens of history each (with the whole context, if shorter), up
-    to the default largest graph batch, and never fewer than the default plan's.
-    The rows' own execution buffers then shrink the runtime a little, so the final limits may
-    report one fewer 8K request than rows."""
+    """Wide admission targets the history capacity at 8K, or the whole context if shorter."""
     at_context = limits["running_requests_at_context"]
     holds = at_context.get("8192", min(at_context.values(), default=0))
-    return max(limits["max_running_requests"], min(_GRAPH_ROWS, holds))
-
-
-def _request_blocks(layout, window: int, requests: int, scratch: int) -> int:
-    return layout.blocks(pages=requests + 1, windows=1 + requests * window,
-                         states=requests + 1, rows=requests,
-                         scratch=max(requests, scratch) + 1, writable=requests + 1)
-
-
-# Per GPU and startup or rebuild: the expert format's kernel measurement budget.
-_EXPERT_PREPARE_SECONDS = 30.0
-
-
-def _graph_rows(config, running: int) -> int:
-    """The largest decode batch graphs are captured for with ``running`` requests: an explicit
-    batch list as given, else the explicit or default cap, never above ``running``."""
-    if config.cuda_graph_bs is not None:
-        return max(config.cuda_graph_bs, default=0)
-    cap = _GRAPH_ROWS if config.cuda_graph_max_bs is None else config.cuda_graph_max_bs
-    return min(cap, running)
+    return min(MAX_AUTO_RUNNING, holds)
 
 
 def _pool_floor(config) -> int:

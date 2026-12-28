@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, NamedTuple, Protocol, Tuple
 
 import torch
-from bigrabbit.kvcache.prefix_policy import INPUT
+from bigrabbit.kvcache.prefix_policy import ANCHOR, INPUT, OUTPUT
 from bigrabbit.utils import align_ceil, align_down
 
 KEY_FN = Callable[[torch.Tensor], Any]
@@ -64,6 +64,7 @@ class TreeNode:
         self.state: int | None = None
         self.state_ref = 0
         self.purpose: str | None = None  # why the state is kept (prefix_policy)
+        self.prompt_end: TreeNode | None = None
         self.state_tic = 0               # the state's last real reuse
         self.state_doomed = False        # dropped once its last lock goes
         self.host: list | None = None         # host spans of the paged components
@@ -260,7 +261,7 @@ class RadixCache:
 
     def insert(self, ids: torch.Tensor, kv: torch.Tensor, *, group: str = "",
                state: int | None = None, purpose: str | None = None, update_after: int = 0,
-               window_freed_before: int = 0) -> Tuple[int, Evicted, bool, TreeNode]:
+               window_freed_before: int = 0, prompt_len: int | None = None) -> Tuple[int, Evicted, bool, TreeNode]:
         """Insert the committed page-aligned prefix of ``ids`` with locations ``kv``.
 
         ``update_after`` is the request's reused-prefix length: matched nodes past it carry the
@@ -277,6 +278,10 @@ class RadixCache:
         stopped early)."""
         n = align_down(len(ids), self.page_size)
         ids, kv = ids[:n], kv[:n]
+        # An output can start from an earlier output if the new turn is shorter
+        # than a page. A pause during decode must not move the prompt boundary.
+        prompt = None
+        limit = update_after if prompt_len is None else prompt_len - 1
         freed = Evicted([], [], [])
         node, total = self._root(group), 0
         while total < n:
@@ -299,12 +304,14 @@ class RadixCache:
                 child = self._split(child, m)
             seg = kv[total : total + m]
             if update_after < total + m:
-                if child.value is None or child.window_freed:
+                if lacks:
                     child = self._adopt(child, seg, total, window_freed_before, freed)
                 else:
                     self._duplicate(seg, total, window_freed_before, freed)
             total += m
             node = child
+            if purpose == OUTPUT and total < n and total <= limit and node.purpose is not None:
+                prompt = node
             if partial:
                 break
         if total < n:
@@ -319,17 +326,23 @@ class RadixCache:
             if len(suffix_ids):
                 node = self._add_child(node, suffix_ids, suffix_kv, freed=False)
         taken = False
-        if state is not None and not node.is_root() and node.state is None:
-            node.state, node.purpose, node.state_tic = state, purpose, self._tick()
-            node.state_doomed = False
-            self._account("state", 1, locked=node.state_ref > 0)
-            taken = True
-            if node.host_state is None:
-                self.stats["checkpoint_created"] += 1
-            self.stats["gpu_checkpoint_peak"] = max(
-                self.stats["gpu_checkpoint_peak"], self.state_count)
-        elif state is not None and node.state is not None:
-            self.stats["checkpoint_deduplicated"] += 1
+        if state is not None and not node.is_root():
+            # Deduplicating the state still publishes a new turn boundary.
+            node.prompt_end = prompt
+            if node.state is not None:
+                self.stats["checkpoint_deduplicated"] += 1
+                if purpose == ANCHOR:
+                    node.purpose = ANCHOR
+                    node.state_doomed = False
+            else:
+                node.state, node.purpose, node.state_tic = state, purpose, self._tick()
+                node.state_doomed = False
+                self._account("state", 1, locked=node.state_ref > 0)
+                taken = True
+                if node.host_state is None:
+                    self.stats["checkpoint_created"] += 1
+                self.stats["gpu_checkpoint_peak"] = max(
+                    self.stats["gpu_checkpoint_peak"], self.state_count)
         elif purpose is not None and not self.has_state and not node.is_root():
             node.purpose = purpose  # without states, the prompt end is marked alone
         return total, self._evicted(freed), taken, node
@@ -348,12 +361,6 @@ class RadixCache:
         assert child.window_ref == 0, "a window-freed node cannot hold a window lock"
         end = total + child.length
         live = self.window is None or freed_before <= total  # request's window covers it all
-        if child.ref > 0 or child.busy or (
-                child.value is not None and freed_before >= end):
-            # A reader still uses the node's current data, a copy uses it, or the request
-            # freed this window too: keep the node, drop the request's copy.
-            self._duplicate(seg, total, freed_before, freed)
-            return child
         if not live and freed_before < end:
             # The request's freed frontier falls inside: the head keeps its GPU copy, or takes
             # the request's (window freed) when only the host has it -- else the request's
@@ -372,6 +379,8 @@ class RadixCache:
             self._account("kv", child.length, locked=False)
         child.value = seg.clone()
         child.window_freed = not live
+        if child.host is not None:  # no copy or lock will end that marks it idle
+            self._idle.add(child)
         child.tic = self._tick()
         if self.window is not None and live:
             self._account("window", child.length, locked=False)
@@ -489,7 +498,8 @@ class RadixCache:
                     and (n.host is not None and self._copied(n) or self._may_drop(n))
                     and all(c.value is None for c in n.children.values()))
 
-        heap, push = self._queue([n for n in self._nodes() if eligible(n)], "kv")
+        heap, push = self._queue([n for n in self._nodes() if eligible(n)],
+                                 lambda n: self.policy.eviction_key(n, "kv"))
         while freed < num_tokens and heap:
             node = heapq.heappop(heap)[2]
             if not (self._attached(node) and eligible(node)):
@@ -539,13 +549,18 @@ class RadixCache:
         return self._evicted(out)
 
     # ---------------------------------------------------------------- host tier
-    def evict_host(self, enough: Callable[[], bool], reach: int = 2, *, tiered: bool = False) -> None:
+    def evict_host(self, enough: Callable[[], bool], reach: int = 2, *, tiered: bool = False,
+                   restore_targets: set[TreeNode] | None = None, active_entries=()) -> None:
         """Release host copies in the policy's order until ``enough()`` (the host store can
         place the request: shared copies free memory only with their last span), from the
-        levels ``reach`` allows (``_evictable``). Paged host KV goes only where the GPU still
+        levels ``reach`` allows (``_host_eviction``). Paged host KV goes only where the GPU still
         has it or no descendant needs it, and never at reach 3: every node lies on the path of
-        some resume point, which reads that KV."""
-        evictable, kv = self._evictable(reach), reach == 2
+        some resume point, which reads that KV.
+
+        With restore_targets, reclaim superseded checkpoints before current resume
+        points and active entries. Pending restores go last. None preserves the policy's original order."""
+        evictable, priority = self._host_eviction(reach, restore_targets, active_entries)
+        kv = reach == 2
 
         def paged(n: TreeNode) -> bool:
             if not kv or not n.host:
@@ -559,10 +574,13 @@ class RadixCache:
         def eligible(n: TreeNode) -> bool:
             return evictable(n) and bool(n.host_window or n.host_state or paged(n))
 
-        heap, push = self._queue([n for n in self._nodes() if eligible(n)], "host")
+        heap, push = self._queue([n for n in self._nodes() if eligible(n)], priority)
         while heap and not enough():
             node = heapq.heappop(heap)[2]
             if not (self._attached(node) and eligible(node)):
+                continue
+            if node.ref:  # only an obsolete state can be released on a live KV path
+                self._drop_host_state(node)
                 continue
             if tiered and paged(node) and node.value is not None:
                 self._remove(node, self._released)
@@ -747,15 +765,16 @@ class RadixCache:
         for p in pieces:
             self._drop_if_doomed(p)
 
-    def host_freeable_bytes(self, reach: int = 2) -> int:
+    def host_freeable_bytes(self, reach: int = 2, *, restore_targets: set[TreeNode] | None = None) -> int:
         """Upper bound before trying eviction. Only count copies whose spans all sit
         on eligible nodes. Shared page history can still have other readers."""
-        evictable = self._evictable(reach)
+        evictable, _ = self._host_eviction(reach, restore_targets)
         spans: Dict[Any, int] = {}
         for n in self._nodes():
             if evictable(n):
-                paged = n.host if reach == 2 else None
-                for s in (*(paged or ()), *(n.host_window or ()), *(n.host_state or ())):
+                paged = n.host if not n.ref and reach == 2 else None
+                window = n.host_window if not n.ref else None
+                for s in (*(paged or ()), *(window or ()), *(n.host_state or ())):
                     spans[s.copy] = spans.get(s.copy, 0) + 1
         # Several snapshots can refer to the same allocation. Its padding is freed too.
         copies = {part.copy for c, k in spans.items() if k == c.refs
@@ -921,13 +940,27 @@ class RadixCache:
     def _gpu_len(self, node: TreeNode) -> int:
         return node.length if node.value is not None else 0
 
-    def _evictable(self, reach: int) -> Callable[[TreeNode], bool]:
-        """Host eviction's one level test. A node is level 0 while locked or copied, 1 while
-        held for a request in flight (``hold``), 2 at a session's resume point
-        (``_resume_points``), else 3. Eviction with ``reach`` takes levels ``reach`` and up:
-        a pause or prefix backup reach 2, a park 3; levels 0 and 1 never go."""
-        ends = self._resume_points() if reach > 2 else set()
-        return lambda n: not n.busy and n.ref == 0 and not n.held and id(n) not in ends
+    def _host_eviction(self, reach: int, restore_targets: set[TreeNode] | None, active_entries=()):
+        """Share eligibility between host capacity estimates and actual eviction."""
+        soft = restore_targets is not None
+        ends = self._resume_points() if soft or reach > 2 else set()
+        targets = {pos for target in restore_targets or () for pos in self._resume_span(target)}
+
+        def evictable(n: TreeNode) -> bool:
+            if n.busy or n.held:
+                return False
+            if not n.ref:
+                return reach == 2 or id(n) not in ends
+            # A reader of a descendant locks the KV path, not this state.
+            # Waiters on descendants also do not need this state.
+            return (soft and n.host_state is not None and n.state is None and not n.state_ref
+                    and id(n) not in ends and id(n) not in targets)
+
+        def priority(n: TreeNode):
+            level = 2 if id(n) in targets else int(id(n) in ends or n in active_entries)
+            return level, self.policy.eviction_key(n, "host")
+
+        return evictable, priority
 
     def held_spans(self, ends=()) -> list:
         """The host spans of every node held for a request in flight, or on the path to one of
@@ -935,6 +968,10 @@ class RadixCache:
         on = {id(n) for end in ends for n in self._path(end)}
         return [s for n in self._nodes() if n.held or id(n) in on
                 for s in (*(n.host or ()), *(n.host_window or ()), *(n.host_state or ()))]
+
+    def path_kv(self, node: TreeNode) -> list[torch.Tensor]:
+        """Existing KV locations on the path, including during a state-only restore."""
+        return [n.value for n in self._path(node) if n.value is not None and self._attached(n)]
 
     def path_host(self, node: TreeNode) -> list:
         """Each node's paged host spans along the path to ``node``, root side first."""
@@ -966,27 +1003,32 @@ class RadixCache:
 
     def _resume_points(self) -> set[int]:
         """Ids of each session's resume points (level 2): its latest end, a leaf, and its
-        latest round's prompt end, the nearest INPUT point above that leaf (a checkpoint, or
-        with no states the marked page; a next round whose client drops the last answer forks
-        right there); each with the nodes
-        within a window above it, whose window copies that resume reads. The KV of their paths
+        latest round's prompt end. A short turn may reuse a previous output without
+        crossing another input checkpoint. Include the window above each point. The KV of their paths
         stays too: level 3 eviction takes no paged host KV (``evict_host``)."""
         kept = set()
         for leaf in self._nodes():
             if not leaf.is_leaf():
                 continue
             prompt_end = leaf
-            while not prompt_end.is_root() and prompt_end.purpose != INPUT:
-                prompt_end = prompt_end.parent
+            if leaf.prompt_end is not None and leaf.prompt_end.purpose is not None:
+                prompt_end = leaf.prompt_end
+            else:
+                while not prompt_end.is_root() and prompt_end.purpose != INPUT:
+                    prompt_end = prompt_end.parent
             for node in (leaf, prompt_end):
-                covered = 0
-                while not node.is_root():
-                    kept.add(id(node))
-                    covered += node.length
-                    node = node.parent
-                    if self.window is None or covered >= self.window:
-                        break
+                kept.update(self._resume_span(node))
         return kept
+
+    def _resume_span(self, node: TreeNode):
+        """Only the endpoint and its live window need state or window copies."""
+        covered = 0
+        while not node.is_root():
+            yield id(node)
+            covered += node.length
+            if self.window is None or covered >= self.window:
+                break
+            node = node.parent
 
     def _resumable_end(self, node: TreeNode) -> bool:
         if node.value is None and node.host is None:
@@ -1075,10 +1117,11 @@ class RadixCache:
         self.protected[kind] += sign * amount
         self.evictable[kind] -= sign * amount
 
-    def _queue(self, nodes: List[TreeNode], kind: str):
+    @staticmethod
+    def _queue(nodes: List[TreeNode], key: Callable):
         """Eviction candidates as a heap by the policy's key, and a function adding one."""
         seq = itertools.count()  # ties keep tree order
-        entry = lambda n: (self.policy.eviction_key(n, kind), next(seq), n)
+        entry = lambda n: (key(n), next(seq), n)
         heap = [entry(n) for n in nodes]
         heapq.heapify(heap)
         return heap, lambda n: heapq.heappush(heap, entry(n))

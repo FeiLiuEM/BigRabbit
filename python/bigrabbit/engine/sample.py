@@ -47,7 +47,7 @@ def sample_impl(
     top_p: torch.Tensor | float | None,
 ) -> torch.Tensor:
     sampling = _sampling_ops()
-    probs = sampling.softmax(logits, temperatures, enable_pdl=is_sm90_supported())
+    probs = sampling.softmax(logits.float(), temperatures, enable_pdl=is_sm90_supported())
     if top_k is None and top_p is None:
         return sampling.sampling_from_probs(probs)
 
@@ -109,8 +109,8 @@ class Sampler:
             probs = sampling.top_p_renorm_probs(probs, args.top_p)
         if args.greedy is not None:
             greedy = torch.zeros_like(probs).scatter_(1, logits.argmax(-1, keepdim=True), 1.0)
-            probs = torch.where(args.greedy[:, None], greedy, probs)
-        return probs / probs.sum(dim=-1, keepdim=True)
+            torch.where(args.greedy[:, None], greedy, probs, out=probs)
+        return probs.div_(probs.sum(dim=-1, keepdim=True))
 
     @nvtx_annotate("Sampler")
     def sample(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
@@ -118,7 +118,7 @@ class Sampler:
             if args.temperatures is None:  # greedy sampling
                 tokens = torch.argmax(logits, dim=-1)
             else:
-                tokens = sample_impl(logits.float(), args.temperatures, args.top_k, args.top_p)
+                tokens = sample_impl(logits, args.temperatures, args.top_k, args.top_p)
                 if args.greedy is not None:
                     tokens = torch.where(args.greedy, logits.argmax(dim=-1), tokens)
             if args.forced is not None:

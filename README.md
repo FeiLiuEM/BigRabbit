@@ -22,11 +22,22 @@
 
 ## Supported models
 
-| Model | Weight formats |
-|:---|:---|
-| <img src="assets/readme/model-qwen.png" width="26" align="center" alt=""> **[Qwen4-35B-A3B](docs/models.md#qwen4-35b-a3b)** | BF16 · FP8 · NVFP4 · Unsloth GGUF |
-| <img src="assets/readme/model-qwen.png" width="26" align="center" alt=""> **[Qwen3.8-Flash-Next](docs/models.md#complete-hugging-face-checkpoints)** | [bigrabbit-2bit](https://huggingface.co/Samfisheryu/Qwen3.8-flash-next-nowag-2bit) · NVFP4 · Unsloth GGUF |
-| <img src="assets/readme/model-glm.png" width="26" align="center" alt=""> **[GLM-5.3-Flash](docs/models.md#gguf-files)** | NVFP4 · Unsloth GGUF |
+<table>
+  <tr><th align="left" width="525">Language models</th><th align="left" width="303">Video generation</th></tr>
+  <tr>
+    <td valign="top">
+      <p><img src="assets/readme/model-qwen.png" width="22" align="center" alt=""> <strong><a href="docs/models.md#qwen4-35b-a3b">Qwen4-35B-A3B</a></strong> <sub>BF16 · FP8 · NVFP4 · Unsloth&nbsp;GGUF</sub></p>
+      <p><img src="assets/readme/model-qwen.png" width="22" align="center" alt=""> <strong><a href="docs/models.md#complete-hugging-face-checkpoints">Qwen3.8-Flash-Next</a></strong> <sub><a href="https://huggingface.co/Samfisheryu/Qwen3.8-flash-next-nowag-2bit">bigrabbit-2bit</a> · NVFP4 · Unsloth&nbsp;GGUF</sub></p>
+      <p><img src="assets/readme/model-glm.png" width="22" align="center" alt=""> <strong><a href="docs/models.md#gguf-files">GLM-5.3-Flash</a></strong> <sub>NVFP4 · Unsloth&nbsp;GGUF</sub></p>
+      <p><img src="assets/readme/model-meta.png" width="22" align="center" alt=""> <strong><a href="docs/models.md#muse-glimmer-15-30b">Muse Glimmer 1.5 30B</a></strong> <sub>BF16 · Official&nbsp;GGUF</sub></p>
+    </td>
+    <td valign="top">
+      <p><img src="assets/readme/model-wan.png" width="22" align="center" alt=""> <strong><a href="docs/video.md#wan21">Wan2.1</a></strong> <sub>1.3B&nbsp;·&nbsp;14B</sub></p>
+      <p><img src="assets/readme/model-minimax.png" width="22" align="center" alt=""> <strong><a href="docs/video.md#minimax-h3">MiniMax-H3</a></strong> <sub>Stereo&nbsp;audio</sub></p>
+      <p><strong><a href="docs/video.md">Demo &amp; benchmarks&nbsp;→</a></strong></p>
+    </td>
+  </tr>
+</table>
 
 Linux x86-64 · NVIDIA Ampere or newer · CUDA 13 · [Memory guide](docs/gguf-memory.md) · [Image inputs](docs/models.md#static-images)
 

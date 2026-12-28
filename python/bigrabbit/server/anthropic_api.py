@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
+from itertools import groupby
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -29,6 +30,8 @@ from .anthropic_models import (
     AnthropicDelta,
     AnthropicError,
     AnthropicErrorResponse,
+    AnthropicMessage,
+    AnthropicMessageDelta,
     AnthropicMessagesRequest,
     AnthropicMessagesResponse,
     AnthropicStreamEvent,
@@ -62,6 +65,7 @@ from .generation import (
 )
 from .request_logger import log_request
 from .request_ring import correlate
+from .segments import check_tool, is_segmented, keep_effort, mark_progress, reply_segments
 from .tool_decisions import ResponseTools
 
 # Emit a protocol-native `ping` event after this many seconds of stream silence,
@@ -125,7 +129,9 @@ async def handle_anthropic_messages(
         return _anthropic_error_response(400, "invalid_request_error", unapplied)
     encoder = await bound_encoder(state)
     try:
-        spec = convert_anthropic_to_genspec(req, model_sampling, encoder.system_in_place)
+        spec = convert_anthropic_to_genspec(
+            req, model_sampling, encoder.system_in_place, is_segmented(encoder))
+        spec.chat_template_kwargs = keep_effort(encoder, _native_effort(req), spec.chat_template_kwargs)
         check_effort_budget(encoder, spec.chat_template_kwargs.get("reasoning_effort"))
         uid = await submit_generation(spec, state, stream=bool(req.stream), request=request)
     except GenerationError as exc:
@@ -167,7 +173,9 @@ async def handle_anthropic_count_tokens(req: AnthropicCountTokensRequest, state:
     except Exception as exc:  # noqa: BLE001 — tokenizer init failure -> server error
         return _anthropic_error_response(500, "api_error", f"token counting failed: {exc}")
     try:
-        messages, template_tools, _, ctk = convert_anthropic_prompt(req, encoder.system_in_place)
+        messages, template_tools, _, ctk = convert_anthropic_prompt(
+            req, encoder.system_in_place, is_segmented(encoder))
+        ctk = keep_effort(encoder, _native_effort(req), ctk)
         check_effort_budget(encoder, ctk.get("reasoning_effort"))
     except ValueError as exc:
         return _anthropic_error_response(400, "invalid_request_error", str(exc))
@@ -196,18 +204,23 @@ async def handle_anthropic_count_tokens(req: AnthropicCountTokensRequest, state:
 def convert_anthropic_prompt(
     req: AnthropicMessagesRequest | AnthropicCountTokensRequest,
     system_in_place: bool,
+    segmented: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, list[dict[str, Any]] | None, dict[str, Any]]:
     """(messages, template_tools, parser_tools, chat_template_kwargs) — the prompt
     side of the conversion, shared by /v1/messages and /v1/messages/count_tokens so
     a counted prompt is exactly the prompt a generation would tokenize. System
     content (top-level `system` and the system-role messages Claude Code
     interleaves) keeps its place unless the bound protocol renders a system message
-    only at the start (``system_in_place`` False): then it folds into one."""
+    only at the start (``system_in_place`` False): then it folds into one. ``segmented``
+    keeps an assistant turn's blocks as separate messages in their order."""
+    if segmented:
+        for tool in req.tools or ():
+            check_tool(None, tool.defer_loading)
     messages: list[dict[str, Any]] = []
     if req.system:
         messages.append({"role": "system", "content": _text_parts(req.system)})
 
-    for msg in req.messages:
+    for msg in _segment_messages(req.messages) if segmented else req.messages:
         if msg.role == "system":
             messages.append({"role": "system", "content": _text_parts(msg.content)})
             continue
@@ -263,6 +276,8 @@ def convert_anthropic_prompt(
             # Nothing usable in this message (e.g. only redacted_thinking) — skip it.
             continue
         messages.append(openai_msg)
+    if segmented:
+        mark_progress(messages)
     if not system_in_place:
         messages = fold_system_messages(messages)
 
@@ -304,8 +319,13 @@ def convert_anthropic_to_genspec(
     req: AnthropicMessagesRequest,
     model_sampling: dict[str, Any],
     system_in_place: bool,
+    segmented: bool = False,
 ) -> GenSpec:
-    messages, template_tools, parser_tools, ctk = convert_anthropic_prompt(req, system_in_place)
+    messages, template_tools, parser_tools, ctk = convert_anthropic_prompt(req, system_in_place, segmented)
+    thinking = req.thinking or {}
+    budget = thinking.get("budget_tokens") if segmented and thinking.get("type") == "enabled" else None
+    if budget is not None and (type(budget) is not int or budget < 0):
+        raise ValueError("thinking.budget_tokens must be a non-negative integer")
     return GenSpec(
         messages=messages,
         sampling_params=resolve_sampling(
@@ -316,11 +336,26 @@ def convert_anthropic_to_genspec(
             ignore_eos=False,
             model_sampling=model_sampling,
             stop=req.stop_sequences,
+            thinking_budget=budget,
         ),
         chat_template_kwargs=ctk,
         template_tools=template_tools,
         parser_tools=parser_tools,
     )
+
+
+def _native_effort(req: AnthropicMessagesRequest | AnthropicCountTokensRequest) -> Any:
+    return req.output_config.get("effort") if isinstance(req.output_config, dict) else None
+
+
+def _segment_messages(messages: list[AnthropicMessage]) -> Iterator[AnthropicMessage]:
+    """Each run of same-type blocks in an assistant message as its own message."""
+    for msg in messages:
+        if msg.role != "assistant" or isinstance(msg.content, str):
+            yield msg
+            continue
+        for _, run in groupby(msg.content, key=lambda block: block.type):
+            yield AnthropicMessage(role=msg.role, content=list(run))
 
 
 def _text_parts(content) -> str | list[dict[str, Any]]:
@@ -355,20 +390,22 @@ def anthropic_full_response(
     result: GenResult, model: str, uid: int, cache_report: bool = False
 ) -> AnthropicMessagesResponse:
     content: list[AnthropicContentBlock] = []
-    if result.reasoning:
-        content.append(
-            AnthropicContentBlock(type="thinking", thinking=result.reasoning, signature="")
-        )
-    content.append(AnthropicContentBlock(type="text", text=result.content or ""))
-    for index, call in enumerate(result.tool_calls):
-        content.append(
-            AnthropicContentBlock(
-                type="tool_use",
-                id=_tool_use_id(call.name, index),
-                name=call.name,
-                input=_parse_json_args(call.parameters),
+    calls = 0
+    for segment in reply_segments(result):
+        if isinstance(segment, ReasoningDelta):
+            content.append(AnthropicContentBlock(type="thinking", thinking=segment.text, signature=""))
+        elif isinstance(segment, ContentDelta):
+            content.append(AnthropicContentBlock(type="text", text=segment.text))
+        else:
+            content.append(
+                AnthropicContentBlock(
+                    type="tool_use",
+                    id=_tool_use_id(segment.name, calls),
+                    name=segment.name,
+                    input=_parse_json_args(segment.parameters),
+                )
             )
-        )
+            calls += 1
     stop_reason, stop_sequence = _anthropic_stop(result.finish_reason, result.matched_stop)
     return AnthropicMessagesResponse(
         id=f"msg_{uid}",
@@ -408,10 +445,12 @@ async def anthropic_event_stream(
     """
     block_index = 0
     block_open: str | None = None  # "text" | "thinking" | "tool"
+    text_phase: str | None = None
 
-    def _open_text() -> str:
-        nonlocal block_open
+    def _open_text(phase: str | None) -> str:
+        nonlocal block_open, text_phase
         block_open = "text"
+        text_phase = phase
         return _event(AnthropicStreamEvent(
             type="content_block_start", index=block_index,
             content_block=AnthropicContentBlock(type="text", text=""),
@@ -422,7 +461,7 @@ async def anthropic_event_stream(
         block_open = "thinking"
         return _event(AnthropicStreamEvent(
             type="content_block_start", index=block_index,
-            content_block=AnthropicContentBlock(type="thinking", thinking=""),
+            content_block=AnthropicContentBlock(type="thinking", thinking="", signature=""),
         ))
 
     def _stop_block() -> list[str]:
@@ -504,11 +543,11 @@ async def anthropic_event_stream(
             elif isinstance(ev, ContentDelta):
                 if ev.text == "":
                     continue
-                if block_open != "text":
+                if block_open != "text" or text_phase != ev.phase:
                     if block_open:
                         for f in _stop_block():
                             yield f
-                    yield _open_text()
+                    yield _open_text(ev.phase)
                 yield _event(AnthropicStreamEvent(
                     type="content_block_delta", index=block_index,
                     delta=AnthropicDelta(type="text_delta", text=ev.text),
@@ -552,7 +591,7 @@ async def anthropic_event_stream(
                 stop_reason, stop_sequence = _anthropic_stop(ev.finish_reason, ev.matched_stop)
                 yield _event(AnthropicStreamEvent(
                     type="message_delta",
-                    delta=AnthropicDelta(stop_reason=stop_reason, stop_sequence=stop_sequence),
+                    delta=AnthropicMessageDelta(stop_reason=stop_reason, stop_sequence=stop_sequence),
                     usage=_anthropic_usage(
                         ev.prompt_tokens, ev.completion_tokens, ev.cached_tokens, cache_report
                     ),

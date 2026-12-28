@@ -6,6 +6,10 @@ from .patch_grid import PatchGridProcessor
 
 
 class QwenVLMMProcessor(PatchGridProcessor):
+    @property
+    def max_image_tokens(self):
+        return self._image_processor().size["longest_edge"] // self.cell**2
+
     def positions(self, length, items):
         blocks = []
         for item in items:

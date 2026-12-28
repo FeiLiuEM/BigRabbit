@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 _ROOT = pathlib.Path(__file__).parent / "csrc" / "ggml"
 # Prebuilt modules are found by name only: a new name whenever an exported signature changes,
 # so an installed kernel cache built from older sources is compiled anew instead of loaded.
-NAME = "ggml_v2"
+NAME = "ggml_v3"
 
 
 def load_module(build_directory: str | None = None) -> Module:
@@ -65,17 +65,18 @@ def _check_mmq_tail(w: torch.Tensor, ggml_type: int, k: int) -> None:
         raise ValueError(f"ggml type {ggml_type} K={k} weight needs {tail} bytes of zero padding after its last row for MMQ")
 
 
-def mul_mat(w: torch.Tensor, ggml_type: int, x: torch.Tensor, *, out: torch.Tensor | None = None, xq: torch.Tensor | None = None) -> torch.Tensor:
+def mul_mat(w: torch.Tensor, ggml_type: int, x: torch.Tensor, *, out: torch.Tensor | None = None, xq: torch.Tensor | None = None, tail: torch.Tensor | None = None) -> torch.Tensor:
     """``x[M, K] @ w[N, K]^T`` in ``x``'s dtype with ``w`` packed as ``[N, row_bytes]`` uint8, or written into the ``[M, N]`` view ``out``.
 
     ``xq`` is ``quantize_q8_1(x)``: the vector kernel reads it instead of quantizing ``x`` again.
+    With ``tail``, for types that ``reads_two_places`` names, the last columns lie in another place: ``w[N, a]`` and ``tail[N, b]`` hold ``row_bytes = a + b``.
     """
     m, k = x.shape
     if out is None:
         out = torch.empty(m, w.shape[0], dtype=x.dtype, device=x.device)
     if not uses_mmvq(ggml_type, m):
-        _check_mmq_tail(w, ggml_type, k)
-    _module().mul_mat(w, ggml_type, x.contiguous(), out, xq)
+        _check_mmq_tail(w if tail is None else tail, ggml_type, k)
+    _module().mul_mat(w, ggml_type, x.contiguous(), out, xq, tail)
     return out
 
 
@@ -96,6 +97,12 @@ def q8_1_row_bytes(k: int) -> int:
 def uses_mmvq(ggml_type: int, m: int) -> bool:
     """Whether ``mul_mat`` of ``m`` rows on this GPU runs the vector kernel, the one that reads ``xq``."""
     return _module().uses_mmvq(ggml_type, m)
+
+
+@functools.cache
+def reads_two_places(ggml_type: int) -> bool:
+    """Whether ``mul_mat`` takes a ``tail`` for a weight of this type."""
+    return _module().reads_two_places(ggml_type)
 
 
 def mul_mat_id(
@@ -186,5 +193,6 @@ __all__ = [
     "mul_mat_id",
     "mul_mat_id_glu",
     "quantize_q8_1",
+    "reads_two_places",
     "uses_mmvq",
 ]

@@ -39,11 +39,11 @@ class GroupedDynamicCausalConv(nn.Module):
             hidden_size, 2 * kernel_size * (hidden_size // group_size), bias=False,
         )
 
-    def _convolve(self, hidden, dynamic, base, request_starts):
+    def _convolve(self, hidden, dynamic, base, request_starts, residual=None):
         if hidden.is_cuda:
             from bigrabbit.kernel.triton.dflash_conv import grouped_dynamic_causal_conv
 
-            return grouped_dynamic_causal_conv(hidden, dynamic, base, request_starts)
+            return grouped_dynamic_causal_conv(hidden, dynamic, base, request_starts, residual)
         rows, width = hidden.shape
         groups = width // self.group_size
         blocks = hidden.view(rows, groups, self.group_size)
@@ -59,10 +59,21 @@ class GroupedDynamicCausalConv(nn.Module):
             kernel = base[offset].view(1, groups, self.group_size).to(hidden.dtype)
             output = output + kernel * values
             output = torch.addcmul(output, dynamic[:, offset, :, None], values)
-        return output.view_as(hidden)
+        result = output.view_as(hidden)
+        return result if residual is None else residual + result
 
     def prepare(self, hidden, request_starts):
-        dynamic = self.kernel_projection(hidden).view(
+        layer = self.kernel_projection
+        if (hidden.is_cuda and hidden.shape == (8, 2048) and isinstance(layer, nn.Linear)
+                and layer.weight.shape == (512, 2048) and hidden.dtype == layer.weight.dtype == torch.bfloat16
+                and hidden.is_contiguous() and layer.weight.is_contiguous() and hidden.device == layer.weight.device
+                and torch.version.cuda is not None and torch.cuda.get_device_capability(hidden.device) in ((8, 9), (12, 0))):
+            from bigrabbit.kernel.triton.dflash_conv import project_dynamic
+
+            dynamic = project_dynamic(hidden, layer.weight)
+        else:
+            dynamic = layer(hidden)
+        dynamic = dynamic.view(
             hidden.shape[0], 2, self.kernel_size, hidden.shape[-1] // self.group_size,
         )
         return (
@@ -70,8 +81,8 @@ class GroupedDynamicCausalConv(nn.Module):
             dynamic[:, 1],
         )
 
-    def finish(self, hidden, dynamic, request_starts):
-        return self._convolve(hidden, dynamic, self.base_kernel[1], request_starts)
+    def finish(self, hidden, dynamic, request_starts, residual=None):
+        return self._convolve(hidden, dynamic, self.base_kernel[1], request_starts, residual)
 
 
 class CandidateSelector(nn.Module):
@@ -83,9 +94,44 @@ class CandidateSelector(nn.Module):
         self.successor_codebook = nn.Embedding(config.vocab_size, rank)
         self.hidden_projection = nn.Linear(config.hidden_size, rank, bias=False)
 
+    def _greedy_path(self, hidden, unary, candidates, anchor_ids):
+        # Prepare every possible predecessor in parallel. Keep each dot's original GEMV shape.
+        first = self.predecessor_codebook(anchor_ids) * hidden[:, 0]
+        previous = self.predecessor_codebook(candidates[0, :-1]) * hidden[0, 1:, None, :]
+        successors = self.successor_codebook(candidates[0])
+        indices, rows = [], []
+        for step in range(hidden.shape[1]):
+            source = first if step == 0 else previous[step - 1].index_select(0, indices[-1])
+            scores = unary[:, step] + torch.einsum("br,bkr->bk", source, successors[step:step + 1])
+            indices.append(scores.argmax(-1))
+            rows.append(scores)
+        path = candidates.gather(2, torch.stack(indices, 1).unsqueeze(-1)).squeeze(-1)
+        confidence = torch.softmax(torch.stack(rows, 1).float(), dim=-1).max(-1).values
+        return path, candidates, None, confidence
+
+    def select_candidates(self, hidden, unary, candidates, anchor_ids):
+        from bigrabbit.kernel.triton.dflash_greedy import greedy_path
+
+        return greedy_path(self.hidden_projection(hidden), unary, candidates, anchor_ids,
+                           self.predecessor_codebook.weight, self.successor_codebook.weight)
+
     def select(self, hidden, logits, anchor_ids, temperatures, generator=None):
-        unary, candidates = torch.topk(logits, self.top_k, dim=-1, sorted=False)
+        single = (temperatures is None and hidden.is_cuda and hidden.shape[0] == 1
+                  and 2 <= hidden.shape[1] <= 7 and self.top_k == 16)
+        vocab = logits.shape[-1]
+        if (single and logits.dtype == torch.float32 and logits.is_contiguous()
+                and 2048 <= vocab <= 262144 and vocab % 128 == 0):
+            from bigrabbit.kernel.triton.dflash_topk import top16
+
+            unary, candidates = top16(logits)
+        else:
+            unary, candidates = torch.topk(logits, self.top_k, dim=-1, sorted=False)
+        if (single and self.predecessor_codebook.embedding_dim == 256 and hidden.dtype == torch.bfloat16
+                and unary.dtype == torch.float32):
+            return self.select_candidates(hidden, unary, candidates, anchor_ids)
         hidden = self.hidden_projection(hidden)
+        if single:
+            return self._greedy_path(hidden, unary, candidates, anchor_ids)
         predecessor = anchor_ids
         path, q_rows, confidence = [], [], []
         if temperatures is not None:

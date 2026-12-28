@@ -39,9 +39,16 @@ def has_image_weights(model_path: str, prefixes: tuple[str, ...]) -> bool:
     return any(k.startswith(prefixes) for k in names)
 
 
-def _model_name(metadata):
+def model_name(metadata):
     name = metadata.get("general.basename") or metadata.get("general.name") or ""
     return re.sub(r"[^a-z0-9]", "", name.rsplit("/", 1)[-1].lower())
+
+
+def check_projector_name(text_md, projector_md):
+    """For families whose text and projector files carry the same model name."""
+    text, projector = model_name(text_md), model_name(projector_md)
+    if text and projector and text != projector:
+        raise ValueError(f"projector is for {projector_md.get('general.name')}, decoder is {text_md.get('general.name')}")
 
 
 def select_mmproj(shim, override: str | None, read_config) -> None:
@@ -59,16 +66,12 @@ def select_mmproj(shim, override: str | None, read_config) -> None:
             folders.append(folder.parent)
         candidates = sorted(p for d in folders for p in d.glob("*mmproj*.gguf"))
     selected = []
-    model_name = _model_name(shim.metadata)
     priority = {LlamaFileType.MOSTLY_BF16: 0, LlamaFileType.ALL_F32: 1, LlamaFileType.MOSTLY_F16: 2}
     for path in candidates:
         try:
             md = load_gguf_metadata(str(path))
             if md.get("general.architecture") != "clip" or not md.get("clip.has_vision_encoder"):
                 raise ValueError(f"{path} does not contain a vision encoder")
-            tower_name = _model_name(md)
-            if model_name and tower_name and tower_name != model_name:
-                raise ValueError(f"projector is for {md.get('general.name')}, decoder is {shim.metadata.get('general.name')}")
             fields, processor = read_config(shim, str(path))
         except (KeyError, IndexError, ValueError, OSError) as e:
             if override:

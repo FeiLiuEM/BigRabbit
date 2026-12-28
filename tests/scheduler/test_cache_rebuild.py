@@ -114,6 +114,7 @@ def test_normal_loop_defers_pending_rebuild_while_busy():
 def test_rebuild_cache_refreshes_prefill_budget(monkeypatch):
     # A rebuild that shrank the DSV4 window pool must shrink Scheduler.prefill_budget to the new
     # prefill_chunk_budget, or the next long prompt is chunked against the stale (larger) cap.
+    from contextlib import nullcontext
     from types import SimpleNamespace
 
     from bigrabbit.scheduler.llm.scheduler import Scheduler
@@ -147,6 +148,8 @@ def test_rebuild_cache_refreshes_prefill_budget(monkeypatch):
     )
     sched.worker = Worker.__new__(Worker)
     sched.worker.device = engine.device
+    sched.worker.execution = SimpleNamespace(wait_stream=lambda stream: None)
+    sched.worker.stream, sched.worker._execution_ctx = None, nullcontext()
     worker = sched.flow = sched.worker.flow = TextExecution.__new__(TextExecution)
     worker.worker = sched.worker
     worker.engine, worker.device, worker.config = engine, engine.device, sched.config

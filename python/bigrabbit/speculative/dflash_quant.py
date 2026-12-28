@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 from bigrabbit.kernel.triton.fp8_pertensor_linear import Fp8KernelUser
+from bigrabbit.layers.ggml_linear import GgmlLinear
 from bigrabbit.quant.dense import quant_fp8_per_row
 
 
@@ -45,6 +46,17 @@ class Nvfp4DraftLinear(nn.Module):
         from bigrabbit.kernel.triton.nvfp4_linear import nvfp4_dense_linear_t
 
         return nvfp4_dense_linear_t(x, self.weight, self.weight_scale, self.weight_global, self.bias)
+
+
+class GgmlDraftLinear(nn.Module, GgmlLinear):
+    """A matrix kept in the packed ggml rows of the drafter's GGUF file."""
+
+    def __init__(self, in_features: int, out_features: int, ggml_type: int):
+        super().__init__()
+        self.register_buffer("weight", None)
+        GgmlLinear.__init__(self, in_features, [out_features], [ggml_type])
+
+    forward = GgmlLinear.forward
 
 
 def quantize_dense(model: nn.Module, precision: str) -> None:

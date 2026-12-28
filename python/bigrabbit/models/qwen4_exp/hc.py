@@ -84,19 +84,28 @@ class GatedResidual(BaseOP):
         return self.mix_normed(self.hc_norm.forward(R, self.q8_1_out))
 
     def combine_and_norm(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor,
-                         next_hc: GatedResidual) -> Tuple[torch.Tensor, torch.Tensor]:
+                         next_hc: GatedResidual, *, grouped: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
         """``combine`` fused with the next hyper-connection's norm: the new streams and their
         normalized form, for ``next_hc.mix_normed``."""
         norm = next_hc.hc_norm
-        return hc_combine_norm(R, y, s, norm.weight, norm.eps, self.hc_count, next_hc.q8_1_out)
+        return hc_combine_norm(R, y, s, norm.weight, norm.eps, self.hc_count, next_hc.q8_1_out, grouped=grouped)
 
     def mix_normed(self, rn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
         """``mix`` from already normalized streams ``rn``."""
+        short = self.hc_count == 4 and not self.q8_1_out and 1 <= len(rn) <= 8
         if self.use_combine:
+            if short and len(rn) > 1:
+                pair = getattr(self.input_mix_weight_up, "try_mix_pair", None)
+                if pair is not None and (result := pair(rn, self.input_mix_weight_down_block_inject)) is not None:
+                    return result
             down = self.input_mix_weight_down_block_inject.forward(rn)
             lora, s = down[:, : self.lowrank], down[:, self.lowrank : self.lowrank + self.hc_count]
         else:
             lora, s = self.input_mix_weight_down.forward(rn), None
+        if short:
+            mix = getattr(self.input_mix_weight_up, "try_gate_mix", None)
+            if mix is not None and (output := mix(rn, lora)) is not None:
+                return output, s
         gate = activated_forward(self.input_mix_weight_up, lora, "silu", 1.0 / self.hc_count)
         return hc_gate_mix(rn, gate, self.hc_count, self.q8_1_out), s
 

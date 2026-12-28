@@ -46,7 +46,7 @@ class MTPMoE(Qwen3_5MoE):
             renormalize=True, allocate_experts=experts_format in ("bf16", "fp8_block"),
             weight_format=experts_format)
         if experts_format != "gguf":  # GGUF banks bind with their ggml types once loaded
-            bind_resident_method(experts)
+            bind_resident_method(experts, config.nvfp4_backend if experts_format == "nvfp4" else None)
         super().__init__(config, experts=experts, router_type=Fp32ExpertRouter,
                          tp_sum_dtype=config.qwen4_args.moe_tp_sum_dtype)
 
@@ -132,6 +132,10 @@ def load_mtp(model_path: str, config: ModelConfig, device: torch.device,
 
     from .weight import iter_mtp_weights
 
+    if experts_format == "nvfp4":
+        from bigrabbit.moe.nvfp4_backends import check_nvfp4_format
+
+        check_nvfp4_format(config.nvfp4_backend, "nvfp4", "--mtp-experts nvfp4")
     weights = dict(iter_mtp_weights(model_path, config, device, experts_format))
     if experts_format == "source":
         experts_format = "fp8_block" if "layer.mlp.experts.down_scale_inv" in weights else "bf16"

@@ -4,6 +4,7 @@ import torch
 
 from bigrabbit.kernel.gdn_precision import RECURRENCE_DTYPE
 from bigrabbit.kernel.triton.gdn_replay import gdn_replay_advance, gdn_replay_fold
+from bigrabbit.kernel.triton.replay_transfer import restore_record, stage_round, transfer_window
 
 
 def replay_shapes(n_layers, conv_dim, v_heads, k_heads, key_dim, value_dim, kernel, dtype,
@@ -103,6 +104,8 @@ class GdnReplay:
             gdn_replay_fold(pool.recurrent_states, self.u, self.k, self.g, self.start, pad, pad,
                             pad, pad, widths)
         gdn_replay_advance(self.start, self.stats, pad, pad, pad, self.ring)
+        if self.window is not None:
+            transfer_window(pool.conv_states, self.window, pad, pad, pad)
 
     def snapshot(self) -> dict:
         """Counters as of the previous snapshot's copy of the GPU fold counters (lagging by
@@ -206,18 +209,22 @@ class GdnReplay:
         device = self.pool.device
         rows = [req.table_idx for req in reqs]
         slots = [self._slot(req) for req in reqs]
-        rows_t, slots_t, widths_t = (
-            _device(v, device) for v in (rows, slots, [n + 1 for n in lengths]))
-        firsts_t = firsts.to(torch.int32).clone()
-        anchor = firsts_t if previous is None else previous.to(torch.int32)
-        widths_t = firsts_t - anchor + widths_t
+        if previous is not None:
+            previous = previous.to(torch.int32)
+        if len(rows) == 1:
+            packed = torch.empty(4, dtype=torch.int32, device=device)
+            stage_round[(1,)](firsts, previous, packed, rows[0], slots[0], lengths[0] + 1, num_warps=1)
+            rows_t, slots_t, widths_t, firsts_t = packed.split(1)
+        else:
+            rows_t, slots_t, widths_t = _device([rows, slots, [n + 1 for n in lengths]], device)
+            firsts_t = firsts.to(torch.int32).clone()
+            if previous is not None:
+                widths_t = firsts_t - previous + widths_t
+        anchor = firsts_t if previous is None else previous
         # Folding through an unconfirmed round would destroy a later stop rollback.
         self._fold(rows_t, slots_t, slots_t, anchor, widths_t, "flush_gpu_ms")
         gdn_replay_advance(self.start, self.stats, rows_t, anchor, widths_t, self.ring)
-        conv = self.pool.conv_states
-        km1 = conv.shape[-1]
-        cols = (firsts_t[:, None] - km1 + torch.arange(km1, device=device)) % self.window.shape[2]
-        self.window[:, rows_t[:, None], cols] = conv[:, slots_t].transpose(-1, -2)
+        transfer_window(self.pool.conv_states, self.window, rows_t, slots_t, firsts_t)
         if draft:
             for name, records in self.verify_states.items():
                 records[:, rows_t, (firsts_t - 1) % (records.shape[2] - 1)] = self.pool.slot_states[name][:, slots_t]
@@ -226,18 +233,11 @@ class GdnReplay:
         return _ReplayRound(self, reqs, rows, rows_t, slots_t, firsts_t, draft)
 
     def commit_device(self, rows, slots, firsts, retained, mask=None):
-        ends = firsts + retained
-        conv = self.pool.conv_states
-        km1 = conv.shape[-1]
-        cols = (ends[:, None] - km1 + torch.arange(km1, device=conv.device)) % self.window.shape[2]
-        active = retained > 0 if mask is None else (retained > 0) & mask
-        conv[:, slots] = torch.where(active[None, :, None, None],
-                                    self.window[:, rows[:, None], cols].transpose(-1, -2), conv[:, slots])
+        if mask is not None:
+            retained = torch.where(mask, retained, 0)
+        transfer_window(self.pool.conv_states, self.window, rows, slots, firsts, retained)
         for name, records in self.verify_states.items():
-            state = self.pool.slot_states[name]
-            last = (ends - 1) % (records.shape[2] - 1)
-            keep = active.reshape(1, -1, *([1] * (state.ndim - 2)))
-            state[:, slots] = torch.where(keep, records[:, rows, last], state[:, slots])
+            restore_record(self.pool.slot_states[name], records, rows, slots, firsts, retained)
 
 
 class _ReplayRound:
@@ -252,7 +252,8 @@ class _ReplayRound:
             for name, records in self.replay.verify_states.items():
                 self.replay.pool.slot_states[name][:, self.slots_device] = records[
                     :, self.rows_device, (self.firsts_device - 1) % (records.shape[2] - 1)]
-        if self.replay.verify_states:
+        # Packed queries get their record indices directly from build_fla_metadata.
+        if self.replay.verify_states and batch.query_indptr_device is None:
             device = self.replay.pool.device
             counts = _device([n + 1 for n in lengths], device)
             total = sum(lengths) + len(lengths)

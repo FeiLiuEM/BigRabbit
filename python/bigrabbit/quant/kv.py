@@ -21,6 +21,7 @@ import torch
 from . import KV_OPTIONS
 
 INT8_MAX = 127.0
+SCALE_DTYPE = torch.bfloat16
 
 
 def resolve_kv_dtype(option: str, pool_cls) -> str:
@@ -46,4 +47,4 @@ def kv_storage_name(codec: str, dtype: torch.dtype) -> str:
     return {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}[dtype]
 
 
-__all__ = ["INT8_MAX", "KV_OPTIONS", "resolve_kv_dtype"]
+__all__ = ["INT8_MAX", "KV_OPTIONS", "SCALE_DTYPE", "resolve_kv_dtype"]

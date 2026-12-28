@@ -1,5 +1,6 @@
 """Rebuild drains outstanding device work before touching the caches."""
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import torch
@@ -19,6 +20,12 @@ def _flow(calls, *, fail=False):
         if fail:
             raise RuntimeError("budget too large")
 
+    @contextmanager
+    def execution_stream():
+        calls.append("stream_enter")
+        yield
+        calls.append("stream_exit")
+
     engine = SimpleNamespace(
         device=torch.device("cpu"), config=config, rebuild_runtime_cache=engine_rebuild,
         num_pages=32, page_units=None, page_table=None, linear_state_pool=None,
@@ -31,7 +38,8 @@ def _flow(calls, *, fail=False):
         poll=lambda: calls.append("poll"), drain=lambda: calls.append("cache_drain"),
     )
     flow = TextExecution.__new__(TextExecution)
-    flow.worker = SimpleNamespace(flow=flow, drain=lambda: calls.append("worker_drain"))
+    flow.worker = SimpleNamespace(flow=flow, drain=lambda: calls.append("worker_drain"),
+                                  execution_stream=execution_stream)
     flow.engine, flow.device, flow.config = engine, engine.device, config
     flow.cache, flow.table, flow.wave = cache, table, None
     flow.batches = BatchBuilder(engine, cache, table)
@@ -55,7 +63,7 @@ def test_scheduler_rebuild_cache_drains_the_worker_first(monkeypatch):
     Scheduler.rebuild_cache(sched, runtime_cache_gib=2.0)
     assert calls[0] == "worker_drain"
     assert calls.count("worker_drain") == 1
-    assert "engine_rebuild" in calls
+    assert calls.index("stream_enter") < calls.index("engine_rebuild") < calls.index("stream_exit")
 
 
 def test_resize_rejected_before_teardown_drains_once(monkeypatch):

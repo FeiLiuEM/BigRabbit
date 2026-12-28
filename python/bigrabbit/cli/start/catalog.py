@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import chain
 from pathlib import Path
 
 from huggingface_hub import constants
 
 from bigrabbit.guards import offers_gguf_guard, offers_guard
+from bigrabbit.hub import FLASH_NEXT_DRAFT, GLIMMER_DRAFT, QWEN4_DRAFT
 
 GIB = 1 << 30
 
@@ -44,6 +45,7 @@ class Version:
     revision: str | None = None
     nowag_bits: int = 0
     required: tuple[str, ...] = ()
+    draft: tuple[str, str] | None = None
 
     def missing_files(self, root: Path) -> tuple[str, ...]:
         return tuple(name for name in self.required
@@ -80,23 +82,26 @@ QWEN = "unsloth/Qwen4-35B-A3B-GGUF"
 TOKENIZER_COMPAT = ("tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json")
 DEFAULT_MODEL = "Samfisheryu/Qwen3.8-flash-next-nowag-2bit"
 
+_flash = partial(Version, draft=FLASH_NEXT_DRAFT)
+_qwen4 = partial(Version, draft=QWEN4_DRAFT)
+
 # Different releases of the same quantization can have incompatible tensor layouts.
 CATALOG = {
     "Qwen3.8-Flash-Next": (
-        Version("2-bit", DEFAULT_MODEL, 91.6, nowag_bits=2),
-        Version("UD-Q4_K_XL", FLASH, 103.7, 4),
-        Version("UD-IQ3_XXS", FLASH, 77.9, 4, "681a69fde6ae9334a7f9405718a21fd4c85dc79a"),
-        Version("UD-IQ3_XXS", FLASH, 76.3, 3, "f4286609079916ed607e9516f511070ab987430d"),
-        Version("NVFP4", "RadixArk/Qwen3.8-Flash-Next-NVFP4", 126),
-        Version("IQ2_XS", "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", 63.4, 2,
+        _flash("2-bit", DEFAULT_MODEL, 91.6, nowag_bits=2),
+        _flash("UD-Q4_K_XL", FLASH, 103.7, 4),
+        _flash("UD-IQ3_XXS", FLASH, 77.9, 4, "681a69fde6ae9334a7f9405718a21fd4c85dc79a"),
+        _flash("UD-IQ3_XXS", FLASH, 76.3, 3, "f4286609079916ed607e9516f511070ab987430d"),
+        _flash("NVFP4", "RadixArk/Qwen3.8-Flash-Next-NVFP4", 126),
+        _flash("IQ2_XS", "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", 63.4, 2,
                 "ed59f92082b1e93c0e96d60a8b11aab089b52f09"),
     ),
     "Qwen4-35B-A3B": (
-        Version("UD-Q4_K_XL", QWEN, 33.8, 2),
-        Version("UD-IQ3_XXS", QWEN, 26.8, 2),
-        Version("FP8", "Qwen/Qwen4-35B-A3B-FP8", 56.1, required=TOKENIZER_COMPAT),
-        Version("NVFP4", "RadixArk/Qwen4-35B-A3B-NVFP4", 43.7, required=TOKENIZER_COMPAT),
-        Version("BF16", "Qwen/Qwen4-35B-A3B", 105.9, required=TOKENIZER_COMPAT),
+        _qwen4("UD-Q4_K_XL", QWEN, 33.8, 2),
+        _qwen4("UD-IQ3_XXS", QWEN, 26.8, 2),
+        _qwen4("FP8", "Qwen/Qwen4-35B-A3B-FP8", 56.1, required=TOKENIZER_COMPAT),
+        _qwen4("NVFP4", "RadixArk/Qwen4-35B-A3B-NVFP4", 43.7, required=TOKENIZER_COMPAT),
+        _qwen4("BF16", "Qwen/Qwen4-35B-A3B", 105.9, required=TOKENIZER_COMPAT),
     ),
     "GLM-5.3-Flash": (
         Version("UD-Q4_K_XL", "unsloth/GLM-5.3-Flash-GGUF", 186, 6),
@@ -104,6 +109,11 @@ CATALOG = {
     ),
 }
 VERSIONS = {(v.repo, v.first): v for family in CATALOG.values() for v in family}
+# The picker lists only some of the checkpoints accepted by --model.
+DRAFTS = {key: v.draft for v in VERSIONS.values() if v.draft
+          for key in (v.repo, Path(v.first).name) if key}
+DRAFTS["meta-models/Muse-Glimmer-1.5-30B"] = GLIMMER_DRAFT
+DRAFT_SIZES = {QWEN4_DRAFT: "229 MiB", FLASH_NEXT_DRAFT: "345 MiB", GLIMMER_DRAFT: "1.75 GiB"}
 
 
 @dataclass(frozen=True)

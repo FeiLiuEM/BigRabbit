@@ -42,8 +42,10 @@ curl http://127.0.0.1:1919/v1/stats
 | `cuda_graph` | 对象 | 包含 `enabled`、各阶段（`target_decode`、`draft`、`verify`、`commit`）的图重放次数、`speculative_eager`（推测解码中未用图的前向计算次数）、`replay_shapes[]`（`phase`、`batch_size`、`query_tokens`、`physical_query_tokens`、`replays`）、`capture_seconds` 和捕获的图额外占用的 `extra_reserved_bytes`。 | 始终可用 |
 | `gdn_replayssm` | 对象 | 实验性 ReplaySSM 草稿生成器的状态，包括 `active`、token 计数和刷新次数。 | 始终可用。仅显式指定 `--speculative-num-steps` 时 `active` 为 true，否则为 false，计数器为 0 |
 | `execution.requested` | 对象 | 命令行请求的配置，包括 `batching_policy`、`speculative_method`、`speculative_num_steps`、`speculative_draft_model_path`、`mtp_experts`、`speculative_phase`、`dense_quant`、`embedding_placement`、`kv_dtype`、`kv_placement`。 | 始终可用 |
-| `execution.effective` | 对象或 null | 工作进程实际采用的配置。包括 `moe_backend`（稠密模型为 null）、`moe_hybrid_fetch_fraction`（大量专家未命中时的分流比例）、`moe_hybrid_fetch_costs_us`（实测的固定耗时和每个专家的耗时，单位为 µs。通过 PCIe 调入对应 `c_pcie`/`t_pcie`，未命中后在 CPU 上计算对应 `c_cpu`/`t_cpu`。TP > 1 时取各 rank 的均值，所有 rank 共用）、`batching_policy`、`dense_quant`（GGUF 模型为 `gguf`，投影计算按文件中每个张量的存储类型运行，如 Q8_0、Q4_K 等）、`embedding_placement`、`kv_dtype`、`kv_placement`、`drafter`、`mtp_experts`（未用 MTP 生成草稿时为 null）、`speculative_num_steps`、`speculative_phase`（未启用推测解码时为 null）、`thinking_budget_ratio`（无推理解析器时为 null）、`cuda_graph.batch_sizes`、`cuda_graph.speculative`。 | 就绪后，此前为 null |
+| `execution.effective` | 对象或 null | 工作进程实际采用的配置。包括 `moe_backend`（稠密模型为 null）、`moe_hybrid_fetch_fraction`（大量专家未命中时的分流比例）、`moe_hybrid_fetch_costs_us`（实测的固定耗时和每个专家的耗时，单位为 µs。通过 PCIe 调入对应 `c_pcie`/`t_pcie`，未命中后在 CPU 上计算对应 `c_cpu`/`t_cpu`。TP > 1 时取各 rank 的均值，所有 rank 共用）、`batching_policy`、`dense_quant`（GGUF 模型为 `gguf`，投影计算按文件中每个张量的存储类型运行，如 Q8_0、Q4_K 等）、`embedding_placement`、`kv_dtype`、`kv_placement`、`drafter`、`mtp_experts`（未用 MTP 生成草稿时为 null）、`speculative_num_steps`、`speculative_phase`（未启用推测解码时为 null）、`thinking_budget_ratio`（既无推理解析器也未使用分段回复时为 null）、`cuda_graph.batch_sizes`、`cuda_graph.speculative`。 | 就绪后，此前为 null |
 | `cuda_graph.hybrid_replay[]` | 列表 | 每种可选图的单请求目标形状一项。`phase` 是阶段，`rows` 是实际图行数，`comparisons` 是已完成的比较次数。`selected` 为最近一次选中的 `mixed` 或 `fetch_all`，首次决定前为 `measuring`。 | 就绪后 |
+| `execution.effective.speculative_max_requests` | 整数或 null | 同时解码的请求数超过此值时停止起草。null 表示没有单独的起草并发上限，或投机已关闭，可通过 `speculative.enabled` 区分。 | 就绪后 |
+| `execution.effective.cuda_graph.speculative_max_bs` | 整数 | 投机 CUDA 图能覆盖的最大批量，0 表示未捕获投机图。超出图覆盖范围仍可直接起草和验证。 | 就绪后 |
 | `execution.effective.moe_hybrid_fetch_costs_us` | 对象 | `by_pool` 依次给出并行时的 PCIe 固定成本、单价、CPU 固定成本和单价。`standalone_by_pool` 为两边独占单价，`t_cpu_by_rows_by_pool` 为 1 至 8 行的 CPU 单价。多种布局共享一个池时，池级数据为首种布局，`by_layout` 分列各布局的价格和层号。 | 有实测价格的 hybrid |
 | `execution.fallback_reasons[]` | 列表 | 每项未能按请求配置执行而自动回退的功能对应一条 `{feature, reason, detail}`。 | 始终可用，无回退时为 `[]` |
 | `execution.resources` | 对象或 null | 当前占用的缓冲区，包括 `host_tables`（`rank`、`requested_backend`、`effective_backend`、`fallback_reason`、`resident_value_bytes`、`tables[]`）、`speculative_graph_reserved_bytes`、`cuda_graph_device_bytes`、`cpu_executor_pinned_io_bytes`、`expert_kernels`（专家内核未上报时为 null）。 | 就绪后 |
@@ -54,15 +56,15 @@ curl http://127.0.0.1:1919/v1/stats
 | `speculative.verify_steps`、`.verify_positions`、`.verify_physical_positions` | 整数 | 分别为验证阶段的前向计算次数、验证的位置数和填充后实际执行的位置数。 | 始终可用 |
 | `speculative.verify_rounds`、`.verify_requests` | 对象 | 分 `inwave` 和 `outwave` 统计验证轮数及覆盖的请求数。 | 始终可用 |
 | `speculative.fallback_requests` | 对象 | 从推测解码回退到自回归解码的请求数，按原因统计。 | 始终可用 |
-| `speculative.clipped_requests` | 对象 | 推测解码时缩短了草稿的请求数，按 `tail`（请求自身输出到达末尾）和 `capacity`（容量限制）分类。 | 就绪后 |
+| `speculative.clipped_requests` | 对象 | 推测解码时缩短了草稿的请求数，按原因分类。`tail` 表示接近输出上限，`capacity` 表示资源不足，`thinking_budget` 表示即将达到思考预算，需要判断是否转入正文。 | 就绪后 |
 | `speculative.state_slot_stops` | 整数 | 因缺少线性注意力状态槽位而停止的推测解码步数。 | 就绪后 |
 | `speculative.windows` | 对象 | 按批大小划分的解码统计窗口，每个窗口分别汇总 `ar` 和 `draft` 的耗时（`gpu_ms`、`wall_ms`、`completion_ms`）、行数、token 数和 MoE 专家行数。专家指标包括 `expert_active`、`expert_misses`、`expert_fetched`（在 GEMM 矩阵乘法前通过 PCIe 拷入）和 `expert_admitted`（先在 CPU 上计算，再拷入供下一步使用）。`expert_supplied` 等于 `expert_misses`。混合模式的诊断计数器 `expert_replaced_recent` 和 `expert_missed_again` 见下文。 | 始终可用 |
-| `speculative.draft_length_histogram[]` | 整数列表 | 下标 `n` 处的值表示接受了 `n` 个草稿 token 的步数。列表长度为 `max_draft_steps + 1`。 | 始终可用 |
+| `speculative.draft_length_histogram[]` | 整数列表 | 下标 `n` 处的值表示单个请求在一轮中提出了 `n` 个草稿 token 的次数，不论是否被接受。列表长度为 `max_draft_steps + 1`。 | 始终可用 |
 | `scheduling` | 对象或 null | 包括 `policy.requested`/`policy.effective`、已完成的波次数 `waves`、加入波次的解码请求组数 `rides`、最近一个波次的规模 `last_wave` 以及下列计数器。 | 启用 `wave` 组批、并发策略或提前预填时可用（默认配置），否则为 null |
 | `scheduling.prefetch_attempts`、`.prefetch_successes`、`.prefetch_skipped_capacity` | 整数 | 每次切换专家组计一次预取尝试，与分块数无关。另统计预取成功次数，以及因无法同时容纳两组专家而跳过预取的次数。 | 按波次组批时 |
 | `scheduling.last_wave.prefetch` | 布尔值 | 本波次一旦成功预取过至少一个后续专家组，即为 true。 | 首个波次开始后 |
-| `scheduling.concurrency.aimd` | 对象 | AIMD 策略的 `target`、`origin`（用于评估本次尝试的基准目标）、`phase`（`probe` 或 `climb`）、`rounds`、`halvings`、`paused`、`history`（最近 32 次尝试 `{phase, origin, tried, before, tokens_per_s, after, won}` 及事件 `{event, target, next}`）。详见[并发控制](cli.md#并发控制)。 | `--concurrency-control aimd` |
-| `scheduling.concurrency.learn` | 对象 | 学习器的 `phase`（`start`、`init`、`follow`）、`k_b`、`k_a`、`first_round`、`rounds`、`target`、`paused`、`reverts`、`reason`、`beyond_tolerance`、`deviations`、`last_round`、`prices`（`miss_ms`、`read_ms`）、`alpha`、`beta`、`samples`、`base`、`ms_per_token`、`banned`、`noise`。 | `--concurrency-control learn` |
+| `scheduling.concurrency.aimd` | 对象 | AIMD 策略的 `target`、`origin`（已定的上限，尝试获胜时被替换，只在尝试期间与 `target` 不同；在 `history` 中为尝试之前实际运行的请求数）、`phase`（`probe`、`climb` 或 `fixed`）、`rounds`、`halvings`、`paused`、`history`（最近 32 次尝试 `{phase, origin, tried, before, tokens_per_s, after, won}` 及事件 `{event, target, next}`）。详见[并发控制](cli.md#并发控制)。 | `--concurrency-control aimd` |
+| `scheduling.concurrency.learn` | 对象 | 学习器的 `phase`（`start`、`follow`）、`rounds`、`target`、`paused`、`reason`、`beyond_tolerance`、`deviations`、`last_round`、`prices`（`miss_ms`、`read_ms`）、`alpha`、`beta`、`samples`、`base`、`ms_per_token`。 | `--concurrency-control learn` |
 | `scheduling.concurrency.prefill_ahead` | 对象 | `asks`、`prefetched`（已暂存到主机内存的提示词数）、`prefetch_restored`、`prefetch_lost`、`parked`（当前暂存数）、`last_park_s`。 | `--prefill-ahead on` |
 | `scheduling.concurrency.switched` | 列表 | 每个被 AIMD 替换的策略对应一条 `{from, to, reason}`。 | 发生策略替换后 |
 | `engine` | 对象或 null | 调度器上报的引擎累计计数器，工作时约每秒上报一次，进入空闲时再上报一次，详见[引擎输出与各阶段速率](#引擎输出与各阶段速率)。同一份报告也会刷新 `speculative`、`cuda_graph`、`gdn_replayssm`、`shared_pool` 和 `vram_bytes`。除这份报告外，只有生成回复会刷新这些字段，因此即使 Safety 暂存输出，这些字段仍会持续更新。字段包括 `sample_time_s`（与顶层 `sample_time_s` 使用同一单调时钟）、`sample_age_s`（顶层 `sample_time_s` 减去引擎采样时间）、`output_tokens_total`、`held_tokens`（当前仍在运行的请求中，引擎已保留、Safety 尚未放行的输出量。该值不累加，没有生效的 Safety 方案时为 0）、`wave_prefill_rows_total`、`wave_seconds_total`、`decode_tokens_total`、`rider_tokens_total`、`decode_seconds_total`。未启用 Safety 方案时 `safety` 为 null，否则记录监控器每次提交占用调度器的时间：`commits_total`、`commit_ms_total` 及其各阶段 `drain_ms_total`（送达并分发观测行）、`rows_ms_total`（组装各请求的行）、`attention_ms_total`（按页汇总注意力）、`score_ms_total`（探针打分）和 `policy_ms_total`（策略与报告）。用某个计数器的增量除以 `commits_total` 的增量，即得每轮耗时。 | 在服务端收到首份引擎报告前为 null（表示缺少数据，不能按 0 解读）。首份报告可能到第一次生成请求时才到达 |
@@ -113,6 +115,9 @@ curl http://127.0.0.1:1919/v1/stats
 `expert_lent_slots`/`expert_lent_bytes` 表示在此基础上当前额外借给专家的槽位和字节数。
 当前可用的专家槽位数为 `expert_owned_slots + expert_lent_slots - prefill_claimed_slots`，占用字节数同理，也要扣除 `prefill_claimed_bytes`。
 `expert_address_slots` 只表示预留的地址容量，不能据此判断物理显存中的常驻量。要跟踪常驻量的变化，请查看这些计数器和各 rank 的快照。`geometry.experts` 只记录启动或重建时的状态。
+
+在放不下整个模型的 GPU 上使用 `--dense-split auto` 时，这里改为报告前馈层：`weight_layers` 是总层数，`weight_lent_layers` 是当前完全在 GPU 上的层数，`weight_lent_bytes` 是它们占用的显存。
+`weight_loans` 和 `weight_recalls` 分别统计放回和让出的次数，一次可能涉及多层。
 
 在 `prefix_cache.runtime.components` 下，`page_table` 和 `token_pool` 分别用 `address_bytes` 和 `held_bytes` 报告预留的虚拟地址空间大小和占用的物理块大小。
 上下文长度为一百万个 token（1,048,576）时，每个活跃行在每张表中占 4 MiB。没有请求时，按 2 MiB 的块粒度分配，两条固定行在每张表中共占 8 MiB。
@@ -415,11 +420,13 @@ Messages 在 `message_stop` 前的 `message_delta` 事件中发送（`message_st
 
 自动分配专家槽位时，预填临时区与专家共用一组固定槽位。启动时，服务会用一个完整的预填分块测量分配器实际占用的整段显存。
 匹配前缀后，服务会为未命中的输入、同批解码、KV 和请求状态一起申请空间。
-固定区不够时，先借统一池的空闲块，再收回借给专家缓存的额外槽位。仍然放不下就缩小本次预填分块。
+使用 `kv-hybrid` 时，固定区不够就先用统一池的空闲块，再优先释放超过读者额度且已有主机副本的历史页，
+然后收回借给专家缓存的额外槽位。空间仍不够时，可淘汰冷前缀、释放额度内已有备份的页，也可缩小预填分块重试。
 即使还有请求排队，已完成的批次也会归还不再使用的块。各专家池都保留执行所需的最低容量。
 
 `GET /v1/cache/status` 的 `prefix_cache.runtime` 分开报告这两部分。
 
+- `oom_requeued` 累计统计预填显存不足后重新排队的解码请求数。一次故障可能计入多条请求，后续重建失败或取消也保留计数。
 - `prefill_reserved_slots` 表示固定临时区可用的槽位数。`prefill_claimed_slots`、`prefill_claimed_per_pool`
   和 `prefill_claimed_bytes` 分别记录当前占用的总槽位数、各池槽位数和字节数。`prefill_claims` 和 `prefill_returns` 统计借用和归还次数。
 - `prefill_borrowed_bytes` 和 `prefill_borrowed_peak_bytes` 只统计**额外借用**的当前字节数和峰值。

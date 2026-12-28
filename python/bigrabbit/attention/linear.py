@@ -145,16 +145,24 @@ def build_fla_metadata(batch: "Batch", device: torch.device) -> FLAMetadata:
         reqs = batch.reqs
         cu_seqlens = (batch.query_indptr_device if batch.query_indptr_device is not None
                       else to([0, *(r.extend_len for r in reqs)]).cumsum_(0))
-        rows = to(replay.record_rows(reqs))
-        if batch.query_indptr_device is not None and replay.verify_states:
+        records = replay.record_rows(reqs)
+        packed = batch.query_indptr_device is not None and replay.verify_states
+        if packed:
             width = next(iter(replay.verify_states.values())).shape[2] - 1
-            active = torch.arange(batch.positions.numel(), device=device) < cu_seqlens[-1]
-            batch.verify_records = (
-                torch.where(active, rows[batch.query_requests_device], 0).long(),
-                torch.where(active, batch.positions % width, width).long())
+        if packed and len(reqs) == 1:
+            from bigrabbit.kernel.triton.verify_staging import single_state
+
+            slots, rows, batch.verify_records = single_state(
+                batch.positions, cu_seqlens, gdn_slot(reqs[0]), records[0], width)
+        else:
+            slots, rows = to([[gdn_slot(r) for r in reqs], records])
+            if packed:
+                active = torch.arange(batch.positions.numel(), device=device) < cu_seqlens[-1]
+                batch.verify_records = (
+                    torch.where(active, rows[batch.query_requests_device], 0).long(),
+                    torch.where(active, batch.positions % width, width).long())
         return FLAMetadata(decode=FLAPathMetadata(
-            cu_seqlens=cu_seqlens, cache_indices=to([gdn_slot(r) for r in reqs]),
-            rows=rows, speculative=True))
+            cu_seqlens=cu_seqlens, cache_indices=slots, rows=rows, speculative=True))
 
     decode = build_decode(batch.decode_reqs) if batch.has_decode else None
     prefill = build_prefill(batch.prefill_reqs) if batch.has_prefill else None
@@ -336,13 +344,15 @@ class ReplaySpeculativeGraphs:
             batch.verify_records = (self.record_rows[:tokens], self.record_inputs[:tokens])
 
     def prepare_replay(self, batch, physical_tokens):
+        import triton
+        from bigrabbit.kernel.triton.verify_staging import stage_records_kernel
+
         bs, source = batch.size, batch.fla_metadata.decode
-        self.cu[: bs + 1].copy_(source.cu_seqlens)
-        self.slots[:bs].copy_(source.cache_indices)
-        self.rows[:bs].copy_(source.rows)
-        if batch.verify_records is not None:
-            rows, inputs = batch.verify_records
-            self.record_rows[: rows.numel()].copy_(rows)
-            self.record_inputs[: rows.numel()].copy_(inputs)
-            self.record_rows[rows.numel():].zero_()
-            self.record_inputs[rows.numel():].fill_(self.sink)
+        rows, inputs = batch.verify_records or (None, None)
+        # A graph shared by row count may visit extra requests, at most one per physical row.
+        slots = min(physical_tokens, self.rows.numel())
+        stage_records_kernel[(triton.cdiv(physical_tokens + 1, 128),)](
+            source.cu_seqlens, source.cache_indices, source.rows, rows, inputs,
+            self.cu, self.slots, self.rows, self.record_rows, self.record_inputs, bs,
+            rows.numel() if rows is not None else 0, slots, physical_tokens,
+            self.pool.padding_slot, self.sink, 128)

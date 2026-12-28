@@ -18,6 +18,16 @@ def empty_draft(batch, device, history=None):
                        [0] * batch.size, torch.empty(batch.size, 0, device=device), history)
 
 
+def capture_widths(requests: int, tokens: int, max_width: int) -> list[int]:
+    """Pack dummy draft and verify queries, leaving one anchor per request."""
+    remaining, widths = tokens - requests, []
+    for _ in range(requests):
+        extra = min(remaining, max_width - 1)
+        widths.append(1 + extra)
+        remaining -= extra
+    return widths
+
+
 def proposal_confidence(logits, tokens, probabilities, greedy=None):
     """Greedy token probability or the sampling distribution's peak before the draw.
 

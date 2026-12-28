@@ -25,17 +25,18 @@ from typing import ClassVar, Sequence
 
 import torch
 from bigrabbit.kernel.triton.kv_int8 import store_kv_int8
+from bigrabbit.quant.kv import SCALE_DTYPE
+from bigrabbit.utils import div_ceil
 
 from .mha_pool import MHAKVCache
 from .residency import HOST_PLACEMENTS, HostKV
 
 _INDEX_DTYPE_BYTES = 2  # spec_kv_bytes_per_token budgets the slab in the 2-byte compute dtype
-_SCALE_DTYPE = torch.bfloat16
 
 
 class QSAKVCache(MHAKVCache):
     kv_codecs: ClassVar[tuple[str, ...]] = ("bf16", "int8")
-    kv_placements = ("gpu", *HOST_PLACEMENTS)
+    kv_placements = (*HOST_PLACEMENTS, "gpu")
 
     def __init__(
         self,
@@ -55,6 +56,7 @@ class QSAKVCache(MHAKVCache):
         kv_placement: str = "gpu",
         runtime=None,
         rope_axes: int = 0,
+        kv_soft_limit: int | None = None,
     ) -> None:
         if index_ratio < 1 or page_size % index_ratio:
             raise ValueError(
@@ -75,6 +77,7 @@ class QSAKVCache(MHAKVCache):
         self.rope_positions = None
         self._int8 = kv_dtype == "int8"
         self._placement = kv_placement
+        self._soft_pages = div_ceil(kv_soft_limit or 16384, page_size) if kv_placement == "kv-hybrid" else 0
         self.residency = None
         super().__init__(
             num_kv_heads=num_kv_heads,
@@ -117,7 +120,7 @@ class QSAKVCache(MHAKVCache):
         )
         # [K|V, layer, page, token, head] scales of the int8 codec; None under the bf16 codec.
         self._scale_buffer = (
-            torch.empty(self._kv_buffer.shape[:-1], dtype=_SCALE_DTYPE, device=self._device)
+            torch.empty(self._kv_buffer.shape[:-1], dtype=SCALE_DTYPE, device=self._device)
             if self._int8 else None
         )
 
@@ -146,12 +149,12 @@ class QSAKVCache(MHAKVCache):
         self._scale_buffer = None
         if self._int8:
             self._scale_buffer, scales = banked(
-                runtime, "kv_scale", self._kv_buffer.shape[:-1], _SCALE_DTYPE)
+                runtime, "kv_scale", self._kv_buffer.shape[:-1], SCALE_DTYPE)
             payload_banks += scales
         if self._placement in HOST_PLACEMENTS:
             if self.residency is None:
                 self.residency = HostKV(self, runtime, payload_banks,
-                                        concurrent=self._placement == "tiered")
+                                        concurrent=self._placement != "kv-gpu-first", soft_pages=self._soft_pages)
             else:
                 self.residency.rebuild(runtime, payload_banks)
             self.banks = index_banks + self.residency.banks
@@ -181,7 +184,7 @@ class QSAKVCache(MHAKVCache):
             banks.append((1, (1 if cls.latent else 2) * spec.num_layers * cells * spec.head_dim
                           * (1 if int8 else config.dtype.itemsize)))
             if int8:
-                banks.append((1, 2 * spec.num_layers * cells * _SCALE_DTYPE.itemsize))
+                banks.append((1, 2 * spec.num_layers * cells * SCALE_DTYPE.itemsize))
         return banks
 
     @classmethod
@@ -269,7 +272,6 @@ class QSAKVCache(MHAKVCache):
                       self._scale_buffer[1, dense].view(-1, heads))
 
     def k_scale(self, layer_id: int) -> torch.Tensor | None:
-        """INT8 codec: ``[pages, page_size, heads]`` K scales of ``layer_id``; None under bf16."""
         return None if self._scale_buffer is None else self._scale_buffer[0, self._dense(layer_id)]
 
     def v_scale(self, layer_id: int) -> torch.Tensor | None:

@@ -13,7 +13,7 @@ from bigrabbit.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_v
 from bigrabbit.kernel.triton.fp8_block_linear import Fp8BlockColMerged
 from bigrabbit.kernel.triton.fp8_pertensor_linear import Fp8PerTensorColMerged
 from bigrabbit.kernel.triton.gdn_replay import (
-    gdn_replay, gdn_replay_advance, gdn_replay_conv, gdn_replay_fold)
+    gdn_replay, gdn_replay_advance, gdn_replay_fold)
 from bigrabbit.models.quant_linear import make_col_merged_quant, make_row_parallel_quant
 from bigrabbit.utils import div_even
 
@@ -42,6 +42,12 @@ class _GatedRMSNorm(BaseOP):
 
     def forward(self, x: torch.Tensor, z: torch.Tensor, q8_1: torch.Tensor | None = None,
                 q8_1_heads: int = 1, q8_1_tile: int = 1) -> torch.Tensor:
+        if (self.activation == "sigmoid" and q8_1 is None and x.is_cuda and x.dtype == z.dtype == torch.bfloat16
+                and 1 <= len(x) <= 8 and x.shape[1:] == (32, 128) and x.is_contiguous()
+                and z.stride()[1:] == (128, 1) and self.weight.is_contiguous()):
+            from bigrabbit.kernel.triton.gdn_norm import gate128
+
+            return gate128(x, z, self.weight, self.eps)
         from bigrabbit.kernel.fla import rms_norm_gated
 
         return rms_norm_gated(
@@ -73,15 +79,21 @@ class DeltaRuleLayer(BaseOP):
         self.value_dim = num_v_heads * head_v_dim
         self.conv_dim = 2 * self.key_dim + self.value_dim
 
-    def _conv_prefill(self, conv_in, pool, cu_seqlens, cache_indices, has_initial_state) -> torch.Tensor:
-        """Varlen causal conv (fused sgl_kernel) with silu; reads/updates each request's
-        conv state in place by ``cache_indices`` slot. ``conv_in`` [total, conv_dim].
-        ``cu_seqlens`` / ``cache_indices`` / ``has_initial_state`` come from FLAMetadata."""
-        li = pool.local_index(self.layer_id)
-        x = conv_in.transpose(0, 1).contiguous()  # [conv_dim, total]
-        out = causal_conv1d_varlen(x, self._conv_weight(), pool.conv_states[li],
-                                   cu_seqlens, cache_indices, has_initial_state)
-        return out.transpose(0, 1)  # [total, conv_dim]
+    def _conv_prefill(self, conv_in, state, fla, dtype):
+        weight = self._conv_weight()
+        if (conv_in.is_cuda and fla.cache_indices.numel() == 1 and fla.has_initial_state is not None and len(conv_in) >= 4
+                and self.key_dim % 128 == self.value_dim % 128 == 0 and conv_in.stride(1) == 1
+                and conv_in.dtype == weight.dtype == dtype == torch.bfloat16
+                and weight.shape[1] == 4 and weight.is_contiguous()):
+            from bigrabbit.kernel.triton.conv_prefill import conv_prefill
+
+            q, k, v = conv_prefill(conv_in, weight, state, fla.cache_indices,
+                                    fla.has_initial_state, self.key_dim)
+            return (q.view(1, len(q), -1, self.head_k_dim), k.view(1, len(k), -1, self.head_k_dim),
+                    v.view(1, len(v), -1, self.head_v_dim))
+        x = conv_in.transpose(0, 1).contiguous()
+        out = causal_conv1d_varlen(x, weight, state, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state)
+        return self._qkv(out.transpose(0, 1), (1, len(conv_in)), dtype)
 
     def _conv_decode(self, conv_in: torch.Tensor, table_idx: torch.Tensor, pool) -> torch.Tensor:
         """Single-token causal conv update (fused sgl_kernel) by ``table_idx`` slot;
@@ -153,10 +165,7 @@ class DeltaRuleLayer(BaseOP):
 
         rec = pool.recurrent_states[li]
         fla.keep_start(rec, pool.conv_states[li])
-        mixed = self._conv_prefill(
-            conv_in, pool, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state
-        )
-        q, k, v = self._qkv(mixed, (1, mixed.shape[0]), dtype)
+        q, k, v = self._conv_prefill(conv_in, pool.conv_states[li], fla, dtype)
         if fla.fresh_state_indices is not None:
             rec.index_fill_(0, fla.fresh_state_indices, 0.0)
         checkpoints = None
@@ -314,15 +323,13 @@ class GatedDeltaNet(DeltaRuleLayer):
             gdn_replay_fold(pool.recurrent_states, replay.u, replay.k, replay.g, replay.start,
                             fla.rows, fla.cache_indices, fla.cache_indices, positions, 1)
             gdn_replay_advance(replay.start, replay.stats, fla.rows, positions, 1, replay.ring)
-        if fla.speculative:
-            mixed = gdn_replay_conv(conv_in, self._conv_weight(), replay.window[li],
-                                    fla.cu_seqlens, fla.rows, positions)
-        else:
-            mixed = self._conv_decode(conv_in, fla.cache_indices, pool)
+        if not fla.speculative:
+            conv_in = self._conv_decode(conv_in, fla.cache_indices, pool)
         return gdn_replay(
-            mixed, a, b, self.A_log, self.dt_bias, pool.recurrent_states[li], replay.u[li],
+            conv_in, a, b, self.A_log, self.dt_bias, pool.recurrent_states[li], replay.u[li],
             replay.k[li], replay.g[li], replay.start, fla.cu_seqlens, fla.cache_indices,
             fla.rows, positions, self.head_k_dim ** -0.5,
+            conv=(self._conv_weight(), replay.window[li]) if fla.speculative else None,
         )
 
     def _chunk(self, q, k, v, a, b, state, fla, checkpoints):
@@ -348,8 +355,8 @@ class GatedDeltaNet(DeltaRuleLayer):
         else:
             proj = self.in_proj.forward(hidden_states)
             conv_in, z, b, a = torch.split(proj, self._in_proj_split, dim=-1)
-        core_out = self._core(conv_in, a, b, hidden_states.dtype).reshape(-1, self.head_v_dim)
-        z = z.reshape(-1, self.head_v_dim)
+        core_out = self._core(conv_in, a, b, hidden_states.dtype)
+        z = z.view_as(core_out)
         r = self.num_v_heads // self.num_k_heads if self._out_heads_tiled else 1
         q = self._q8_1_rows(total, hidden_states.device)
         out = self.norm.forward(core_out, z, q, self.num_v_heads, r).reshape(total, -1)

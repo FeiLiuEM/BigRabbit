@@ -35,7 +35,8 @@ def _capture_slots(req):
 def _pend(ids):
     # int32 to match production Req.input_ids dtype (fast_compare_key needs consistent dtype)
     t = torch.tensor(ids, dtype=torch.int32)
-    return SimpleNamespace(input_ids=t, input_len=len(ids), mm_embeds=None, cache_group="")
+    return SimpleNamespace(input_ids=t, input_len=len(ids), prompt_len=len(ids),
+                           mm_embeds=None, cache_group="")
 
 
 def test_hybrid_cache_manager_donate_then_hit():

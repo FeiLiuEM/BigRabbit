@@ -274,22 +274,24 @@ def _hc_combine_norm_kernel(
     stride_q,
     HC_DIM: tl.constexpr,
     HC: tl.constexpr,
+    EARLY_WEIGHT: tl.constexpr,
+    GROUPED: tl.constexpr,
     W_SHARED: tl.constexpr,
     EPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     Q8_1: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
-    HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
     NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK_SIZE)
     NUM_TILES_PAD: tl.constexpr = triton.next_power_of_2(NUM_TILES)
 
     row = tl.program_id(0).to(tl.int64)
     stream = tl.program_id(1)
-    offs_hc = tl.arange(0, HC_PAD)
-    mask_hc = offs_hc < HC
-    tile_ids = tl.arange(0, NUM_TILES_PAD)
-    offs_inner = tile_ids[:, None] * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
+    if GROUPED:
+        offs_inner = tl.arange(0, BLOCK_SIZE)
+    else:
+        tile_ids = tl.arange(0, NUM_TILES_PAD)
+        offs_inner = tile_ids[:, None] * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
     mask_inner = offs_inner < HC_DIM
     offs = stream * HC_DIM + offs_inner
     # Shared norm weights repeat across streams; per-branch weights use the
@@ -302,27 +304,30 @@ def _hc_combine_norm_kernel(
     # Start the uncached residual load first, then issue the other combine
     # loads before consuming any of them.
     res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
-    inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
+    inj = tl.load(inj_ptr + row * stride_inj + stream)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
+    if EARLY_WEIGHT:
+        w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
     inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
-    inj = tl.sum(tl.where(offs_hc == stream, inj, 0.0))
     # Round the materialized combine result before normalization. This matches
     # the unfused combine -> RMSNorm boundary.
     out = (res.to(tl.float32) + block.to(tl.float32) * inj).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
 
     out = out.to(tl.float32)
-    # Keep the two-axis reduction: flattening the padded tile is ~40% slower
-    # at decode sizes.
-    sum_sq = tl.sum(tl.sum(out * out, axis=1), axis=0)
+    # Preserve the standalone grouped norm's reduction order between layers.
+    if GROUPED:
+        sum_sq = tl.sum(out * out)
+    else:
+        sum_sq = tl.sum(tl.sum(out * out, axis=1), axis=0)
     rrms = tl.rsqrt(sum_sq / HC_DIM + EPS)
 
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
-    # Loading the weight earlier helps decode but keeps the tile live across
-    # the reduction and regresses larger batches, so defer it to the norm.
-    w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
+    # Keeping the norm weight live across the reduction hurts larger batches.
+    if not EARLY_WEIGHT:
+        w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
     y = out * rrms
     y += y * w.to(tl.float32)
     tl.store(y_ptr + row * stride_y + offs, y, mask_inner)
@@ -342,8 +347,11 @@ def hc_combine_norm(
     eps: float,
     hc_count: int,
     q8_1: bool = False,
+    *,
+    grouped: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``q8_1``: also write ggml's q8_1 rows of the normalized output (``.ggml_q8_1``)."""
+    """Use ``grouped`` for a standalone grouped_gemma_rmsnorm following hc_combine.
+    ``q8_1`` also writes ggml's q8_1 rows of the normalized output (``.ggml_q8_1``)."""
     N, DIM = residual.shape
     assert DIM % hc_count == 0
     hc_dim = DIM // hc_count
@@ -358,7 +366,7 @@ def hc_combine_norm(
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
     q = _q8_1_out(y, q8_1 and hc_dim % QK8_1.value == 0)
-    BLOCK_SIZE = 512
+    BLOCK_SIZE = triton.next_power_of_2(hc_dim) if grouped else 512
     _hc_combine_norm_kernel[(N, hc_count)](
         block_output,
         residual,
@@ -375,6 +383,8 @@ def hc_combine_norm(
         0 if q is None else q.stride(0),
         hc_dim,
         hc_count,
+        EARLY_WEIGHT=N <= 8,
+        GROUPED=grouped,
         W_SHARED=norm_weight.numel() == hc_dim,
         EPS=eps,
         BLOCK_SIZE=BLOCK_SIZE,
@@ -399,3 +409,53 @@ __all__ = [
     "hc_combine_norm",
     "hc_gate_mix",
 ]
+
+
+@triton.jit
+def _fp8_gate_mix(X, Lora, Weight, Scale, Out, m, stride, SPAN: tl.constexpr, ACTIVATED: tl.constexpr,
+                  launch_pdl: tl.constexpr):
+    i = tl.program_id(0) * 4 + tl.arange(0, 4)
+    rows = tl.arange(0, 8)
+    channels = tl.arange(0, 16)
+    n = channels // 4 * 2048 + tl.program_id(0) * 4 + channels % 4
+    total = tl.zeros((16, 8), tl.float32)
+    for s in tl.static_range(256 // SPAN):
+        partial = tl.zeros((16, 8), tl.float32)
+        for j in tl.static_range(SPAN // 128):
+            k = s * SPAN + j * 128 + tl.arange(0, 128)
+            w = tl.load(Weight + n[:, None] * 256 + k[None, :], eviction_policy="evict_first").to(tl.bfloat16)
+            if launch_pdl and s == 0 and j == 0:
+                tl.extra.cuda.gdc_wait()
+            lora = tl.load(Lora + rows[:, None] * stride + k[None, :], rows[:, None] < m, other=0.)
+            a = lora
+            if not ACTIVATED:
+                x = lora.to(tl.float32) * 0.25
+                a = (x * tl.sigmoid(x)).to(tl.bfloat16)
+            partial += tl.dot(w, tl.trans(a))
+        if s == 0:
+            total = partial
+        else:
+            total = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [total, partial],
+                                              dtype=tl.float32, is_pure=True, pack=1)
+    # Match the BF16 boundary between projection and sigmoid, then preserve stream order.
+    gates = (total * tl.load(Scale + n)[:, None]).to(tl.bfloat16)
+    even, odd = tl.split(tl.permute(tl.reshape(gates, (2, 2, 4, 8)), (2, 3, 0, 1)))
+    g0, g2 = tl.split(even)
+    g1, g3 = tl.split(odd)
+    gs = (g0, g1, g2, g3)
+    offsets = rows[None, :] * 8192 + i[:, None]
+    acc = tl.zeros((4, 8), dtype=tl.float32)
+    for s in tl.static_range(4):
+        v = tl.load(X + offsets + s * 2048, rows[None, :] < m, other=0.)
+        acc += tl.sigmoid(gs[s].to(tl.float32)) * v.to(tl.float32)
+    tl.store(Out + rows[None, :] * 2048 + i[:, None], acc * 0.25, rows[None, :] < m)
+
+
+def fp8_gate_mix(rn, lora, weight, scale, *, activated=False):
+    """Fuse SiLU, BF16×FP8 projection and four-stream HC mixing on short decode rows."""
+    m = len(rn)
+    y = rn.new_empty((m, 2048))
+    span = 128 if torch.cuda.get_device_properties(rn.device).multi_processor_count > 128 else 256
+    _fp8_gate_mix[(512,)](rn, lora, weight, scale, y, m, lora.stride(0), span, activated,
+                           launch_pdl=activated and _pdl_supported(), num_warps=1)
+    return y

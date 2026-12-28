@@ -1,6 +1,4 @@
-"""Experimental, not supported.
-
-DFlash weights and block computation; cache ownership stays with the runtime.
+"""DFlash weights and block computation; cache ownership stays with the runtime.
 
 Reference: https://github.com/z-lab/dflash/blob/main/dflash/model.py
 """
@@ -17,12 +15,20 @@ from safetensors.torch import load_file
 from torch import nn
 from torch.nn import functional as F
 
+from bigrabbit.models.gguf.dflash import dflash_config, dflash_tensors
+from bigrabbit.models.gguf.reader import is_gguf_path
+from bigrabbit.models.gguf.tensors import dequantized, fused, packed_rows
+from bigrabbit.models.gguf.types import is_quantized
+
 from .dflash2_model import CandidateSelector, GroupedDynamicCausalConv
 
 
 def read_dflash_config(path: str | Path) -> SimpleNamespace:
-    raw = json.loads((Path(path) / "config.json").read_text())
-    raw.update(raw.get("dflash_config", {}))
+    if is_gguf_path(path):
+        raw = dflash_config(path)
+    else:
+        raw = json.loads((Path(path) / "config.json").read_text())
+        raw.update(raw.get("dflash_config", {}))
     c = SimpleNamespace(**raw)
     c.is_dflash2 = "DFlash2DraftModel" in raw.get("architectures", [])
     c.head_dim = raw.get("head_dim", c.hidden_size // c.num_attention_heads)
@@ -75,6 +81,14 @@ class _Norm(nn.Module):
         return self.weight * value.to(x.dtype)
 
 
+def _pack(*projections):
+    # The original checkpoint parameters remain views of the packed rows.
+    weight = torch.cat([p.weight for p in projections])
+    for p, rows in zip(projections, weight.split([p.out_features for p in projections])):
+        p.weight = nn.Parameter(rows, requires_grad=False)
+    return weight
+
+
 class _Attention(nn.Module):
     def __init__(self, config: SimpleNamespace):
         super().__init__()
@@ -87,11 +101,26 @@ class _Attention(nn.Module):
         self.o_proj = nn.Linear(q_width, config.hidden_size, bias=config.attention_bias)
         self.q_norm = _Norm(self.head_dim, config.rms_norm_eps)
         self.k_norm = _Norm(self.head_dim, config.rms_norm_eps)
+        self.register_buffer("qkv_weight", None, persistent=False)
 
-    def kv(self, hidden: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]):
+    def project(self, hidden, rotary, *, with_query):
         shape = (hidden.shape[0], -1, self.head_dim)
-        key = self.k_norm(self.k_proj(hidden).view(shape))
-        return _rotate(key, rotary), self.v_proj(hidden).view(shape)
+        if self.qkv_weight is not None:
+            from bigrabbit.kernel.triton.dflash_linear import linear8
+            from bigrabbit.kernel.triton.dflash_rope import norm_rope_
+
+            width = self.q_proj.out_features
+            q_heads = width // self.head_dim if with_query else 0
+            kv_heads = self.k_proj.out_features // self.head_dim
+            weight = self.qkv_weight if with_query else self.qkv_weight[width:]
+            qkv = (linear8 if with_query else F.linear)(hidden, weight).view(shape)
+            norm_rope_(qkv, self.q_norm.weight, self.k_norm.weight, self.q_norm.eps, q_heads, rotary)
+            return qkv.split((q_heads, kv_heads, kv_heads), dim=1)
+
+        key = _rotate(self.k_norm(self.k_proj(hidden).view(shape)), rotary)
+        value = self.v_proj(hidden).view(shape)
+        query = _rotate(self.q_norm(self.q_proj(hidden).view(shape)), rotary) if with_query else None
+        return query, key, value
 
 
 class _MLP(nn.Module):
@@ -100,8 +129,15 @@ class _MLP(nn.Module):
         self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+        self.register_buffer("gate_up_weight", None, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.gate_up_weight is not None:
+            from bigrabbit.kernel.triton.activation import silu_and_mul
+            from bigrabbit.kernel.triton.dflash_linear import linear8
+
+            gate_up = F.linear(x, self.gate_up_weight)
+            return linear8(silu_and_mul(gate_up, round_before_mul=True), self.down_proj.weight)
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -145,7 +181,6 @@ class DFlashModel(nn.Module):
         if dense_quant not in ("bf16", "fp8", "nvfp4"):
             raise ValueError("DFlash dense_quant must be bf16, fp8 or nvfp4")
         self.dense_quant = dense_quant
-        path = Path(path)
         self.config = c = read_dflash_config(path)
         self.is_dflash2 = c.is_dflash2
         self.target_layer_ids = c.target_layer_ids
@@ -167,9 +202,11 @@ class DFlashModel(nn.Module):
                 self.candidate_selector = CandidateSelector(c)
         weights = {}
         codebooks = {f"candidate_selector.{name}_codebook" for name in ("predecessor", "successor")}
-        for file in sorted(path.glob("*.safetensors")):
+        for file in sorted(Path(path).glob("*.safetensors")):
             weights.update({f"{name}.weight" if name in codebooks else name: value.to(device=device, dtype=dtype)
                             for name, value in load_file(file).items()})
+        if is_gguf_path(path):
+            self.dense_quant, weights = "gguf", self._gguf_weights(path, dtype, device)
         self.load_state_dict(weights, strict=True, assign=True)
         # Drop the loading dictionary so replaced BF16 matrices can be freed one by one.
         del weights
@@ -182,10 +219,37 @@ class DFlashModel(nn.Module):
         ))
         self.register_buffer("inv_freq", frequency, persistent=False)
         self.requires_grad_(False)
+        self.packed = (self.is_dflash2 and self.dense_quant == "bf16" and dtype == torch.bfloat16
+                       and frequency.is_cuda and c.head_dim == 128 and not c.attention_bias)
+        if self.packed:
+            for layer in self.layers:
+                attn, mlp = layer.self_attn, layer.mlp
+                attn.qkv_weight = _pack(attn.q_proj, attn.k_proj, attn.v_proj)
+                mlp.gate_up_weight = _pack(mlp.gate_proj, mlp.up_proj)
         self.eval()
         self.weight_bytes = sum(t.numel() * t.element_size() for t in self.state_dict().values())
 
+    def _gguf_weights(self, path: str, dtype: torch.dtype, device) -> dict[str, torch.Tensor]:
+        """The file's quantized projections stay packed; everything else takes ``dtype``."""
+        from .dflash_quant import GgmlDraftLinear
+
+        weights = {}
+        for name, info in dflash_tensors(path, self.config.num_hidden_layers).items():
+            module = self.get_submodule(prefix := name.rpartition(".")[0])
+            if isinstance(module, nn.Linear) and is_quantized(info.ggml_type):
+                with torch.device("meta"):
+                    self.set_submodule(prefix, GgmlDraftLinear(*info.ne, info.ggml_type))
+                packed = dict(fused(prefix, [info], [packed_rows(info)], info.ne[0]))
+                weights.update({key: value.to(device) for key, value in packed.items()})
+            else:
+                weights[name] = dequantized(info).to(device=device, dtype=dtype)
+        return weights
+
     def _rotary(self, positions: torch.Tensor, dtype: torch.dtype):
+        if self.packed:
+            from bigrabbit.kernel.triton.dflash_rope import packed_rotary
+
+            return packed_rotary(positions, self.inv_freq, dtype)
         frequencies = positions.float().unsqueeze(-1) * self.inv_freq
         frequencies = torch.cat((frequencies, frequencies), dim=-1)
         return frequencies.cos().to(dtype).unsqueeze(1), frequencies.sin().to(dtype).unsqueeze(1)
@@ -200,7 +264,7 @@ class DFlashModel(nn.Module):
         rotary = self._rotary(positions, hidden.dtype)
         for index, layer in enumerate(self.layers):
             # Context is shared across layers and does not use input_layernorm.
-            key, value = layer.self_attn.kv(hidden, rotary)
+            _, key, value = layer.self_attn.project(hidden, rotary, with_query=False)
             store(index, key, value)
 
     def forward(
@@ -217,21 +281,26 @@ class DFlashModel(nn.Module):
             normalized = layer.input_layernorm(hidden)
             if self.is_dflash2:
                 normalized, attention_kernel = layer.attention_conv.prepare(normalized, request_starts)
-            key, value = attention.kv(normalized, rotary)
-            query = attention.q_proj(normalized).view(hidden.shape[0], -1, attention.head_dim)
-            query = _rotate(attention.q_norm(query), rotary)
+            query, key, value = attention.project(normalized, rotary, with_query=True)
             output = attend(index, query, key, value).reshape(hidden.shape[0], -1)
-            output = attention.o_proj(output)
+            if self.packed:
+                from bigrabbit.kernel.triton.dflash_linear import linear8
+
+                output = linear8(output, attention.o_proj.weight)
+            else:
+                output = attention.o_proj(output)
             if self.is_dflash2:
-                output = layer.attention_conv.finish(output, attention_kernel, request_starts)
-            hidden = hidden + output
+                hidden = layer.attention_conv.finish(output, attention_kernel, request_starts, hidden)
+            else:
+                hidden = hidden + output
             normalized = layer.post_attention_layernorm(hidden)
             if self.is_dflash2:
                 normalized, mlp_kernel = layer.mlp_conv.prepare(normalized, request_starts)
             output = layer.mlp(normalized)
             if self.is_dflash2:
-                output = layer.mlp_conv.finish(output, mlp_kernel, request_starts)
-            hidden = hidden + output
+                hidden = layer.mlp_conv.finish(output, mlp_kernel, request_starts, hidden)
+            else:
+                hidden = hidden + output
         return self.norm(hidden)
 
     def select(

@@ -256,6 +256,11 @@ class LinearStatePool:
                        *(self.slot_states[spec.name] for spec in self._slot_specs if not spec.draft)):
             copy_state_slots(tensor, source, live)
 
+    @property
+    def verify_graphs_by_rows(self) -> bool:
+        """Verify graphs run past requests without rows (the replay kernels skip record row -1)."""
+        return self.replay is not None
+
     def create_speculative_graphs(self, max_batch, query_width, device):
         from bigrabbit.attention.linear import FLASpeculativeGraphs, ReplaySpeculativeGraphs
 

@@ -44,6 +44,8 @@ class BackendInfo:
     self_draft: bool = False
     speculative_graphs: bool = False
     speculative_tp: bool = False
+    # The decode graph needs a private index row for each request unless it reads the live table.
+    copies_decode_page_table: bool = True
 
 
 SUPPORTED_ATTENTION_BACKENDS = Registry[BackendCreator]("Attention Backend")
@@ -101,9 +103,11 @@ def create_fa_backend(config: ModelConfig):
     "triton",
     BackendInfo(
         supported_types=frozenset({AttnType.FULL, AttnType.SWA}),
+        copies_decode_page_table=False,
         consumes_attn_spec=True,
-        verify_types=frozenset({AttnType.FULL}),
+        verify_types=frozenset({AttnType.FULL, AttnType.SWA}),
         self_draft=True,
+        speculative_graphs=True,
     ),
 )
 def create_triton_backend(config: ModelConfig):

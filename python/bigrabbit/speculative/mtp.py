@@ -20,7 +20,7 @@ import torch
 from bigrabbit.core import Batch, get_global_ctx
 from bigrabbit.distributed import DistributedCommunicator
 from bigrabbit.kernel.triton.speculative_metadata import (
-    greedy_draft_kernel, mtp_commit_streams_kernel, mtp_commit_tail_kernel, store_tokens_kernel)
+    greedy_draft, mtp_commit_streams_kernel, mtp_commit_tail_kernel, store_tokens_kernel)
 
 from . import DraftResult, empty_draft, proposal_confidence, store_drafts
 
@@ -128,9 +128,10 @@ class MTPRuntime:
                      and c.pos is not None and r.cached_len < c.pos < r.device_len]
                     for r in reqs]
         embeddings = None
-        if batch.mm_embeds is not None:
+        if batch.mm_slices:
             from bigrabbit.models.blocks import embed_input_tokens
 
+            self.engine.embed_images(batch)
             embeddings = embed_input_tokens(self.engine.model.model.embed_tokens, batch.input_ids, batch)
         self.extend(reqs, [r.cached_len for r in reqs], [r.extend_len for r in reqs],
                     features, batch.input_ids, captures, embeddings)
@@ -257,7 +258,7 @@ class MTPRuntime:
         """Prepare one row per request before a draft can run on borrowed prefill memory."""
         if self.ints is not None:  # FP8 selection may have prepared the inputs before capture.
             return
-        capacity = self.engine.config.max_running_req
+        capacity = self.engine.tables.dummy
         device, tail = self.engine.device, self._tail()
         self.draft = self.engine.attn_backend.create_mtp_draft(self.mtp.layer_id, capacity, shift=1)
         self.ints = _IntRegions(dict(
@@ -331,9 +332,8 @@ class MTPRuntime:
             torch.add(inputs["first_positions"][:rows], step, out=inputs["step_positions"][:rows])
             inputs["step_positions"][:rows].clamp_(max=inputs["last_positions"][:rows])
             logits = self._step(rows, step == 0)
-            greedy_draft_kernel[(rows,)](
-                logits, inputs["tokens"], inputs["round_tokens"][:, step], inputs["round_confidence"][:, step],
-                logits.shape[1], logits.stride(0), inputs["round_tokens"].stride(0), BLOCK=8192, num_warps=16)
+            greedy_draft(logits, inputs["tokens"], inputs["round_tokens"][:, step],
+                         inputs["round_confidence"][:, step])
             if self.comm is not None:
                 self.comm.broadcast(inputs["tokens"][:rows])
                 inputs["round_tokens"][:rows, step].copy_(inputs["tokens"][:rows])
@@ -405,10 +405,10 @@ class MTPRuntime:
             self.round_graphs[rows] = graph
         # Bound small prefill writes by the SD workspace. AR history is inside the target graph.
         # The capture gives all
-        # rows to the dummy request, so they must fit its page-table row; larger writes (only
-        # with tiny contexts) stay eager.
+        # rows to the dummy request, so they must fit the context, where the rope table ends;
+        # larger writes (only with tiny contexts) stay eager.
         max_reqs = self.commit_reqs = sizes[-1]
-        max_rows = min(runner.speculative.max_tokens, self.engine.page_table.shape[1] - 1)
+        max_rows = min(runner.speculative.max_tokens, self.engine.max_seq_len - 1)
         device = self.engine.device
         tail = self._tail()
         self.commit_history = self._history(max_rows, max_reqs)

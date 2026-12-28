@@ -65,10 +65,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     NUM_QUERY_HEADS: tl.constexpr,
     SPLIT: tl.constexpr,
     NUM_TILES: tl.constexpr,
+    SCAN: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     INT8: tl.constexpr,
     TIERED: tl.constexpr,
+    RESOLVED: tl.constexpr,
     SHARED: tl.constexpr,
     KV_HEADS: tl.constexpr,
     OBSERVE: tl.constexpr,
@@ -105,32 +107,47 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # Dynamic bounds avoid padded main-loop iterations for uneven splits.
     split_tile_start = split_id * NUM_TILES // num_splits
     split_tile_end = (split_id + 1) * NUM_TILES // num_splits
+    if not OBSERVE:
+        # Short sequences can leave most of a fixed-width selection padded.
+        # The observer still needs one statistic per tile, including empty tiles.
+        idx = split_tile_start * BLOCK_N + tl.arange(0, SCAN)
+        pos = tl.load(indices_ptr + row * stride_indices_row + idx, idx < TOPK, other=-1)
+        stop = tl.max(tl.where(pos >= 0, idx // BLOCK_N + 1, 0), axis=0)
+        split_tile_end = tl.minimum(stop, split_tile_end)
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
-        logical_token = tl.load(
-            indices_ptr + row * stride_indices_row + columns,
-            mask=columns < TOPK,
-            other=-1,
-        )
-        safe_token = tl.maximum(logical_token, 0)
-        logical_page = safe_token // PAGE_SIZE
-        page_offset = safe_token % PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
-        )
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request.to(tl.int64) * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        # physical_page * block stride can overflow int32 for large caches.
-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        if RESOLVED:
+            slot = tl.load(gather_indices + row * TOPK + columns, columns < TOPK, other=-1).to(tl.int64)
+            valid = slot != -1
+            resident = slot < -1
+            token = tl.maximum(-2 - slot, 0)
+            safe_page = token // PAGE_SIZE
+            page_offset = token % PAGE_SIZE
+        else:
+            logical_token = tl.load(
+                indices_ptr + row * stride_indices_row + columns,
+                mask=columns < TOPK,
+                other=-1,
+            )
+            safe_token = tl.maximum(logical_token, 0)
+            logical_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid = (
+                (request >= 0)
+                & (request < num_requests)
+                & (logical_token >= 0)
+                & (logical_page < PAGE_TABLE_WIDTH)
+            )
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request.to(tl.int64) * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            # physical_page * block stride can overflow int32 for large caches.
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
         key_rows = (k_cache_ptr + safe_page * stride_k_block + page_offset * stride_k_token
                     + kv_head * stride_k_head)
         value_rows = (v_cache_ptr + safe_page * stride_v_block + page_offset * stride_v_token
@@ -138,14 +155,15 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         if TIERED:
             # Choose each token's row start, not every element: a full-tile pointer select
             # doubles the tile's registers and, for 2-byte K/V, overflows shared memory.
-            slot = row * TOPK + columns
-            if SHARED:
-                slot = tl.load(gather_indices + slot, columns < TOPK, other=0).to(tl.int64)
-                valid &= slot >= 0  # a padded verify row has no gather slot
-            resident = tl.load(resident_ptr + safe_page * resident_stride, valid, other=1) != 0
-            if staged_pages is not None:
-                packed = tl.load(staged_pages + safe_page, valid & ~resident, other=0)
-                slot = packed.to(tl.int64) * PAGE_SIZE + page_offset
+            if not RESOLVED:
+                slot = row * TOPK + columns
+                if SHARED:
+                    slot = tl.load(gather_indices + slot, columns < TOPK, other=0).to(tl.int64)
+                    valid &= slot >= 0  # a padded verify row has no gather slot
+                resident = tl.load(resident_ptr + safe_page * resident_stride, valid, other=1) != 0
+                if staged_pages is not None:
+                    packed = tl.load(staged_pages + safe_page, valid & ~resident, other=0)
+                    slot = packed.to(tl.int64) * PAGE_SIZE + page_offset
             scratch = (slot * KV_HEADS + kv_head) * HEAD_DIM
             key_rows = tl.where(resident, key_rows, gathered_k + scratch)
             value_rows = tl.where(resident, value_rows, gathered_v + scratch)
@@ -304,6 +322,27 @@ def _group_mass(stats, lse, slots, out, HEADS: tl.constexpr, BLOCK_H: tl.constex
     tl.store(out + dest * GROUPS + group, mass, group < GROUPS)
 
 
+def _linear_rows(k, v, ks, vs):
+    # Interleaved storage keeps all layers of a token adjacent, with the same pitch in heads.
+    tokens, dim = k.shape[1], k.shape[3]
+    pitch = ks.stride(1)
+    return (ks.stride() == vs.stride() == (tokens * pitch, pitch, 1)
+            and k.stride() == v.stride() == (tokens * pitch * dim, pitch * dim, dim, 1))
+
+
+def _merge(partial, partial_lse, out, lse):
+    splits, rows, heads, dim = partial.shape
+    _qsa_merge_splitk_kernel[(rows, heads)](
+        partial, partial_lse, out, lse, out.stride(0), out.stride(1), rows,
+        HEAD_DIM=dim, NUM_QUERY_HEADS=heads, NUM_SPLITS=splits,
+        BLOCK_SPLITS=triton.next_power_of_2(splits), num_warps=2, num_stages=1,
+    )
+
+
+def qsa_target_splits(rows: int, kv_heads: int) -> int:
+    return 1 << (max(1, 192 // (rows * kv_heads)).bit_length() - 1)
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -320,13 +359,15 @@ def qsa_sparse_paged_attention(
     group_mass: torch.Tensor | None = None,
     row_slots: torch.Tensor | None = None,
     staged_pages: torch.Tensor | None = None,
+    resolved: bool = False,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged K/V caches: the query dtype, or int8 with per
     (token, head) ``k_scale``/``v_scale`` ``[pages, page_size, heads]`` (``quant.kv``).
     With ``gathered`` (scratch ``(k, v, ks, vs)`` holding the selected host cells) a page
     whose ``resident`` flag is 0 is read from the scratch slot of the selection, or of the
     slot ``gather_indices`` names for it. A staged layer uses ``staged_pages`` to translate
-    physical page ids into packed host history. Optional FP32 ``group_mass`` receives the head
+    physical page ids into packed host history. With resolved=True, gather_indices
+    already names resident tokens and scratch cells. Optional FP32 ``group_mass`` receives the head
     mean for each four selection columns. ``row_slots`` maps query rows to output rows
     (negative for skipped rows)."""
 
@@ -359,6 +400,7 @@ def qsa_sparse_paged_attention(
         out = torch.empty_like(q)
     assert out.shape == q.shape and out.dtype == q.dtype and out.stride(2) == 1
     assert gathered is None or resident is not None
+    assert not resolved or (gathered is not None and gather_indices is not None and staged_pages is None)
     if not q.shape[0]:
         return out
 
@@ -370,7 +412,7 @@ def qsa_sparse_paged_attention(
     # the 64-token 2-warp profiles ran 2.5-3.6x slower there). A verify window's rows split
     # by the same rule as decode rows.
     block_n, partial_warps = 16, 4
-    target_splits = 1 << (max(1, 192 // (q.shape[0] * k_cache.shape[2])).bit_length() - 1)
+    target_splits = qsa_target_splits(q.shape[0], k_cache.shape[2])
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
     # Avoid empty splits when the selection width is smaller than the profile.
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
@@ -399,6 +441,27 @@ def qsa_sparse_paged_attention(
             dtype=torch.float32,
             device=q.device,
         )
+
+    prompt = (num_splits == 1 and gathered is None and k_cache.shape[1] == 64
+              and logical_indices.is_contiguous() and out.is_contiguous())
+    verify = (resolved and int8 and len(q) <= 8 and gathered[2].dtype == gathered[3].dtype == torch.bfloat16
+              and all(t.is_contiguous() for t in (*gathered, gather_indices))
+              and all(t.data_ptr() % 16 == 0 for t in gathered[:2]))
+    if ((prompt or verify) and int8 and group_mass is None and q.shape[1:] == (16, 256)
+            and k_cache.shape[2] == 2 and logical_indices.shape[1] == 2051
+            and q.dtype == k_scale.dtype == v_scale.dtype == torch.bfloat16
+            and q.stride(1) == 256 and q.stride(0) % 4 == 0 and q.data_ptr() % 8 == 0
+            and _linear_rows(k_cache, v_cache, k_scale, v_scale)
+            and k_cache.data_ptr() % 16 == 0 and v_cache.data_ptr() % 16 == 0
+            and torch.version.cuda is not None and torch.cuda.get_device_capability(q.device) in ((8, 9), (12, 0))):
+        from bigrabbit.kernel.qsa_verify import module
+
+        if prompt:
+            module().prompt(q, k_cache, v_cache, k_scale, v_scale, logical_indices, block_table, token_to_req, out)
+        else:
+            module().run(q, k_cache, v_cache, k_scale, v_scale, *gathered, gather_indices, partial_output, partial_lse)
+            _merge(partial_output, partial_lse, out, lse)
+        return out
 
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
     _qsa_sparse_paged_gqa_splitk_kernel[partial_grid](
@@ -447,11 +510,11 @@ def qsa_sparse_paged_attention(
         HEAD_DIM=q.shape[2],
         NUM_QUERY_HEADS=q.shape[1],
         SPLIT=num_splits > 1,
-        NUM_TILES=num_tiles,
+        NUM_TILES=num_tiles, SCAN=triton.next_power_of_2(triton.cdiv(num_tiles, num_splits)*block_n),
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         INT8=int8,
-        TIERED=gathered is not None,
+        TIERED=gathered is not None, RESOLVED=resolved,
         SHARED=gather_indices is not None,
         KV_HEADS=k_cache.shape[2],
         OBSERVE=group_mass is not None,
@@ -459,11 +522,7 @@ def qsa_sparse_paged_attention(
         num_stages=2,
     )
     if num_splits > 1:
-        _qsa_merge_splitk_kernel[(q.shape[0], q.shape[1])](
-            partial_output, partial_lse, out, lse, out.stride(0), out.stride(1), q.shape[0],
-            HEAD_DIM=q.shape[2], NUM_QUERY_HEADS=q.shape[1], NUM_SPLITS=num_splits,
-            BLOCK_SPLITS=triton.next_power_of_2(num_splits), num_warps=2, num_stages=1,
-        )
+        _merge(partial_output, partial_lse, out, lse)
     if group_mass is not None:
         _group_mass[(q.shape[0], num_tiles)](
             stats, lse, row_slots, group_mass, q.shape[1], triton.next_power_of_2(q.shape[1]),
@@ -472,4 +531,4 @@ def qsa_sparse_paged_attention(
     return out
 
 
-__all__ = ["qsa_sparse_paged_attention"]
+__all__ = ["qsa_sparse_paged_attention", "qsa_target_splits"]

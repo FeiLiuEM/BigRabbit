@@ -11,11 +11,14 @@ import torch
 
 from bigrabbit.message import TokenizeMsg, UserMsg
 from bigrabbit.mm.media import image_parts
-from bigrabbit.models.register import text_protocol
+from bigrabbit.models.register import TextProtocol, text_protocol
+from bigrabbit.protocol.muse_glimmer import MuseReply
 from bigrabbit.utils import init_logger, load_checkpoint_module
+from jinja2 import TemplateError
 from transformers import PreTrainedTokenizerBase
 
 from .effort import (
+    GRADED_EFFORT_LADDER,
     EffortBudget,
     EffortProfile,
     ThinkingProfile,
@@ -55,7 +58,7 @@ class TokenizeManager:
         self.model_path = model_path
         self.text_model_only = text_model_only
         self.mmproj = mmproj
-        self.encoder = _ENCODERS[text_protocol(model_path).encoder](tokenizer, model_path)
+        self.encoder = encoder_class(text_protocol(model_path))(tokenizer, model_path)
 
     @cached_property
     def mm_processor(self):
@@ -508,6 +511,52 @@ class ChatTemplateEncoder:
         return sanitized
 
 
+class MuseGlimmerEncoder(ChatTemplateEncoder):
+    """Muse Glimmer 1.5: the template addresses every assistant message to a recipient and
+    grades reasoning in four efforts. Any other effort is an error, never the nearest level."""
+
+    system_in_place = True
+    response_decoder = MuseReply
+    output_control_tokens = ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>")
+    assistant_prefix = "<|start|>assistant"
+    reasoning_header = " to=self<|message|>"
+    answer_header = " to=user<|message|>"
+    answer_transition = "<|eom|>" + assistant_prefix + answer_header
+
+    def __init__(self, tokenizer: PreTrainedTokenizerBase, model_path: str) -> None:
+        super().__init__(tokenizer, model_path)
+        # 1.0 has the same architecture name, but its template interpolates any effort and
+        # offers no commentary recipient.
+        if (self.effort_profile().supported != frozenset(GRADED_EFFORT_LADDER)
+                or '"commentary"' not in self._probe_render({}, None)
+                or None in tokenizer.convert_tokens_to_ids(list(self.output_control_tokens))):
+            raise ValueError(
+                f"{model_path}: only the Muse Glimmer 1.5 message format is supported; its chat template must "
+                f"offer the commentary recipient and the reasoning efforts {', '.join(GRADED_EFFORT_LADDER)}, and "
+                f"its tokenizer the control tokens {' '.join(self.output_control_tokens)}"
+            )
+
+    def validate_effort(self, value: Any) -> None:
+        if value not in GRADED_EFFORT_LADDER:
+            raise ValueError(f"reasoning_effort must be one of {', '.join(GRADED_EFFORT_LADDER)}; got {value!r}")
+
+    def _sanitize_effort(self, chat_template_kwargs: dict[str, Any]) -> dict[str, Any]:
+        effort = chat_template_kwargs.get("reasoning_effort")
+        if effort is not None:
+            self.validate_effort(effort)
+        return chat_template_kwargs
+
+    def _render(self, messages, tools, chat_template_kwargs):
+        # The template takes arguments only as an object: missing or empty ones mean none.
+        try:
+            messages = [{**m, "tool_calls": _dsv4_tool_calls(m["tool_calls"])} if m.get("tool_calls") else m
+                        for m in messages]
+        except ValueError as exc:
+            # Count and generation expose a rejected conversation as a client error.
+            raise TemplateError(str(exc)) from exc
+        return super()._render(messages, tools, chat_template_kwargs)
+
+
 class Dsv4Encoder(ChatTemplateEncoder):
     """DeepSeek-V4: the checkpoint's encoding/encoding_dsv4.py renders, its effort
     vocabulary probed through it as a template's would be."""
@@ -697,4 +746,8 @@ def _attach_tools_to_dsv4_messages(messages: list[dict], tools: list[dict]) -> N
 
 
 _ENCODERS = {"chat_template": ChatTemplateEncoder, "dsv4": Dsv4Encoder, "dsv41": Dsv41Encoder,
-             "qwen4": Qwen4Encoder}
+             "qwen4": Qwen4Encoder, "muse_glimmer": MuseGlimmerEncoder}
+
+
+def encoder_class(protocol: TextProtocol) -> type:
+    return _ENCODERS[protocol.encoder]

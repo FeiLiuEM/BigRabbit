@@ -8,7 +8,7 @@ from .control_port import Queue, Step
 def step_view(window, values: dict) -> Step:
     """One committed decode window (a WindowStats window and its values) as the components
     see it."""
-    return Step(k=window.size, wall_ms=values["wall_ms"], tokens=values["committed_tokens"],
+    return Step(k=window.size, wall_ms=values["completion_ms"], tokens=values["committed_tokens"],
                 misses=values["expert_misses"], distinct=values["expert_active"],
                 expert_slots=window.expert_slots)
 

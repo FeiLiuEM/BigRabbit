@@ -48,6 +48,9 @@ class BaseAttnMetadata(ABC):
 
 
 class BaseAttnBackend(ABC):
+    # Verify graphs run past requests without rows, so one serves any number of requests.
+    verify_graphs_by_rows = False
+
     @abstractmethod
     def forward(
         self,

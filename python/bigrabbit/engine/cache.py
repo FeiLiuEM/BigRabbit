@@ -119,13 +119,17 @@ class CacheManager:
         kv_pool = swa_pool
         self.residency = getattr(kv_pool, "residency", None)
         self.concurrent_host = self.residency is not None and self.residency.concurrent
+        self._protect_history = bool(getattr(self.residency, "soft_pages", 0))
+        self._yield_on_join = self.concurrent_host and not self._protect_history
         self.exclusive_host = self.residency is not None and not self.residency.concurrent
         self.host_reader = False
         if draft_kv is not None and draft_kv.swa_paged:
-            # SD targets have no window of their own: the drafter's window rides the tree.
             swa_pool, sliding_window_size = draft_kv, draft_kv.window
             self.draft_block = draft_kv.layout.config.speculative_num_steps + 1
             self.anchor_windows = getattr(draft_kv.layout.config, "special_token_ckpt", False)
+        elif draft_kv is not None and draft_kv.window:
+            # The drafter reads the target's window slots: keep the longer window of the two.
+            sliding_window_size = max(sliding_window_size, draft_kv.window)
         self.swa_pool = swa_pool
         self.sliding_window_size = sliding_window_size
         # swa_paged: the pool keeps window KV behind a full->window mapping with its own slots,
@@ -199,8 +203,9 @@ class CacheManager:
         self._decode_page_reservations: dict[Req, _DecodePageReservation] = {}
         self.speculative_slots: list[int] | None = None  # shared runtime: claimed for one round
         self.speculative_ends: dict[int, int] = {}
-        # An expert cache on the runtime's blocks: idle blocks are lent to it as expert slots
-        # on request events and recalled, before anything else is given up, when claims need them.
+        # An expert cache, or feed-forward weights, on the runtime's blocks: idle blocks are lent to
+        # it on request events, as expert slots or whole layers, and recalled, before anything else
+        # is given up, when claims need them.
         self.experts = None
         self.prefill_arena = None
         self._prefill_storage = {}
@@ -294,15 +299,17 @@ class CacheManager:
 
     @property
     def host_work(self) -> bool:
-        """Only transfers and idle prefixes need another scheduling pass.
-        Retired page references drain at idle without triggering an expert refill."""
+        """Only transfers, idle prefixes and weights that may fit again need another scheduling
+        pass. Retired page references drain at idle without triggering an expert refill."""
+        if self.lend_due and self.experts is not None and self.experts.lend_at_idle:
+            return True
         if self.host is None:
             return False
         if self.host.transfer.pending:
             return True
         tree = self.tree
         return tree is not None and (tree.idle_pending or
-                                     (tree.backed_eviction and bool(tree.unbacked_cold())))
+                                     (not self._protect_history and tree.backed_eviction and bool(tree.unbacked_cold())))
 
     @property
     def available_size(self) -> int:
@@ -406,7 +413,7 @@ class CacheManager:
         if not self.state_cache:
             return []
         start = handle.cached_len if start is None else start
-        targets = self.policy.checkpoint_positions(req.input_len, start, handle.matched_len)
+        targets = self.policy.checkpoint_positions(req.prompt_len, start, handle.matched_len)
         return [StateCapture(target, purpose) for target, purpose in targets]
 
     def status(self) -> dict:
@@ -429,14 +436,9 @@ class CacheManager:
                                   evictable_bytes=self._evictable_bytes(cold_pages))
             if self.experts is not None:
                 out["runtime"].update(
-                    expert_owned_slots=self.experts.owned_slots,
-                    expert_owned_bytes=self.experts.owned_bytes,
-                    expert_lent_slots=self.experts.lent_slots,
-                    expert_lent_bytes=self.experts.resident_bytes - self.experts.owned_bytes,
-                    expert_address_slots=self.experts.cache_size,
+                    self.experts.loan_status(),
                     prefill_borrowed_bytes=self.prefill_arena.borrowed if self.prefill_arena else 0,
-                    prefill_borrowed_peak_bytes=self.prefill_arena.peak if self.prefill_arena else 0,
-                    **self.experts.prefill_status())
+                    prefill_borrowed_peak_bytes=self.prefill_arena.peak if self.prefill_arena else 0)
             if self.residency is not None:
                 reading = self.host_reader
                 if self.concurrent_host:
@@ -478,7 +480,7 @@ class CacheManager:
         captures = self.plan_captures(req, handle, start=start)
         states = int(self.private_states) + len(self.landing(captures, start, req.input_len, start))
         if handle.restore is not None:
-            result = self._restore_prefix(handle.restore, growth, states, table)
+            result = self._restore_prefix(uid, handle.restore, growth, states, table)
         else:
             pages = units_of(handle.get_matched_indices(), self.page_size).numpy()
             self.lock(handle)
@@ -502,7 +504,7 @@ class CacheManager:
                 self.tree.wait(target, 1)
         return result
 
-    def _restore_prefix(self, node: TreeNode, growth: int | None, states: int, table) -> Transfer:
+    def _restore_prefix(self, uid: int, node: TreeNode, growth: int | None, states: int, table) -> Transfer:
         if node.busy or (plan := self.tree.plan_restore(node)) is None:
             return Transfer.COPYING
         tokens = sum(n.length for n, _ in plan.kv)
@@ -518,7 +520,8 @@ class CacheManager:
         pages = tokens // self.page_size
         if self.page_units is not None:
             window = (lambda t: torch.cat(plan.locations(t)[1])) if plan.window else None
-            args = dict(states=int(plan.state), window=window, growth=growth)
+            args = dict(states=int(plan.state), window=window, growth=growth,
+                        reclaim_prefix=(uid, plan.handle) if self._protect_history else None)
             payload = 0 if self.concurrent_host else None
             fits = self._admission_room(pages, window, int(plan.state) + states, table, payload,
                                         (growth or 0) + 1, 0)
@@ -678,8 +681,15 @@ class CacheManager:
                 continue
             slot = self._alloc_state()
             if slot is not None:
-                req.state_captures.append(StateCapture(anchor, ANCHOR, slot, anchor))
+                capture = StateCapture(anchor, ANCHOR, slot)
+                req.state_captures.append(capture)
                 pool.export(req, anchor, slot)
+                capture.pos = anchor
+
+    def commit_toolcall_anchor(self, req: Req) -> None:
+        """Keep the frozen decode prefix, never the failed step's live state or tail."""
+        if any(c.purpose == ANCHOR and c.pos is not None for c in req.state_captures):
+            self._commit_req(req, finished=False)
 
     def begin_linear_records(self, batch: Batch) -> None:
         """ReplaySSM: a prefill leaves a complete state, so its request restarts its records."""
@@ -1064,7 +1074,7 @@ class CacheManager:
                 req.linear_slot_idx if purpose == OUTPUT else None)
             matched, freed, taken, node = self.tree.insert(
                 keys[:pos], pages[:pos], group=req.cache_group, state=slot,
-                purpose=purpose, update_after=free_upto,
+                purpose=purpose, update_after=free_upto, prompt_len=req.prompt_len,
                 window_freed_before=req.swa_evicted_seqlen)
             self._free_swa(freed.window)
             self._free(freed.kv)
@@ -1104,6 +1114,9 @@ class CacheManager:
         # Re-point and lock all the tree now holds of the committed prefix, not just its
         # resumable part: the duplicates freed above were the request's pages for all of it.
         handle = self.tree.published(keys[:free_upto], req.cache_group)
+        if self._protect_history and old.matched_len > handle.cached_len:
+            # A pause can publish only part of the match seen at admission.
+            handle.matched_len = old.matched_len
         if handle.cached_len > old.cached_len:
             self.write_row(req.table_idx, old.cached_len, handle.kv_indices[old.cached_len :])
         req.cache_handle = handle
@@ -1137,17 +1150,28 @@ class CacheManager:
             copies.append(copy)
         return copies
 
+    def _host_restore_targets(self) -> set[TreeNode] | None:
+        if self._protect_history:
+            return {w.node for w in self._restore_wait.values() if w.node is not None}
+        return None
+
+    def _evict_host(self, enough, reach: int) -> None:
+        # A longer prompt moves the state lock. Keep the reader's original
+        # branch in the normal resume order, without pinning it like a restore.
+        active = {r.round_states[0] for r in self._residents.values()} if self._protect_history else ()
+        self.tree.evict_host(enough, reach, tiered=self.residency is not None,
+                             restore_targets=self._host_restore_targets(), active_entries=active)
+
     def _make_host_room(self, rows: list[int], units: int, reach: int) -> None:
         def enough():
             return self.host.store.fits(rows, units)
 
-        tiered = self.residency is not None
         self._retire_host_pages()
         while self.tree is not None and not enough():
-            self.tree.evict_host(enough, reach, tiered=tiered)
+            self._evict_host(enough, reach)
             released = self.tree.take_released()
             self._release(released)
-            if not tiered or not released.kv.numel():
+            if self.residency is None or not released.kv.numel():
                 break
             self._retire_host_pages()
 
@@ -1156,6 +1180,10 @@ class CacheManager:
         if self.residency is not None:
             self._flush_frees()
             self.residency.drain()
+            # Committing a batch can retire one checkpoint and back up its
+            # successor before the next poll processes the idle GPU copy.
+            if self._protect_history and self.tree is not None and self.tree.idle_pending:
+                self._offload_idle()
 
     def _discard_copies(self, copies) -> None:
         for copy in copies:
@@ -1170,8 +1198,11 @@ class CacheManager:
         if need > budget - store.used:
             self._retire_host_pages()
         free = budget - store.used
-        return need <= free or (need <= budget and self.tree is not None
-                                and need <= free + self.tree.host_freeable_bytes(reach))
+        if need <= free:
+            return True
+        if need > budget or self.tree is None:
+            return False
+        return need - free <= self.tree.host_freeable_bytes(reach, restore_targets=self._host_restore_targets())
 
     @_fatal_backup_oom
     def _backup_nodes(self, nodes, *, needed=False, reach=2, lease=None) -> list:
@@ -1182,6 +1213,11 @@ class CacheManager:
                 break
             if (plan := self.tree.plan_backup(node)) is None:
                 continue
+            # Asked before sizing: every short claim plans all cold nodes again.
+            if not host.credit(plan.window_tokens):
+                self.tree.abandon(plan)
+                self._backups_due += 1
+                continue
             units = self._prefix_units([n.value for n, _ in plan.kv],
                                        [n.value for n, _ in plan.window],
                                        node.state if plan.state else None)
@@ -1189,10 +1225,6 @@ class CacheManager:
             if not self._can_backup(need, reach=reach, lease=lease):
                 self.tree.abandon(plan)
                 full.append(node)
-                continue
-            if not host.credit(plan.window_tokens):
-                self.tree.abandon(plan)
-                self._backups_due += 1
                 continue
             copies = self._host_copies(units, reach=reach, lease=lease)
             if copies is None:
@@ -1237,24 +1269,29 @@ class CacheManager:
         """Leased prompts that still have a GPU row."""
         return [self._residents[uid] for uid in self._leases if uid in self._residents]
 
+    def _offload_idle(self) -> None:
+        self.tree.offload_idle(keep_kv=self._protect_history or (self._yield_on_join and len(self._residents) <= 1))
+        released = self.tree.take_released()
+        self._release(released)
+        # Freed runtime blocks go to the experts now, not at the next request event.
+        self.lend_due |= bool(released.kv.numel() or released.states)
+
     def poll(self) -> None:
         """Publish completed transfers and offload idle, backed prefixes."""
         if self.host is not None:
             self.host.poll(self.residency)
             if self.tree is not None:
-                self.tree.offload_idle(keep_kv=self.concurrent_host and len(self._residents) <= 1)
-                released = self.tree.take_released()
-                self._release(released)
-                # Freed runtime blocks go to the experts now, not at the next request event.
-                self.lend_due |= bool(released.kv.numel() or released.states)
+                self._offload_idle()
                 # Leave the next window budget to a pending transfer before idle backups.
                 if self.host.window_wanted:
                     self.host.window_wanted = False
-                else:
+                elif not self._protect_history:
                     self.lend_due |= self._evict_unbacked(self.page_size, idle=True)
 
     @_fatal_backup_oom
     def _backup_pages(self, req: Req, start: int, length: int):
+        if self.host.transfer.backup_full:
+            self.host.drain()
         ps = self.page_size
         lo, end = align_down(start, ps), align_down(length, ps)
         indices = units_of(self.rows[req.table_idx, lo:end], ps).tolist()
@@ -1289,7 +1326,13 @@ class CacheManager:
         if self.host.transfer.backup_full:
             self.host.poll(self.residency)
         if not self.host.transfer.backup_full:
-            self._backup_pages(req, req.cached_len, req.device_len)
+            # Commit deduplicates the matched prefix and backs up any pages still
+            # missing. Copy only the new suffix early so it cannot pin a duplicate.
+            start = req.cached_len
+            if self._protect_history:
+                start = max(start, req.cache_handle.matched_len)
+            if start < req.device_len:
+                self._backup_pages(req, start, req.device_len)
 
     def _yield_history(self) -> None:
         """Release backed payloads together, leaving page IDs and indexes valid."""
@@ -1300,10 +1343,15 @@ class CacheManager:
         """A single reader keeps a device copy, including across prefix hits."""
         if self.residency is None or self.host is None:
             return
-        if self.host.transfer.backup_full:
-            self.host.drain()
+        # A chunk can outlive its GPU pages before commit. Back up its recomputed
+        # prefix separately so dropping it can release the whole allocation.
+        if self._protect_history:
+            handle = req.cache_handle
+            if max(start, handle.cached_len) < handle.matched_len < length:
+                self._backup_pages(req, start, handle.matched_len)
+                start = handle.matched_len
         indices = self._backup_pages(req, start, length)
-        if self.concurrent_host and len(self._residents) > 1:
+        if self._yield_on_join and len(self._residents) > 1:
             self.residency.evict_completed(indices)
             self.lend_due |= bool(indices)
 
@@ -1365,8 +1413,7 @@ class CacheManager:
         return Ledger(
             pool_bytes=pool, request_bytes=pool - free - expert - self._evictable_bytes(),
             floor_bytes=experts.owned_bytes if experts is not None else 0,
-            slot_bytes=(experts.slots_bytes(experts.usable_slots) / experts.usable_slots
-                        if experts is not None else 0.0))
+            slot_bytes=experts.slot_bytes if experts is not None else 0.0)
 
     def lease_park(self, uid: int, size: int) -> bool:
         """Take the ``size`` bytes of host room parking a prompt writes at most (``park_size``),
@@ -1385,8 +1432,8 @@ class CacheManager:
         store = self.host.store
         pause = self.pause_reserve()
         if self.tree is not None:
-            self.tree.evict_host(
-                lambda: store.budget - store.used >= size + pause and store.fits([size], 1), reach=3)
+            self._evict_host(lambda: store.budget - store.used >= size + pause and store.fits([size], 1),
+                             reach=3)
             self._release(self.tree.take_released())
         grant = store.reserve(size, pause, self._pause_copies())
         if not self._agree(grant is not None):
@@ -1602,7 +1649,8 @@ class CacheManager:
             capture.slot = slot
         if slots and self.linear_state_pool.replay is not None:
             self.linear_state_pool.replay.restart([req], [c])
-        req.cache_handle = CacheHandle(0, None, self.empty)
+        matched = req.cache_handle.matched_len if self._protect_history else 0
+        req.cache_handle = CacheHandle(0, None, self.empty, matched_len=matched)
         req.swa_evicted_seqlen = int(window[0]) if len(window) else c
 
         self.host.submit("h2d", self._restore_tasks(req, state, published), len(window),
@@ -1726,7 +1774,10 @@ class CacheManager:
         restored, *published = req.round_states
         # A paused round's checkpoints may be on the host only: still this round's.
         kept = {n for n in published if n.state is not None or n.host_state is not None}
-        if restored is not None and not any(n.purpose == INPUT for n in kept):
+        # Recomputing a paused answer can start past the original prompt.
+        if deepest.prompt_end is not None:
+            kept.add(deepest.prompt_end)
+        elif restored is not None and not any(n.purpose == INPUT for n in kept):
             kept.add(restored)
         self.tree.drop_states(self.policy.prune_after_commit(
             kept, self.tree.state_chain(deepest)))
@@ -1917,7 +1968,7 @@ class CacheManager:
 
     def claim(self, pages: int = 0, *, window=None, states: int = 0, table=None,
               payload_pages: int | None = None, growth: int | None = None, rest: int = 0,
-              reclaim_prefix: CacheHandle | None = None, prefill_bytes: int = 0):
+              reclaim_prefix: tuple[int, CacheHandle] | None = None, prefill_bytes: int = 0):
         """Shared runtime: one operation's units, held together or not at all -- ``pages``
         pages (as token locations), window slots for the locations ``window(tokens)`` names,
         ``states`` GDN state slots, and ``table``'s next row with its records.
@@ -1935,7 +1986,7 @@ class CacheManager:
                 return None
             if prefill_bytes:  # Re-lending is collective even if only one rank needed extra blocks.
                 self.lend_due = True
-            joining = self.concurrent_host and table is not None and bool(self._residents)
+            joining = self._yield_on_join and table is not None and bool(self._residents)
             got = self._claim(pages, window, states, table, payload_pages, reclaim_prefix,
                               yield_first=joining and growth is not None, workspace=workspace)
             if got is not None and joining:
@@ -1947,18 +1998,19 @@ class CacheManager:
     def _admission_room(self, pages, window, states, table, payload_pages, growth, rest, *, workspace=0):
         def fits():
             return self._agree((growth is None and not workspace) or self._room(
-                pages, window, states, table, payload_pages, growth or 0, rest, workspace=workspace))
+                pages, window, states, table, payload_pages, growth or 0, rest,
+                workspace=workspace, reclaim_history=self._protect_history))
 
         if fits():
             return True
-        if not self.concurrent_host:
+        if not self._yield_on_join:
             return False
         # A locked prefix can give up its payload without giving up its page IDs.
         self._yield_history()
         return fits()
 
     def _room(self, pages, window, states, table, payload_pages, growth, rest,
-              *, workspace=0, extra_payload=()) -> bool:
+              *, workspace=0, extra_payload=(), reclaim_history=False) -> bool:
         """Whether a claim of these units fits now with ``growth`` pages after it (each with its
         window slots and payload) and ``rest`` pages of input after those; read only. Ids are
         the ones claims take, lowest first. When blocks are short, the cached data eviction
@@ -1989,9 +2041,17 @@ class CacheManager:
             for units in table.row_units:
                 want[units] = (1, np.asarray([row]))
         blocks = self.page_units.blocks
-        if all(len(free) == k for k, free in want.values()) and blocks.fits(
-                {units: free for units, (_, free) in want.items()}, self._lent(), workspace=workspace):
-            return True
+        if all(len(free) == k for k, free in want.values()):
+            plan = {units: free for units, (_, free) in want.items()}
+            cold = self._lent()
+            if blocks.fits(plan, cold, workspace=workspace):
+                return True
+            # Only a page claim can reclaim history. Wave state and per-layer
+            # staging are acquired separately, from spare blocks and expert loans.
+            if reclaim_history:
+                cold[self.residency.payload] = self.residency.reclaimable()
+                if blocks.fits(plan, cold, workspace=workspace):
+                    return True
         if workspace:  # a larger wave may displace expert loans, never another request's prefix
             return False
         if self.tree is None or not any(self.tree.evictable.values()):
@@ -2002,6 +2062,9 @@ class CacheManager:
             if len(both) < k:
                 return False
             plan[units] = np.partition(both, k - 1)[:k] if k else both[:0]
+        if reclaim_history:
+            payload = self.residency.payload
+            cold[payload] = np.union1d(cold[payload], self.residency.reclaimable())
         return blocks.fits(plan, cold)
 
     def _lent(self) -> dict:
@@ -2014,7 +2077,7 @@ class CacheManager:
         """A local recall changes only expert banks. Ranks agree on the resulting claim."""
         if self.experts is None or not self.experts.lent_slots:
             return False
-        self.runtime_stats["expert_recalls"] += self.experts.recall_blocks(deficit)
+        self.runtime_stats[f"{self.experts.loan_kind}_recalls"] += self.experts.recall_blocks(deficit)
         return True
 
     def fit_wave(self, loan, prefix, size, alignment, states, table, prefill_bytes):
@@ -2052,9 +2115,9 @@ class CacheManager:
         def fits(n):
             return self._room(pages(n), None, states, table, None, 0, 0, workspace=workspace(n))
 
-        # Only tiered placement can release history to grow a wave.
+        # Only eager offload can release history to grow a wave.
         history = staging_blocks()
-        if self.concurrent_host and not self._agree(fits(size)):
+        if self._yield_on_join and not self._agree(fits(size)):
             self._yield_history()
             history = staging_blocks()
         if not fits(size):
@@ -2067,7 +2130,7 @@ class CacheManager:
                     hi = mid
             size = lo * alignment - start
         size = self._rank_min(size)
-        if size > loan.local_rows:
+        if size > loan.local_rows and not self._protect_history:
             # Return the bulk in one operation before the page claim, not one block per retry.
             per_page = _unit_bytes(self.page_units) + self.residency.page_bytes
             need = pages(size) * per_page + workspace(size) * g
@@ -2144,7 +2207,7 @@ class CacheManager:
         if not self._agree(got == count):  # another TP rank could not: take nothing
             self.experts.recall(got)
         elif got:
-            self.runtime_stats["expert_loans"] += 1
+            self.runtime_stats[f"{self.experts.loan_kind}_loans"] += 1
 
     def _cold(self) -> dict:
         """Units -> ids of the cached data eviction could release now; read only."""
@@ -2160,6 +2223,20 @@ class CacheManager:
         if ev.states:
             out[self.linear_state_pool.units] = np.asarray(ev.states, dtype=np.int64)
         return out
+
+    def _histories(self, joining):
+        ps = self.page_size
+        for uid, req in self._residents.items():
+            if uid not in self._leases and req not in self.suspended:
+                yield self.rows[req.table_idx, :req.cached_len:ps].numpy() // ps
+        # Restores can overlap. Count a retry once, even before its row exists.
+        pending = {uid: w.node for uid, w in self._restore_wait.items()}
+        if joining is not None:
+            uid, handle = joining
+            pending[uid] = handle.node
+        for node in pending.values():
+            if node is not None and (path := self.tree.path_kv(node)):
+                yield np.concatenate([units_of(part, ps).numpy() for part in path])
 
     def _claim(self, pages, window, states, table, payload_pages, reclaim_prefix, *, yield_first, workspace):
         pool, ps, out = self.linear_state_pool, self.page_size, {}
@@ -2218,21 +2295,31 @@ class CacheManager:
                     yielded = self.residency.evict_completed()
                     if yielded:
                         continue
+                if self._protect_history:
+                    keep = dict(claim.plan)[self.residency.payload]
+                    if self.residency.reclaim(self._histories(reclaim_prefix), keep, deficit,
+                                              protected=False):
+                        yielded = True
+                        continue
                 if workspace and workspace > blocks.spare:
                     if self._recall_prefill(workspace * blocks.granularity):
                         continue
                 if self._recall_experts(deficit):
                     continue
-                if self.concurrent_host and self.residency.evict_completed():
+                if self._yield_on_join and self.residency.evict_completed():
                     yielded = True
                     continue
             if self._evict_any(ps):
                 continue
+            if self._protect_history and claim is not None:
+                if self.residency.reclaim(self._histories(reclaim_prefix), keep, deficit, protected=True):
+                    yielded = True
+                    continue
             if self.exclusive_host and claim is not None:
                 if cold is None:
                     cold = self._tree_pages(unlocked=True)
                     if reclaim_prefix is not None:
-                        cold.update(units_of(reclaim_prefix.get_matched_indices(), ps).tolist())
+                        cold.update(units_of(reclaim_prefix[1].get_matched_indices(), ps).tolist())
                 if self.residency.evict_one(cold, self.host_reader):
                     continue
             claim = None

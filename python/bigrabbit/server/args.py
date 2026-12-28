@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 from dataclasses import dataclass
 from typing import List, Tuple
 
@@ -32,6 +33,8 @@ class ServerArgs(SchedulerConfig):
     # Reasoning parser that splits <think> reasoning from content for OpenAI
     # responses. None disables it (default for models without a reasoning protocol).
     reasoning_parser: str | None = None
+    # The model's encoder decodes whole replies, so neither parser reads them.
+    segmented: bool = False
     # "model": fill unspecified request sampling params from generation_config.json
     # (temperature/top_k/top_p), like sglang. "none": use framework defaults only.
     sampling_defaults: str = "model"
@@ -82,6 +85,15 @@ class ServerArgs(SchedulerConfig):
     @property
     def distributed_addr(self) -> str:
         return f"tcp://127.0.0.1:{self.server_port + 1}"
+
+
+def _dense_split(text: str) -> tuple[int, int] | None:
+    if text == "auto":
+        return None
+    split = re.fullmatch(r"(\d+)\+(\d+)", text)
+    if split is None:
+        raise argparse.ArgumentTypeError(f"expected auto or COPY+CPU, for example 5+10, got {text!r}")
+    return int(split[1]), int(split[2])
 
 
 def parse_args(
@@ -135,6 +147,9 @@ def parse_args(
         help="The path of the model weights. This can be a local folder or a Hugging Face repo ID.",
     )
 
+    parser.add_argument("--model-dir", help="Hugging Face cache directory for companion weights.")
+    parser.add_argument("--local-files-only", action="store_true",
+                        help="Use only local or cached drafter weights, without Hub downloads.")
     parser.add_argument(
         "--dtype",
         type=str,
@@ -151,19 +166,28 @@ def parse_args(
 
     parser.add_argument(
         "--max-running-requests",
-        type=int,
+        type=_positive_int,
         dest="max_running_req",
         default=ServerArgs.max_running_req,
-        help="The maximum number of running requests; also bounds execution buffers and graphs. "
-             "Independent of the automatic shared-cache memory budget.",
+        help="Maximum concurrent requests. Also bounds execution buffers and graphs. "
+             "Startup may lower this limit to fit available GPU memory.",
     )
 
     parser.add_argument(
         "--speculative-num-steps",
         type=int,
         default=ServerArgs.speculative_num_steps,
-        help="Maximum draft tokens per speculative round (1-8); 0 disables speculation. "
-             "Omitted: 2 when drafting with MTP, else 0 (AR).",
+        help="Maximum draft tokens per round (1-8, up to 15 with DFlash). Zero disables speculation "
+             "and is the default without a drafter. MTP defaults to 2. DFlash defaults to 4 with offloaded "
+             "experts, otherwise one less than the drafter's block size (up to 15).",
+    )
+    parser.add_argument(
+        "--speculative-max-requests",
+        type=int,
+        default=ServerArgs.speculative_max_requests,
+        help="Skip drafting above this many concurrent requests. There is no separate default limit for "
+             "adaptive DFlash2 on Qwen4 and Flash-Next, Glimmer DFlash2 or MTP with explicit steps. Otherwise the default "
+             "is 16 with offloaded experts and 32 with resident experts.",
     )
     parser.add_argument(
         "--speculative-phase", choices=["outwave", "all", "inwave"],
@@ -172,11 +196,11 @@ def parse_args(
              "outside prefill waves (default; AR inside them), in both, or only inside them.",
     )
     parser.add_argument(
-        "--speculative-method", choices=["mtp", "none", "dflash"], metavar="{mtp,none}",
+        "--speculative-method", choices=["mtp", "none", "dflash"],
         default=ServerArgs.speculative_method,
-        help="mtp drafts with the checkpoint's native MTP layers (resident on the GPU); none "
-             "turns speculative decoding off. Default: mtp when the checkpoint ships an MTP "
-             "head, else off (AR).",
+        help="Qwen4, Flash-Next and Glimmer default to adaptive DFlash2 and fetch their Q4 drafter if needed. "
+             "Qwen uses MTP with a positive --speculative-num-steps alone or if the drafter is unavailable "
+             "and native MTP is present. Use none to skip drafting and drafter downloads.",
     )
     parser.add_argument(
         "--speculative-draft-vocab", type=int, default=ServerArgs.speculative_draft_vocab,
@@ -198,32 +222,28 @@ def parse_args(
         help="The MTP layer's weights, e.g. a GGUF model's mtp-*.gguf; by default a GGUF model's "
              "MTP file is found in MTP/ next to the model file or one directory up.",
     )
-    # Unsupported features, hidden from --help. DFlash (--speculative-method dflash) and self
-    # drafting (SD without a method) also need BIGRABBIT_EXPERIMENTAL=1.
-    experimental = parser.add_argument_group("experimental")
-    # DFlash checkpoint directory or Hugging Face model.
-    experimental.add_argument(
-        "--speculative-draft-model-path", type=str,
-        default=ServerArgs.speculative_draft_model_path, help=argparse.SUPPRESS,
+    parser.add_argument(
+        "--speculative-draft-model-path", default=ServerArgs.speculative_draft_model_path,
+        help="DFlash2 GGUF file, checkpoint directory or Hugging Face ID. Required with --speculative-method dflash.",
     )
-    experimental.add_argument(
-        "--dflash-control", choices=["adaptive", "fixed"],
-        default=ServerArgs.dflash_control, help=argparse.SUPPRESS,
+    parser.add_argument(
+        "--dflash-control", choices=["adaptive", "fixed"], default=ServerArgs.dflash_control,
+        help="The default adaptive mode chooses the draft length by measured cost and can skip drafting. "
+             "Fixed mode requires --speculative-method dflash and --speculative-draft-model-path.",
     )
-    experimental.add_argument(
-        "--dflash-dense-quant", choices=["bf16", "fp8", "nvfp4"],
-        default=ServerArgs.dflash_dense_quant, help=argparse.SUPPRESS,
+    parser.add_argument(
+        "--dflash-dense-quant", choices=["bf16", "fp8", "nvfp4"], default=ServerArgs.dflash_dense_quant,
+        help="Projection weights for a safetensors drafter. GGUF keeps its stored types.",
     )
-    # Keep only the window of DFlash's sliding-attention layers on the GPU.
-    experimental.add_argument(
-        "--dflash-compact-kv", action=argparse.BooleanOptionalAction,
-        default=ServerArgs.dflash_compact_kv, help=argparse.SUPPRESS,
+    parser.add_argument(
+        "--dflash-compact-kv", action=argparse.BooleanOptionalAction, default=ServerArgs.dflash_compact_kv,
+        help="Keep only the sliding attention window for the drafter's local layers (default on).",
     )
-    # Let DFlash's full-attention layers read at most N committed history tokens; 0 = all.
-    experimental.add_argument(
+    parser.add_argument(
         "--dflash-attention-window", type=int, default=ServerArgs.dflash_attention_window,
-        help=argparse.SUPPRESS,
+        help="Limit the drafter's full attention to this many history tokens (0 keeps all).",
     )
+    experimental = parser.add_argument_group("experimental")
     # Routed experts per self-draft token, up to the target router top-k.
     experimental.add_argument(
         "--speculative-draft-experts", type=_positive_int,
@@ -242,7 +262,8 @@ def parse_args(
         "--max-seq-len-override",
         type=int,
         default=ServerArgs.max_seq_len_override,
-        help="Maximum sequence length; omitted, use the checkpoint's limit. Startup fails "
+        help="Maximum sequence length; omitted, use the checkpoint's limit, or the longest that "
+        "fits if --dense-split auto cannot fit that. Startup fails "
         "if the configured GPU/host cache cannot hold one request at this length.",
     )
 
@@ -288,7 +309,8 @@ def parse_args(
         "--graph",
         type=int,
         default=ServerArgs.cuda_graph_max_bs,
-        help="The maximum batch size for CUDA graph capture. None means auto-tuning based on the GPU memory.",
+        help="Largest decode batch captured as a CUDA graph. Speculative graphs are also limited "
+             "by --speculative-max-requests and available GPU memory. Set to 0 to disable graphs.",
     )
 
     parser.add_argument(
@@ -329,8 +351,9 @@ def parse_args(
         choices=("off", *TARGETS),  # read now: every strategy registered by then counts
         default=ServerArgs.concurrency_control,
         help="What sets the target number of requests decoding together: off (memory and "
-        "--max-running-requests only), aimd (default; measured throughput, any model) or "
-        "learn (a cost model of the measured expert prices and served steps).",
+        "--max-running-requests only, default for Glimmer), aimd (default otherwise; with offloaded experts a search by "
+        "measured throughput, otherwise a fixed target; requests can still pause when memory runs "
+        "short) or learn (a cost model of the measured expert prices and served steps).",
     )
     parser.add_argument(
         "--prefill-ahead",
@@ -395,7 +418,7 @@ def parse_args(
         type=float,
         default=ServerArgs.prefix_cache_host_gib,
         help="Host memory in GiB per engine worker for cached prefixes, paused requests and "
-        "supported lone-request KV fallback; 0 disables the host tier. "
+        "active KV on supported pools. Set to 0 to disable the host tier. "
         "Omitted: 10%% of the host memory available once the model is loaded, at most 32 GiB, "
         "where the cache layout can move its data to the host.",
     )
@@ -485,10 +508,11 @@ def parse_args(
         type=float,
         default=ServerArgs.thinking_budget_ratio,
         help=(
-            "A reasoning reply that has used this share of its max_tokens inside <think> is "
-            "made to answer with Qwen's early-stopping text; the answer keeps at least 512 "
-            "tokens and at most half of max_tokens, and caps under 1024 get no budget. A "
-            "request's thinking_budget (tokens) overrides it. 0 turns it off."
+            "Share of the output cap for reasoning. Segmented replies use this share even "
+            "for short caps, leaving room for the answer header and at least one answer "
+            "token when possible. Other replies reserve 512 tokens to half the cap for the "
+            "answer at caps of 1024 or more. Set to 0 to disable automatic limits. "
+            "A request's thinking_budget (tokens) overrides the ratio."
         ),
     )
 
@@ -525,6 +549,28 @@ def parse_args(
              "embedding; lookup still runs on the GPU.",
     )
     parser.add_argument(
+        "--stream-layers", type=int, default=ServerArgs.stream_layers,
+        help="Stream the last N decoder layers onto the GPU "
+             "just before it runs. 0 (default) keeps every layer on the GPU. Needs a dense BF16 "
+             "checkpoint whose model supports it, one GPU, --dense-quant auto, no speculative "
+             "decoding and --cuda-graph-max-bs 0.",
+    )
+    parser.add_argument(
+        "--stream-backend", choices=("pinned", "disk"), default=ServerArgs.stream_backend,
+        help="Source for --stream-layers. Keep layers in pinned RAM (default) or read their "
+             "weight matrices from safetensors on disk each forward.",
+    )
+    parser.add_argument(
+        "--dense-split", type=_dense_split, default=ServerArgs.dense_split, metavar="COPY+CPU",
+        help="Run a dense GGUF model on a GPU too small for it: keep the last COPY+CPU groups of "
+             "every feed-forward in pinned host memory. A group is 256 channels. Each step copies "
+             "COPY groups to the GPU and has the CPU compute CPU groups, for example 5+10; steps "
+             "with many tokens copy all of them, as the measured speeds suggest. auto (default): "
+             "move only what the start is short of, split by the measured speeds, and keep it on "
+             "the GPU as well while requests leave room for it; 0+0: never. "
+             "Needs a model that supports it, one GPU and no speculative decoding.",
+    )
+    parser.add_argument(
         "--host-table-backend", choices=("pinned", "disk"), default=ServerArgs.host_table_backend,
         help="Large lookup tables (Flash-Next PLE): pinned host memory, or left in the "
              "checkpoint files with only each batch's rows read.",
@@ -535,10 +581,17 @@ def parse_args(
 
     parser.add_argument(
         "--kv-placement", choices=KV_PLACEMENTS, default=ServerArgs.kv_placement,
-        help="auto uses overflow for Qwen4 and tiered for Flash-Next when host KV is available, otherwise gpu. "
-        "tiered lets concurrent requests read completed pages from the host. "
-        "overflow keeps active KV on the GPU unless a single request outgrows it. "
-        "gpu keeps active KV on the device.",
+        help="auto selects kv-hybrid when the pool supports host KV and has a host budget, otherwise gpu. "
+        "kv-hybrid reclaims backed pages under pressure, preferring those above --kv-soft-limit. "
+        "kv-gpu-first keeps active KV on the GPU unless a single request outgrows it. "
+        "kv-cpu-offload releases backed pages when requests run together. "
+        "gpu requires all active KV to fit on the device.",
+    )
+
+    parser.add_argument(
+        "--kv-soft-limit", type=_positive_int, default=ServerArgs.kv_soft_limit,
+        help="Preferred GPU KV tokens per active request with kv-hybrid "
+        "(default 16384, rounded up to a page). Neither a reservation nor a context limit.",
     )
 
     parser.add_argument(
@@ -558,9 +611,9 @@ def parse_args(
         default=ServerArgs.nvfp4_backend,
         choices=["auto", "marlin", "flashinfer", "triton"],
         help=(
-            "NVFP4 routed-expert GEMM backend (default: triton, the portable inline-dequant "
-            "kernel). auto picks by GPU (marlin on sm80-99 + vLLM; flashinfer b12x on sm120+ "
-            "& CUDA>=13; else triton). Force one to override; it fails loudly if it cannot run."
+            "NVFP4 routed-expert GEMM backend. By default, keep native rows and use grouped "
+            "CUDA where supported, otherwise Triton. auto also considers Marlin and FlashInfer "
+            "by GPU and model shape. Specify triton, marlin or flashinfer to force one backend."
         ),
     )
 
@@ -719,6 +772,10 @@ def parse_args(
 
     # Parse arguments
     kwargs = parser.parse_args(args).__dict__.copy()
+    if kwargs["stream_backend"] == "disk" and not kwargs["stream_layers"]:
+        parser.error("--stream-backend disk requires --stream-layers > 0")
+    if kwargs["stream_layers"] < 0:
+        parser.error(f"--stream-layers must be >= 0, got {kwargs['stream_layers']}")
     check_gpu_count(parser, kwargs["gpu"], kwargs["tensor_parallel_size"])
 
     if serving:
@@ -735,7 +792,8 @@ def parse_args(
     run_shell |= kwargs.pop("shell_mode")
     kwargs["shell_mode"] = run_shell
     if run_shell:
-        kwargs["cuda_graph_max_bs"] = 1
+        if not (kwargs["stream_layers"] and kwargs["cuda_graph_max_bs"] == 0):  # streaming needs graphs off
+            kwargs["cuda_graph_max_bs"] = 1
         kwargs["max_running_req"] = 1
         kwargs["silent_output"] = True
 
@@ -743,16 +801,21 @@ def parse_args(
         kwargs["model_path"] = os.path.expanduser(kwargs["model_path"])
     draft_path = kwargs.get("speculative_draft_model_path")
     # Explicitly off: a retained draft path is reported as requested, never downloaded.
-    if draft_path and kwargs["speculative_num_steps"] != 0:
+    if draft_path and kwargs["speculative_num_steps"] != 0 and kwargs["speculative_method"] != "none":
+        from bigrabbit.models.gguf.reader import is_gguf_path
+
         draft_path = os.path.expanduser(draft_path)
-        if not os.path.isdir(draft_path):
+        if not (os.path.isdir(draft_path) or is_gguf_path(draft_path)):
             from huggingface_hub import snapshot_download
 
             try:
-                draft_path = snapshot_download(draft_path, allow_patterns=["config.json", "*.safetensors"])
+                draft_path = snapshot_download(
+                    draft_path, cache_dir=kwargs["model_dir"], local_files_only=kwargs["local_files_only"],
+                    allow_patterns=["config.json", "*.safetensors"],
+                )
             except Exception as error:  # noqa: BLE001 -- name the flag, keep the cause
                 parser.error(f"--speculative-draft-model-path {draft_path!r} not found as a local "
-                             f"directory or a downloadable Hugging Face model: {error}")
+                             f"directory, a GGUF file or a downloadable Hugging Face model: {error}")
         kwargs["speculative_draft_model_path"] = draft_path
 
     if kwargs["served_model_name"] is None:
@@ -787,8 +850,16 @@ def parse_args(
     del kwargs["model_source"]
 
     from bigrabbit.models.register import text_protocol
+    from bigrabbit.server.segments import is_segmented
+    from bigrabbit.tokenizer.tokenize import encoder_class
 
     protocol = text_protocol(kwargs["model_path"])
+    kwargs["segmented"] = is_segmented(encoder_class(protocol))
+    if kwargs["segmented"]:
+        for flag in ("tool_call_parser", "reasoning_parser"):
+            if kwargs[flag] not in ("auto", "off"):
+                parser.error(f"--{flag.replace('_', '-')} {kwargs[flag]} does not apply: this model's "
+                             "protocol reads reasoning and tool calls together")
     if kwargs["tool_call_parser"] == "auto":
         template = (load_tokenizer(kwargs["model_path"]).chat_template
                     if protocol.template_tool_call_parser else None)

@@ -89,6 +89,7 @@ class Req:
     # Thinking budget (scheduler): tokens left to think (None: not thinking), and the forced
     # end-of-thinking tokens with how many of them launched forwards have taken.
     thinking_left: int | None = None
+    draft_until: int | None = None  # commit this prefix before deciding the next token
     forced_ids: tuple[int, ...] = ()
     forced_taken: int = 0
 
@@ -174,6 +175,7 @@ class Batch:
     # Forced token per request of this step, taken once (None: not taken yet), see thinking.py.
     forced: list[int] | None = None
     graph_replayed: bool = False  # whether the target forward replayed a captured CUDA graph
+    verify_staged: bool = field(default=False, init=False)  # inputs staged before the graph-width wait
     rider: bool = False  # decode rows that rode a prefill wave
     pages_allocated: bool = field(default=False, init=False)
     # On a completed wave's first output: the wave's (computed rows, seconds), so its phase

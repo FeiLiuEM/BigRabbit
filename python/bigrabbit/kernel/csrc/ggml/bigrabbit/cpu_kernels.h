@@ -9,10 +9,14 @@ extern "C" {
 #endif
 
 typedef void (*br_ggml_vec_dot_t)(int n, float * s, size_t bs, const void * x, size_t bx, const void * y, size_t by, int nrc);
+typedef void (*br_ggml_vec_dot_rows_t)(int n, int rows, float * s, const void * x, const void * const * y);
 typedef void (*br_ggml_from_float_t)(const float * x, void * y, int64_t k);
+
+#define BR_GGML_DOT_ROWS 8
 
 struct br_ggml_row_kernel {
     br_ggml_vec_dot_t vec_dot;        // one weight row . one activation row in act_type
+    br_ggml_vec_dot_rows_t vec_dot_rows;  // one weight row . up to BR_GGML_DOT_ROWS activation rows, or NULL
     br_ggml_from_float_t from_float;  // fp32 activation row -> act_type
     int act_type;
     size_t row_bytes;                 // one weight row of k values
@@ -29,7 +33,7 @@ int br_ggml_cpu_row_kernel(int type, int64_t k, struct br_ggml_row_kernel * out)
 const char * br_ggml_type_name(int type);
 
 // One variant's functions, as its module's api() hands them to _cpu_moe.set_ggml_cpu.
-#define BR_GGML_CPU_ABI 1
+#define BR_GGML_CPU_ABI 2
 struct br_ggml_cpu_api {
     int abi;           // BR_GGML_CPU_ABI of the module that built it
     const char * name; // the variant, e.g. "haswell"

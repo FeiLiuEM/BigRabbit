@@ -22,6 +22,40 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+class _StateGraph(torch.cuda.CUDAGraph):
+    """A graph captured with every path of ``states``: a part of the model whose state changes
+    while it serves and which computes in another way then. A replay runs the paths of the
+    present state; the executable graph is built anew when they are not the last replay's."""
+
+    def __init__(self, states):
+        from bigrabbit.kernel._graph_paths import GraphPaths
+
+        super().__init__(keep_graph=True)
+        self._states, self._paths = states, GraphPaths()
+
+    def _mark(self, path: int) -> None:
+        self._paths.mark(torch.cuda.current_stream().cuda_stream, path)
+
+    def select(self, skipped: set[int]) -> None:
+        self._skipped = skipped
+        self._paths.select(self.raw_cuda_graph(), skipped)
+
+    def capture_begin(self, *args, **kwargs) -> None:
+        super().capture_begin(*args, **kwargs)
+        self._states.record(self._mark)
+
+    def capture_end(self) -> None:
+        self._states.record(None)
+        self._mark(-1)
+        super().capture_end()
+        self.select(self._states.skipped)
+
+    def replay(self) -> None:
+        if self._states.skipped != self._skipped:
+            self.select(self._states.skipped)
+        self._paths.launch(torch.cuda.current_stream().cuda_stream)
+
+
 @dataclass
 class _GraphCapture:
     graph: torch.cuda.CUDAGraph
@@ -60,6 +94,8 @@ class _TimedReplay:
                     rows=self.batch.input_ids.numel(), selected=selected, comparisons=self.comparisons)
 
     def replay(self, batch, model):
+        if batch.size != 1:  # the comparison holds for one request only
+            return self.primary.replay(batch, model)
         if self.remaining:
             self.remaining -= 1
             return self.selected.replay(batch, model)
@@ -186,6 +222,19 @@ def _determine_cuda_graph_bs(
     return sizes, largest
 
 
+def graph_bytes(config, rows: int, cost: tuple[int, int, int, int], draft_graphs: int) -> int:
+    """GPU memory for graphs of up to ``rows`` requests. The model gives the fixed cost in MiB
+    and the costs per decode batch size, per row of the largest batch and per speculative graph."""
+    sizes, largest = _determine_cuda_graph_bs(config.cuda_graph_bs, config.cuda_graph_max_bs, 0, rows)
+    fixed, size, row, speculative = cost
+    total = (fixed + size * len(sizes) + row * largest) << 20
+    if draft_graphs:
+        from .speculative_graph import graph_need
+
+        total += graph_need(config, min(rows, draft_graphs), config.model_config.vocab_size, speculative << 20)
+    return total
+
+
 def get_free_memory(device: torch.device) -> int:
     return torch.cuda.mem_get_info(device)[0]
 
@@ -206,8 +255,12 @@ class GraphRunner:
         moe_offload_cache: OffloadMoeCache | None = None,
         speculative_config=None,
         graph_bs_limit: int | None = None,
+        measure_free=None,
+        speculative_max_bs: int | None = None,
+        reserve_speculative=None,
         max_running_req: int | None = None,
         mrope: bool = False,
+        states=None,
     ) -> None:
         cuda_graph_bs, limit = _determine_cuda_graph_bs(
             cuda_graph_bs=cuda_graph_bs,
@@ -222,6 +275,7 @@ class GraphRunner:
         self.graph_bs_list = sorted(cuda_graph_bs)
         self.dummy_req = dummy_req
         self.mrope = mrope
+        self.states = states  # see _StateGraph
         self.moe_offload_cache = moe_offload_cache
         self.model = model
         self.stream = stream
@@ -236,13 +290,18 @@ class GraphRunner:
         self.real_rows = torch.empty((), dtype=torch.int32, device=device)
         started = time.perf_counter()
         before = torch.cuda.memory_reserved(device)
+        free = measure_free() if speculative_config is not None else 0
         self._capture_graphs(max_seq_len, vocab_size)
         self.speculative_reserved_bytes = 0
         if self.max_graph_bs and speculative_config is not None:
             from .speculative_graph import SpeculativeGraphs
             sd_before = torch.cuda.memory_reserved(device)
-            self.speculative = SpeculativeGraphs(self, model, speculative_config, max_seq_len,
-                                                 vocab_size)
+            left = measure_free()
+            self.speculative = SpeculativeGraphs.capture(
+                self, model, speculative_config, max_seq_len, vocab_size, speculative_max_bs,
+                room=left * 2 // 3, graph_bytes=max(1, (free - left) // len(cuda_graph_bs)),
+                reserve=reserve_speculative)
+            self.graph_bs_limit = self.speculative.batch_sizes[-1] if self.speculative else 0
             self.speculative_reserved_bytes = max(0, torch.cuda.memory_reserved(device) - sd_before)
         torch.cuda.synchronize(device)
         self.capture_seconds = time.perf_counter() - started if self.max_graph_bs else 0.0
@@ -303,7 +362,7 @@ class GraphRunner:
             # Capture on the dummy linear-state slot so GatedDeltaNet
             # gather/scatter touches scratch rather than a request-owned slot.
             self._set_dummy_linear_slots(bs)
-            capture = self.capture_forward(batch, self.buffer.logits[:bs])
+            capture = self.capture_forward(batch, self.buffer.logits[:bs], bs == 1)
             self._reset_moe_offload_cache()
             self.graph_map[bs] = capture
 
@@ -313,9 +372,10 @@ class GraphRunner:
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
 
-    def capture_forward(self, batch, logits):
+    def capture_forward(self, batch, logits, single: bool):
+        """``single``: one request can have this many rows."""
         def capture(inputs):
-            graph = torch.cuda.CUDAGraph()
+            graph = torch.cuda.CUDAGraph() if self.states is None else _StateGraph(self.states)
             with get_global_ctx().forward_batch(inputs):
                 logits.copy_(forward_model(self.model))
                 with torch.cuda.graph(graph, pool=self.pool, stream=self.stream):
@@ -326,7 +386,7 @@ class GraphRunner:
         primary = capture(batch)
         if self.pool is None:
             self.pool = primary.graph.pool()
-        if hasattr(cache, "alternate_capture"):
+        if single and hasattr(cache, "alternate_capture"):
             alternate = cache.alternate_capture(batch, get_tp_info().size)
             if alternate is not None:
                 alternate.observations = []
@@ -367,6 +427,13 @@ class GraphRunner:
         shape = ("target_decode", batch.size, batch.size, batch.padded_size)
         self.replay_counts[shape] = self.replay_counts.get(shape, 0) + 1
         return self.buffer.logits[: batch.size]
+
+    def select_paths(self, skipped: set[int]) -> None:
+        """Build every graph without ``skipped``. The driver takes memory for the first builds in
+        another state and reuses it for all later ones: a replay then never has to find any."""
+        speculative = self.speculative.graphs if self.speculative is not None else {}
+        for capture in (*self.graph_map.values(), *speculative.values()):
+            capture.graph.select(skipped)
 
     def record_replay(self, batch, phase, physical):
         # Device lengths arrive with the ordinary output packet; -1 stays internal until drain.

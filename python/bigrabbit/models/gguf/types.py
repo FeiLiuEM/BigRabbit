@@ -27,6 +27,12 @@ def type_name(ggml_type: int) -> str:
     return gguf.GGMLQuantizationType(ggml_type).name
 
 
+def bench_key(layouts: list[tuple[int, int]]) -> str:
+    """The ``br bench bw`` key of feed-forwards: gguf and the (gate_up, down) types most use."""
+    gate_up, down = max(set(layouts), key=layouts.count)
+    return f"gguf:{type_name(gate_up)}:{type_name(down)}"
+
+
 def is_quantized(ggml_type: int) -> bool:
     return int(ggml_type) not in _FLOAT_DTYPES
 

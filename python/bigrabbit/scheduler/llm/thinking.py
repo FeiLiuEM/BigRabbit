@@ -1,13 +1,12 @@
-"""Thinking budget: Qwen's documented early stop ("Thinking Budget", Quickstart,
-https://qwen.readthedocs.io/en/stable/getting_started/quickstart.html). A request that has
-thought for its budget without closing the block is given the early-stopping text as forced
-tokens, then answers."""
+"""Ask for the answer only while the model is still reasoning."""
 
 from __future__ import annotations
 
+import numpy as np
+
 from bigrabbit.core import Req
 
-# Qwen's early-stopping text, verbatim.
+# Qwen's "Thinking Budget", https://qwen.readthedocs.io/en/stable/getting_started/quickstart.html
 EARLY_STOP_TEXT = ("\n\nConsidering the limited time by the user, I have to give the solution "
                    "based on the thinking directly now.\n</think>\n\n")
 
@@ -53,8 +52,96 @@ class ThinkingBudget:
             req.forced_ids, req.forced_taken = self.early_stop_ids, 0
 
 
-def load_thinking_budget(tokenizer, config) -> ThinkingBudget | None:
-    """A budget for models with a reasoning parser and one-token ``<think>``/``</think>``."""
+class SegmentedBudget:
+    """Only a private message can be closed early. All messages share one output cap."""
+
+    def __init__(self, tokenizer, encoder, ratio: float):
+        self.controls = set(tokenizer.convert_tokens_to_ids(list(encoder.output_control_tokens)))
+        self.prefix = tokenizer.encode(encoder.assistant_prefix, add_special_tokens=False)
+        self.header = tokenizer.encode(encoder.reasoning_header, add_special_tokens=False)
+        self.next_header = len(self.prefix) + len(self.header)
+        self.final = tokenizer.encode(encoder.answer_header, add_special_tokens=False)
+        self.answer = tuple(tokenizer.encode(encoder.answer_transition, add_special_tokens=False))
+        self.ratio = ratio
+
+    def needs_commit(self, req: Req) -> bool:
+        # A raw completion can start inside reasoning, with just one token to spare.
+        if req.device_len == req.prompt_len + 1 and len(req.input_ids) == req.prompt_len:
+            self.start(req)
+        return req.draft_until is not None and req.device_len >= req.draft_until
+
+    def start(self, req: Req) -> None:
+        if req.draft_until is not None:
+            return
+        ids = req.input_ids
+        if ids[-len(self.prefix):].tolist() == self.prefix:
+            self._limit(req, len(self.header))
+            return
+        if int(ids[-1]) not in self.controls:
+            # A raw prompt can end inside a message. Only the last control can leave it open.
+            controls = np.flatnonzero(np.isin(ids.numpy(), tuple(self.controls)))
+            if not controls.size:
+                return
+            ids = ids[:controls[-1] + 1]
+        if ids[-len(self.header):].tolist() == self.header:
+            self._limit(req, 0)
+        elif int(ids[-1]) == self.header[-1] and ids[-len(self.final):].tolist() != self.final:
+            self._limit(req, self.next_header)
+
+    def _limit(self, req: Req, header_left: int) -> None:
+        params = req.sampling_params
+        limit = params.thinking_budget
+        if limit is None and self.ratio:
+            cap = params.max_tokens
+            limit = min(int(cap * self.ratio), cap - len(self.answer) - 1)
+        elif not limit:
+            return
+        # A draft can contain the entire header and cross the budget in one round.
+        # Hold it at the boundary, but only a confirmed private message can be closed.
+        end = req.prompt_len + limit
+        if header_left:
+            req.draft_until = max(end, len(req.input_ids) + header_left)
+        else:
+            req.draft_until = end
+            req.thinking_left = end - len(req.input_ids)
+
+    def observe(self, req: Req, token: int) -> None:
+        if token in self.controls:
+            req.draft_until = req.thinking_left = None
+            # An already launched round can contain the natural end of this message.
+            if not req.forced_taken:
+                req.forced_ids = ()
+            if req.forced_taken < len(req.forced_ids):
+                return
+            if token == self.prefix[0]:
+                self._limit(req, self.next_header - 1)
+            elif token == self.answer[0]:
+                self._limit(req, self.next_header)
+            elif token == self.header[-1]:
+                self.start(req)
+        elif req.thinking_left is not None:
+            req.thinking_left -= 1
+        if req.thinking_left is None:
+            if req.draft_until is not None and len(req.input_ids) >= req.draft_until:
+                # Progress and tool messages can be followed by another private message.
+                req.draft_until = len(req.input_ids) + self.next_header
+            return
+        if req.thinking_left > 0:
+            return
+        if req.max_device_len - len(req.input_ids) > len(self.answer):
+            req.forced_ids, req.forced_taken = self.answer, 0
+        else:
+            req.draft_until = req.thinking_left = None
+            req.forced_ids = ()
+
+
+def load_thinking_budget(tokenizer, config) -> ThinkingBudget | SegmentedBudget | None:
+    if getattr(config, "segmented", False):
+        from bigrabbit.models.register import text_protocol
+        from bigrabbit.tokenizer.tokenize import encoder_class
+
+        encoder = encoder_class(text_protocol(config.model_path))
+        return SegmentedBudget(tokenizer, encoder, config.thinking_budget_ratio)
     if not getattr(config, "reasoning_parser", None):
         return None
     ids = [tokenizer.encode(t, add_special_tokens=False) for t in ("<think>", "</think>")]

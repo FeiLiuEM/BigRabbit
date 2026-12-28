@@ -7,7 +7,6 @@ import triton
 import triton.language as tl
 
 
-_MAX_KV_SPLITS = 8
 _MIN_BLOCK_KV = 32
 
 
@@ -18,20 +17,26 @@ def _optin_smem_bytes(device_index: int) -> int:
     return int(getattr(props, "shared_memory_per_block_optin", 0))
 
 
+def _extend_tile_fits(block_m: int, block_n: int, block_d: int, smem_optin: int, element_size: int = 2) -> bool:
+    """Whether q, k and v tiles fit in shared memory at once, as two pipeline stages need.
+
+    A single stage loads k and v one after the other into the same buffer and needs less.
+    """
+    budget = smem_optin * 0.8  # headroom for scores/acc/alignment/triton scratch
+    return (block_m + 2 * block_n) * block_d * element_size <= budget
+
+
 def _select_extend_tile(head_dim: int, block_d: int, smem_optin: int) -> tuple[int, int]:
     """Pick ``(BLOCK_M, BLOCK_N)`` for the extend/prefill kernel, shared-memory aware.
 
-    Larger tiles run materially faster (~2x for head_dim 512 on H100) but their bf16
-    q/k/v tiles need about ``(BLOCK_M + 2 * BLOCK_N) * BLOCK_D * 2`` bytes of shared
-    memory, which overflows consumer GPUs (sm_89 ~99KB opt-in) once head_dim >= 256.
+    Larger tiles run materially faster (~2x for head_dim 512 on H100) but overflow the
+    shared memory of consumer GPUs (sm_89 ~99KB opt-in) once head_dim >= 256.
     Keep the fast tiles where the device's opt-in shared memory fits them (datacenter
     A100/H100); shrink only where it does not. ``smem_optin == 0`` (unknown) conservatively
     selects the small tiles, i.e. the prior consumer-safe behavior.
     """
-    budget = smem_optin * 0.8  # headroom for scores/acc/alignment/triton scratch
-
     def fits(block_m: int, block_n: int) -> bool:
-        return (block_m + 2 * block_n) * block_d * 2 <= budget
+        return _extend_tile_fits(block_m, block_n, block_d, smem_optin)
 
     if head_dim <= 128:
         return 128, 64
@@ -59,9 +64,9 @@ def _paged_attention_kernel(
     sinks_ptr,
     stride_qt,
     stride_qh,
-    stride_ks,
+    stride_ks: tl.constexpr,
     stride_kh,
-    stride_vs,
+    stride_vs: tl.constexpr,
     stride_vh,
     stride_ot,
     stride_oh,
@@ -80,10 +85,13 @@ def _paged_attention_kernel(
     kv_head = q_head // GROUP
 
     req = tl.load(q_to_req_ptr + q_tok)
-    kv_start = tl.load(indptr_ptr + req)
-    kv_end = tl.load(indptr_ptr + req + 1)
-    kv_len = kv_end - kv_start
     q_pos = tl.load(q_pos_ptr + q_tok)
+    if USE_PAGE_TABLE:
+        kv_start = 0
+        kv_len = q_pos + 1
+    else:
+        kv_start = tl.load(indptr_ptr + req)
+        kv_len = tl.load(indptr_ptr + req + 1) - kv_start
 
     offs_d = tl.arange(0, BLOCK_D)
     mask_d = offs_d < D
@@ -127,6 +135,7 @@ def _paged_attention_kernel(
                     mask=offs_n < kv_len,
                     other=0,
                 )
+            slots = slots.to(tl.int64)  # slot * stride passes 2^31 in a KV group over 4 GiB
             k = tl.load(
                 k_ptr
                 + slots[:, None] * stride_ks
@@ -169,6 +178,8 @@ def _decode_grouped_stage1_kernel(
     q_ptr,
     k_ptr,
     v_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
     sm_scale,
     indptr_ptr,
     indices_ptr,
@@ -178,13 +189,13 @@ def _decode_grouped_stage1_kernel(
     q_pos_ptr,
     mid_o_ptr,
     mid_lse_ptr,
-    num_kv_splits_ptr,
     stride_qt,
     stride_qh,
-    stride_ks,
+    stride_ks: tl.constexpr,
     stride_kh,
-    stride_vs,
+    stride_vs: tl.constexpr,
     stride_vh,
+    stride_scale,
     stride_pt,
     stride_mid_ob,
     stride_mid_oh,
@@ -205,6 +216,7 @@ def _decode_grouped_stage1_kernel(
     SLIDING_WINDOW: tl.constexpr,
     USE_PAGE_TABLE: tl.constexpr,
     HAS_SLOT_MAPPING: tl.constexpr,
+    INT8: tl.constexpr,
 ):
     batch_id = tl.program_id(0)
     head_block_id = tl.program_id(1)
@@ -238,7 +250,7 @@ def _decode_grouped_stage1_kernel(
         effective_start = tl.maximum(0, q_pos - SLIDING_WINDOW + 1)
     effective_len = tl.maximum(0, effective_end - effective_start)
 
-    kv_splits = tl.load(num_kv_splits_ptr + batch_id)
+    kv_splits = tl.num_programs(2)
     kv_len_per_split = (
         tl.cdiv(tl.cdiv(effective_len, kv_splits), MIN_BLOCK_KV) * MIN_BLOCK_KV
     )
@@ -255,7 +267,8 @@ def _decode_grouped_stage1_kernel(
 
     if split_end > split_start:
         q = tl.load(q_ptr + q_offsets, mask=mask_h[:, None] & mask_d[None, :], other=0.0)
-        q = q.to(k_ptr.dtype.element_ty)
+        if not INT8:
+            q = q.to(k_ptr.dtype.element_ty)
 
         for rel_start in tl.range(split_start, split_end, BLOCK_N):
             rel_offs = rel_start + tl.arange(0, BLOCK_N)
@@ -276,11 +289,15 @@ def _decode_grouped_stage1_kernel(
                     other=0,
                 )
 
+            slots = slots.to(tl.int64)
             k = tl.load(
                 k_ptr + slots[None, :] * stride_ks + k_base_offsets,
                 mask=mask_n[None, :] & mask_d[:, None],
                 other=0.0,
             )
+            if INT8:
+                k_scale = tl.load(k_scale_ptr + slots * stride_scale + kv_head, mask=mask_n, other=0.0)
+                k = (k.to(tl.float32) * k_scale.to(tl.float32)[None, :]).to(q.dtype)
             scores = tl.dot(q, k) * sm_scale
             scores = tl.where(mask_h[:, None] & mask_n[None, :], scores, -float("inf"))
 
@@ -289,6 +306,9 @@ def _decode_grouped_stage1_kernel(
                 mask=mask_n[:, None] & mask_dv[None, :],
                 other=0.0,
             )
+            if INT8:
+                v_scale = tl.load(v_scale_ptr + slots * stride_scale + kv_head, mask=mask_n, other=0.0)
+                v = (v.to(tl.float32) * v_scale.to(tl.float32)[:, None]).to(q.dtype)
 
             m_new = tl.maximum(tl.max(scores, axis=1), m_i)
             alpha = tl.exp(m_i - m_new)
@@ -321,7 +341,6 @@ def _decode_stage2_kernel(
     o_ptr,
     indptr_ptr,
     q_pos_ptr,
-    num_kv_splits_ptr,
     sinks_ptr,
     stride_mid_ob,
     stride_mid_oh,
@@ -353,9 +372,8 @@ def _decode_stage2_kernel(
         effective_start = tl.maximum(0, q_pos - SLIDING_WINDOW + 1)
     effective_len = tl.maximum(0, effective_end - effective_start)
 
-    kv_splits = tl.load(num_kv_splits_ptr + batch_id)
     kv_len_per_split = (
-        tl.cdiv(tl.cdiv(effective_len, kv_splits), MIN_BLOCK_KV) * MIN_BLOCK_KV
+        tl.cdiv(tl.cdiv(effective_len, MAX_KV_SPLITS), MIN_BLOCK_KV) * MIN_BLOCK_KV
     )
 
     offs_d = tl.arange(0, BLOCK_DV)
@@ -406,7 +424,6 @@ def decode_paged_attention(
     q_positions: torch.Tensor,
     attn_logits: torch.Tensor,
     attn_lse: torch.Tensor,
-    num_kv_splits: torch.Tensor,
     max_kv_splits: int,
     sm_scale: float,
     sliding_window: int | None = None,
@@ -415,8 +432,11 @@ def decode_paged_attention(
     page_table: torch.Tensor | None = None,
     table_idx: torch.Tensor | None = None,
     slot_mapping: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """SGLang-style split-k grouped decode attention for one query per request."""
+    """SGLang-style split-k grouped decode attention for one query per request. With scales
+    ``[slots, kv heads]`` the cache is int8 (``quant.kv``)."""
 
     assert q.is_cuda and k_cache.is_cuda and v_cache.is_cuda
     assert q.dim() == 3 and k_cache.dim() == 3 and v_cache.dim() == 3
@@ -438,6 +458,7 @@ def decode_paged_attention(
         assert sinks.dim() == 1
         assert sinks.numel() >= num_q_heads
         sinks = sinks.contiguous()
+    int8 = k_scale is not None
     use_page_table = page_table is not None
     assert use_page_table == (table_idx is not None)
     if slot_mapping is not None:
@@ -468,6 +489,8 @@ def decode_paged_attention(
         q,
         k_cache,
         v_cache,
+        k_scale if int8 else q,
+        v_scale if int8 else q,
         sm_scale,
         indptr,
         indices,
@@ -477,13 +500,13 @@ def decode_paged_attention(
         q_positions,
         attn_logits,
         attn_lse,
-        num_kv_splits,
         q.stride(0),
         q.stride(1),
         k_cache.stride(0),
         k_cache.stride(1),
         v_cache.stride(0),
         v_cache.stride(1),
+        k_scale.stride(0) if int8 else 0,
         page_table_stride,
         attn_logits.stride(0),
         attn_logits.stride(1),
@@ -504,6 +527,7 @@ def decode_paged_attention(
         SLIDING_WINDOW=sliding_window or 0,
         USE_PAGE_TABLE=use_page_table,
         HAS_SLOT_MAPPING=slot_mapping is not None,
+        INT8=int8,
         num_warps=4,
         num_stages=2,
     )
@@ -513,7 +537,6 @@ def decode_paged_attention(
         o,
         indptr,
         q_positions,
-        num_kv_splits,
         sinks_arg,
         attn_logits.stride(0),
         attn_logits.stride(1),
@@ -553,9 +576,9 @@ def _extend_attention_kernel(
     sinks_ptr,
     stride_qt,
     stride_qh,
-    stride_ks,
+    stride_ks: tl.constexpr,
     stride_kh,
-    stride_vs,
+    stride_vs: tl.constexpr,
     stride_vh,
     stride_ot,
     stride_oh,
@@ -635,6 +658,7 @@ def _extend_attention_kernel(
                     mask=mask_n,
                     other=0,
                 )
+            slots = slots.to(tl.int64)
             k = tl.load(
                 k_ptr
                 + slots[None, :] * stride_ks
@@ -698,9 +722,9 @@ def _extend_attention_split_kernel(
     stride_keh,
     stride_vet,
     stride_veh,
-    stride_kcs,
+    stride_kcs: tl.constexpr,
     stride_kch,
-    stride_vcs,
+    stride_vcs: tl.constexpr,
     stride_vch,
     stride_ot,
     stride_oh,
@@ -753,9 +777,15 @@ def _extend_attention_split_kernel(
         l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_M, BLOCK_DV), dtype=tl.float32)
 
-    for start_n in tl.range(0, prefix_len, BLOCK_N):
+    first_n = 0
+    if SLIDING_WINDOW > 0:
+        first_visible = tl.maximum(prefix_len + block_m_id * BLOCK_M - SLIDING_WINDOW + 1, 0)
+        first_n = first_visible // BLOCK_N * BLOCK_N
+    for start_n in tl.range(first_n, prefix_len, BLOCK_N):
         kv_offsets = start_n + offs_n
         mask_n = kv_offsets < prefix_len
+        if SLIDING_WINDOW > 0:  # rows that left the window may never have been written
+            mask_n = mask_n & (kv_offsets >= first_visible)
         key_pos = kv_offsets
         final_mask = mask_m[:, None] & mask_n[None, :]
         if SLIDING_WINDOW > 0:
@@ -782,6 +812,7 @@ def _extend_attention_split_kernel(
                     mask=mask_n,
                     other=0,
                 )
+            slots = slots.to(tl.int64)
             k = tl.load(
                 k_cache_ptr
                 + slots[None, :] * stride_kcs
@@ -923,9 +954,8 @@ def extend_paged_attention(
     # Tile size is shared-memory bound: keep the fast (large) tiles on GPUs whose opt-in
     # shared memory fits them, shrink on consumer GPUs (sm_89 ~99KB) where the default
     # 128x64 overflows once head_dim >= 256 (e.g. gemma4: SWA 256, full-attention 512).
-    block_m, block_n = _select_extend_tile(
-        head_dim, block_d, _optin_smem_bytes(q.device.index)
-    )
+    smem_optin = _optin_smem_bytes(q.device.index)
+    block_m, block_n = _select_extend_tile(head_dim, block_d, smem_optin)
     grid = (qo_indptr.numel() - 1, num_q_heads, triton.cdiv(max_q_len, block_m))
     if k_extend is not None or v_extend is not None:
         assert k_extend is not None and v_extend is not None
@@ -934,6 +964,7 @@ def extend_paged_attention(
         assert k_extend.shape[0] == num_q_tokens and v_extend.shape[0] == num_q_tokens
         assert k_extend.shape[1] == num_kv_heads and v_extend.shape[1] == num_kv_heads
         assert k_extend.shape[-1] == head_dim and v_extend.shape[-1] == head_dim
+        element_size = max(q.element_size(), k_cache.element_size())
         _extend_attention_split_kernel[grid](
             q,
             k_extend,
@@ -974,7 +1005,8 @@ def extend_paged_attention(
             USE_PAGE_TABLE=use_page_table,
             HAS_SLOT_MAPPING=slot_mapping is not None,
             num_warps=8,
-            num_stages=1,
+            # Two stages load the next k/v tile while the current one is computed.
+            num_stages=2 if _extend_tile_fits(block_m, block_n, block_d, smem_optin, element_size) else 1,
         )
         return o
 

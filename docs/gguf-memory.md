@@ -22,6 +22,10 @@ For the [bundled Flash-Next IQ3 Safety plan](safety.md#start), download the
 [four-shard version](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/681a69fde6ae9334a7f9405718a21fd4c85dc79a/UD-IQ3_XXS) (77.88 GiB).
 The memory estimates here apply only to the three-shard IQ3 version.
 
+The [Muse Glimmer 1.5 GGUF](models.md#muse-glimmer-15-30b) is not in these tables. It has no
+experts to keep in host RAM. On a GPU too small for it, part of its feed-forward layers moves there
+instead ([`--dense-split`](cli.md)).
+
 The RAM floor counts the padded expert banks and retained loading buffer, with
 different expert layouts kept separate. Sharing one cache across layouts requires
 wider storage slots and can increase host RAM to the last column. The cache plan

@@ -58,7 +58,7 @@ For another row, point `GGUF` at that model and replace the options from `--moe-
 | Qwen4 Q4 | 8 | `--moe-backend offload --speculative-num-steps 5` | 1 | 1,076.9 |
 | Flash-Next IQ2 | 16 | `--moe-backend hybrid --speculative-num-steps 3 --moe-hybrid-max-fetch 0` | 2 | 522.1 |
 
-The last three rows use adaptive concurrency (AIMD). Qwen4 at eight clients used the default overflow KV placement. Use the same settings for the 5090 Qwen4 Q4 single-request run. For other weights, GPUs and engines, copy the [matching server command](../../../docs/data/serving-0.0.2.csv). Start a fresh process for each run and keep the model and kernel caches across restarts. If the default port is busy, set `PORT` in both terminals.
+The last three rows use adaptive concurrency (AIMD). Qwen4 at eight clients used the v0.0.2 default `overflow`. To reproduce that placement on current builds, pass `--kv-placement kv-gpu-first`. Use the same settings for the 5090 Qwen4 Q4 single-request run. For other weights, GPUs and engines, copy the [matching server command](../../../docs/data/serving-0.0.2.csv). Start a fresh process for each run and keep the model and kernel caches across restarts. If the default port is busy, set `PORT` in both terminals.
 
 ## Measure from the client terminal
 

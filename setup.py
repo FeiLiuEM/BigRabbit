@@ -220,6 +220,15 @@ setup(
             libraries=["cuda"],
             extra_compile_args=["-O3", "-std=c++17"],
         ),
+        # Graphs captured with two ways through a feed-forward whose weights can leave the GPU.
+        CppExtension(
+            name="bigrabbit.kernel._graph_paths",
+            sources=["python/bigrabbit/kernel/csrc/graph_paths.cpp"],
+            include_dirs=cuda_include_dirs,
+            library_dirs=cuda_library_dirs,
+            libraries=["cudart"],
+            extra_compile_args=["-O3", "-std=c++17"],
+        ),
         # CPU-compute MoE executor for --moe-backend cpu. Links cudart for the
         # cudaLaunchHostFunc submit/sync graph nodes; the bf16 GEMV microkernels
         # use per-function target attributes (avx512bf16/avx512f) + a runtime

@@ -25,15 +25,12 @@ def packed_rows(info: GgufTensorInfo) -> torch.Tensor:
 
 def dequantized(info: GgufTensorInfo) -> torch.Tensor:
     """Any tensor as float32 in torch order: a module that computes in float takes the packed
-    rows dequantized. Trailing unit dims are dropped (some writers ship conv kernels 4-D)."""
+    rows dequantized."""
     from bigrabbit.third_party.gguf.quants import dequantize
 
-    ne = info.ne
-    while len(ne) > 1 and ne[-1] == 1:
-        ne = ne[:-1]
     if not is_quantized(info.ggml_type):
-        return float_tensor(info).float().reshape(tuple(reversed(ne)))
-    return torch.from_numpy(dequantize(np.array(info.data()), info.ggml_type).copy()).view(*reversed(ne)).float()
+        return float_tensor(info).float()
+    return torch.from_numpy(dequantize(np.array(info.data()), info.ggml_type).copy()).view(*reversed(info.ne)).float()
 
 
 def matrix(info: GgufTensorInfo) -> torch.Tensor:

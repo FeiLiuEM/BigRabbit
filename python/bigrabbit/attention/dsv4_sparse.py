@@ -16,9 +16,7 @@ The addressing DSV4 needs is a whole-history full-loc row per request:
 Both read positions anywhere in the request's history, so the backend keeps a per-batch
 SNAPSHOT of those rows (``DSV4AttnMetadata.full_snap``) instead of letting the captured kernels
 walk the live page table: the next batch's ``allocate_paged`` mutates that table while the
-current graph is still replaying. This is the same shape as the generic backend's
-``_point_to_capture`` (which copies its ragged ``indices`` into the captured buffer) and as
-sglang's ``DSV4AttnMetadata.copy_()``, which copies ``page_table`` into the captured metadata.
+current graph is still replaying.
 
 The snapshot's width comes from ``init_capture_graph``'s ``max_seq_len``: the engine's live
 ceiling min(model max, KV token budget), rounded up to the page table's 32-column alignment.

@@ -19,7 +19,7 @@ class SchedulerConfig(EngineConfig):
     decode_log_interval: int = 40
     special_token_ckpt: bool = False
     thinking_budget_ratio: float = 0.75  # of max_tokens, see scheduler/llm/thinking.py; 0: off
-    concurrency_control: str = "aimd"  # off, or a strategy bigrabbit.concurrency names
+    concurrency_control: str | None = None  # None uses the model default
     prefill_ahead: Literal["on", "off"] = "on"
 
     # networking config

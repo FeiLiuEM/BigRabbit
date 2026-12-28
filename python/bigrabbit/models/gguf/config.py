@@ -15,6 +15,7 @@ GGUF_ARCH_TO_REGISTRY: dict[str, str] = {
     # unsloth's GLM-5.3-Flash files; older converters spell it without the dash
     "glm5-next": "Glm5NextGGUFForCausalLM",
     "glm5next": "Glm5NextGGUFForCausalLM",
+    "muse-glimmer": "MuseGlimmerGGUFForCausalLM",
 }
 
 

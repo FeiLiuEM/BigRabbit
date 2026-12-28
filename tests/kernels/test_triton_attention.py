@@ -67,6 +67,8 @@ def test_triton_backend_passes_attention_sinks_to_paged_kernel(monkeypatch):
         def v_cache(self, layer_id):
             return self.v
 
+        k_scale = v_scale = lambda self, layer_id: None
+
     kv_cache = FakeKVCache()
     monkeypatch.setattr(
         "bigrabbit.attention.triton.get_global_ctx",
@@ -283,7 +285,6 @@ def test_decode_triton_attention_matches_reference(
         device=device,
     )
     attn_lse = torch.empty(batch, num_q_heads, max_kv_splits, dtype=torch.float32, device=device)
-    num_kv_splits = torch.full((batch,), max_kv_splits, dtype=torch.int32, device=device)
 
     actual = decode_paged_attention(
         q,
@@ -294,7 +295,6 @@ def test_decode_triton_attention_matches_reference(
         q_positions,
         attn_logits,
         attn_lse,
-        num_kv_splits,
         max_kv_splits,
         sm_scale,
         sliding_window=sliding_window,
@@ -341,11 +341,10 @@ def test_decode_triton_attention_non_pow2_group(num_q_heads: int, num_kv_heads: 
         batch, num_q_heads, max_kv_splits, head_dim, dtype=torch.float32, device=device
     )
     attn_lse = torch.empty(batch, num_q_heads, max_kv_splits, dtype=torch.float32, device=device)
-    num_kv_splits = torch.full((batch,), max_kv_splits, dtype=torch.int32, device=device)
 
     actual = decode_paged_attention(
         q, k_cache, v_cache, indptr, indices, q_positions,
-        attn_logits, attn_lse, num_kv_splits, max_kv_splits, sm_scale,
+        attn_logits, attn_lse, max_kv_splits, sm_scale,
     )
     expected = _reference_paged_attention(
         q, k_cache, v_cache, indptr, indices, q_to_req, q_positions, sm_scale, None,
@@ -389,7 +388,6 @@ def test_decode_triton_attention_with_sinks_matches_reference():
         device=device,
     )
     attn_lse = torch.empty(batch, num_q_heads, max_kv_splits, dtype=torch.float32, device=device)
-    num_kv_splits = torch.full((batch,), max_kv_splits, dtype=torch.int32, device=device)
 
     actual = decode_paged_attention(
         q,
@@ -400,7 +398,6 @@ def test_decode_triton_attention_with_sinks_matches_reference():
         q_positions,
         attn_logits,
         attn_lse,
-        num_kv_splits,
         max_kv_splits,
         sm_scale,
         sinks=sinks,
@@ -636,6 +633,8 @@ def test_triton_backend_stores_kv_and_matches_reference(monkeypatch):
         def v_cache(self, layer_id):
             return self.v
 
+        k_scale = v_scale = lambda self, layer_id: None
+
     device = torch.device("cuda")
     head_dim = 256
     page_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=device)
@@ -738,10 +737,8 @@ def test_triton_backend_replay_metadata_uses_capture_buffers(monkeypatch):
     assert replay_metadata.q_positions.data_ptr() == backend.capture.positions.data_ptr()
     assert replay_metadata.attn_logits is not None
     assert replay_metadata.attn_lse is not None
-    assert replay_metadata.num_kv_splits is not None
     assert replay_metadata.attn_logits.data_ptr() == backend.capture.attn_logits.data_ptr()
     assert replay_metadata.attn_lse.data_ptr() == backend.capture.attn_lse.data_ptr()
-    assert replay_metadata.num_kv_splits.data_ptr() == backend.capture.num_kv_splits.data_ptr()
 
     torch.testing.assert_close(backend.capture.cu_seqlens_k[:3], expected_indptr)
     torch.testing.assert_close(backend.capture.page_table.view(-1)[:8], expected_indices)

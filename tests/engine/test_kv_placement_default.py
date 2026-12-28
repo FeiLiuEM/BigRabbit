@@ -57,7 +57,7 @@ def checkpoint(request, tmp_path):
     }
     model = {"architectures": [arch], "model_type": kind, "text_config": text}
     (tmp_path / "config.json").write_text(json.dumps(model))
-    return str(tmp_path), "tiered" if flash else "overflow"
+    return str(tmp_path)
 
 
 def placement(path, **options):
@@ -75,19 +75,16 @@ def placement(path, **options):
 
 @pytest.mark.parametrize("options", [{}, {"kv_placement": "auto", "prefix_cache_host_gib": 1}])
 def test_auto_placement(checkpoint, options):
-    path, expected = checkpoint
-    assert placement(path, **options) == expected
+    assert placement(checkpoint, **options) == "kv-hybrid"
 
 
 def test_host_disabled(checkpoint):
-    path, _ = checkpoint
-    assert placement(path, prefix_cache_host_gib=0) == "gpu"
-    for mode in ("tiered", "overflow"):
+    assert placement(checkpoint, prefix_cache_host_gib=0) == "gpu"
+    for mode in ("kv-cpu-offload", "kv-gpu-first"):
         with pytest.raises(ValueError, match="--kv-placement"):
-            placement(path, kv_placement=mode, prefix_cache_host_gib=0)
+            placement(checkpoint, kv_placement=mode, prefix_cache_host_gib=0)
 
 
-@pytest.mark.parametrize("mode", ["tiered", "overflow", "gpu"])
+@pytest.mark.parametrize("mode", ["kv-cpu-offload", "kv-gpu-first", "gpu"])
 def test_explicit_placement(checkpoint, mode):
-    path, _ = checkpoint
-    assert placement(path, kv_placement=mode, prefix_cache_host_gib=1) == mode
+    assert placement(checkpoint, kv_placement=mode, prefix_cache_host_gib=1) == mode

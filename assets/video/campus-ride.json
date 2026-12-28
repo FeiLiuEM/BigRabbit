@@ -1,0 +1,48 @@
+{
+  "revision": "6876ce87045fcea3a29226ec3394ae399e7b1ee7",
+  "gpu": "NVIDIA GeForce RTX 4090 24 GB",
+  "model": "MiniMax-H3",
+  "execution": "streamed-cyclic",
+  "default_compile_dit": true,
+  "preview_decoder": "TAEH3",
+  "frames_per_shot": 124,
+  "fps": 24,
+  "resolution": "864 × 480",
+  "request": {
+    "prompts": [
+      "A fluffy white rabbit gleefully pedals a bright orange road bicycle to the right on a brick bike path through McKeldin Mall at the University of Maryland, College Park. It wears a navy blue cycling jersey with a small golden shield badge, a fluttering orange scarf and tiny navy shorts. Gorgeous stylized 3D animated short film, velvety white fur, long pink-lined ears and big expressive dark eyes. A single smooth side-tracking shot keeps the rabbit and the whole bicycle in frame. Its paws grip the handlebars, hind feet pedal in alternating circles, both wheels spin. Behind it, a long green campus lawn and a low rectangular fountain lead to McKeldin Library, a wide Georgian red brick building with tall white columns and a white triangular pediment. Scarlet autumn leaves drift past. Warm morning light, crisp detail. Silent, no music, no speech, no text.",
+      "A fluffy white rabbit gleefully pedals a bright orange road bicycle to the right on a sunlit brick walkway past Royce Hall, UCLA, Los Angeles. It wears a navy blue cycling jersey with a small golden shield badge, a fluttering orange scarf and tiny navy shorts. Gorgeous stylized 3D animated short film, velvety white fur, long pink-lined ears and big expressive dark eyes. A single smooth side-tracking shot keeps the rabbit and the whole bicycle in frame. Its paws grip the handlebars, hind feet pedal in alternating circles, both wheels spin. Behind it stands UCLA's Royce Hall, two matching square red brick towers with tiled roofs flanking a long Romanesque arcade of tall round arches. Tall California palms, lawns and purple jacaranda blossoms rush past. Golden sunset rim light, blue sky. Silent, no music, no speech, no text."
+    ],
+    "seeds": [
+      42
+    ],
+    "steps": 50,
+    "stop_after": 16
+  },
+  "seconds": {
+    "umd_preview": 214.1,
+    "both_previews": 368.92,
+    "review_and_ui": 3.35,
+    "resume_both_to_complete": 454.03,
+    "total_including_review": 826.3
+  },
+  "peaks": {
+    "worker_VRAM_GiB": 11.369,
+    "board_VRAM_GiB": 12.244,
+    "worker_RSS_GiB": 151.902,
+    "samples": 3553,
+    "samples_with_other_GPU_compute_processes": 0
+  },
+  "timings": {
+    "admitted": "2026-12-27T20:36:28.844+00:00",
+    "umd-preview": "2026-12-27T20:40:02.948+00:00",
+    "ucla-preview": "2026-12-27T20:42:37.759+00:00",
+    "both-ready": "2026-12-27T20:42:37.762+00:00",
+    "umd-resumed": "2026-12-27T20:42:41.112+00:00",
+    "ucla-resumed": "2026-12-27T20:42:41.179+00:00",
+    "umd-complete": "2026-12-27T20:46:28.905+00:00",
+    "ucla-complete": "2026-12-27T20:50:15.146+00:00"
+  },
+  "method": "One group on one GPU. The two shots ran in sequence. The first interval starts at group acceptance and ends when both previews are available. The second starts at the first resume response and ends when the second video is ready. Polled job state every 0.6 s. NVML sampling every 0.2 s. No startup, selection or postproduction time is included in the two generation intervals.",
+  "edit": "Two generated interpretations of campus locations. Audio removed. Location titles added separately."
+}

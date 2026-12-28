@@ -14,7 +14,7 @@ description = "Local MoE-offload LLM inference runtime with OpenAI- and Anthropi
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE", "third_party/licenses/*", "python/bigrabbit/kernel/fla/LICENSE"]
+license-files = ["LICENSE", "NOTICE", "third_party/licenses/*", "python/bigrabbit/kernel/fla/LICENSE", "python/bigrabbit/third_party/taehv/LICENSE"]
 authors = [{ name = "Froot Lab @ UMD" }, { name = "Prof. Lin Yang @ UCLA" }]
 # No License:: classifier: setuptools>=77 rejects mixing one with the SPDX string above.
 classifiers = [
@@ -85,6 +85,8 @@ fi = ["flashinfer-python[cu13]==0.6.18.post1"]
 # renamed from sgl-kernel at 0.4; still imports as `sgl_kernel`, so never co-install both
 sgl = ["sglang-kernel==0.4.5"]
 accel = ["bigrabbit[fi,sgl]"]
+# `br video` (MiniMax-H3). All three need Python >= 3.11; the core package keeps 3.10.
+video = ["diffusers==0.43.0", "accelerate==1.16.0", "av==18.0.0"]
 # NOTE: the Marlin W4A16 NVFP4 expert-GEMM path (sm_80-99) borrows vLLM's AOT wheel
 # (vllm>=0.14,<0.15), which pins transformers>=4.56,<5 and so is INCOMPATIBLE with the
 # core transformers==5.16.1 requirement. It is therefore not a lockable extra and is left
@@ -116,6 +118,7 @@ version = {attr = "bigrabbit.version.__version__"}
 where = ["python"]
 
 [tool.setuptools.package-data]
+"bigrabbit.server" = ["video.html"]
 "bigrabbit" = ["dsh_safety.mjs", "dsh_server.mjs", "dsh_web.mjs", "dsh_approval/*", "dsh_metrics/*"]
 "bigrabbit.third_party.dmi" = ["ring/*.cuh", "ring/*.h"]
 "bigrabbit.third_party.dmi_bigrabbit" = ["NOTICE"]

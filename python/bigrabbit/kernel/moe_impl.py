@@ -2,6 +2,8 @@ from typing import Any, Dict
 
 import torch
 
+from bigrabbit.utils.arch import is_sm90_supported
+
 
 def fused_moe_kernel_triton(
     A: torch.Tensor,
@@ -169,13 +171,19 @@ def moe_align_block_size_triton(
 def moe_sum_reduce_triton(input: torch.Tensor, output: torch.Tensor) -> None:
     import triton
 
-    from .triton.fused_moe import moe_sum_reduce_kernel
+    from .triton.fused_moe import moe_sum_reduce8_kernel, moe_sum_reduce_kernel
 
     assert input.is_contiguous()
     assert output.is_contiguous()
 
     token_num, topk_num, hidden_dim = input.shape
     assert output.shape[0] == token_num and output.shape[1] == hidden_dim
+
+    narrow = token_num <= 8 and (token_num <= 4 or hidden_dim % 256 != 0 or is_sm90_supported())
+    block = 64 if narrow else 256
+    if token_num <= 256 and topk_num == 8 and input.dtype == torch.bfloat16 and hidden_dim % block == 0:
+        moe_sum_reduce8_kernel[(hidden_dim // block, token_num)](input, output, hidden_dim, block, num_warps=1)
+        return
 
     block_m = 1 if token_num <= 16 else 2
     block_dim = min(triton.next_power_of_2(hidden_dim), 1024)

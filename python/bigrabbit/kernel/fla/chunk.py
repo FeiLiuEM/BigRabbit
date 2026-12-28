@@ -15,7 +15,7 @@ from bigrabbit.kernel.fla.cumsum import chunk_local_cumsum
 from bigrabbit.kernel.fla.index import (
     prepare_chunk_indices,
 )
-from bigrabbit.kernel.fla.l2norm import l2norm_fwd
+from bigrabbit.kernel.fla.l2norm import is_conv_layout, l2norm_qk
 from bigrabbit.kernel.fla.utils import (
     SUPPRESS_LEVEL,
     autocast_custom_fwd,
@@ -100,12 +100,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         use_qk_l2norm_in_kernel: bool = False,
         checkpoints: RecurrentCheckpoints | None = None,
     ):
-        q_orig = q
-        k_orig = k
-
         if use_qk_l2norm_in_kernel:
-            q = l2norm_fwd(q)
-            k = l2norm_fwd(k)
+            q, k = l2norm_qk(q, k)
 
         chunk_indices = (
             prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
@@ -246,7 +242,10 @@ def chunk_gated_delta_rule(
     if scale is None:
         scale = k.shape[-1] ** -0.5
     # Not input_guard: making the strided state-pool view contiguous would update a copy.
-    q, k, v, g, beta = (x.contiguous() for x in (q, k, v, g, beta))
+    if use_qk_l2norm_in_kernel and is_conv_layout(v):
+        g, beta = g.contiguous(), beta.contiguous()
+    else:
+        q, k, v, g, beta = (x.contiguous() for x in (q, k, v, g, beta))
     with custom_device_ctx(q.device.index):
         o, h = ChunkGatedDeltaRuleFunction.apply(
             q,
