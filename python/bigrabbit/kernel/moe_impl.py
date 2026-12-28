@@ -2,8 +2,6 @@ from typing import Any, Dict
 
 import torch
 
-from bigrabbit.utils.arch import is_sm90_supported
-
 
 def fused_moe_kernel_triton(
     A: torch.Tensor,
@@ -170,6 +168,8 @@ def moe_align_block_size_triton(
 
 def moe_sum_reduce_triton(input: torch.Tensor, output: torch.Tensor) -> None:
     import triton
+
+    from bigrabbit.utils.arch import is_sm90_supported
 
     from .triton.fused_moe import moe_sum_reduce8_kernel, moe_sum_reduce_kernel
 
