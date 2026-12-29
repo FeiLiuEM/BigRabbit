@@ -18,13 +18,15 @@ GLM-5.3 始终会进行推理。它的聊天模板没有关闭思考的开关，
 如果想缩短推理过程，可以将 `chat_template_kwargs.reasoning_effort` 设为 `low` 或 `high`（默认为 `max`），
 也可以设置思考预算（`thinking_budget`，详见[快速开始](quickstart.md#发送请求)）。
 
-匹配[内置 Safety 方案](safety.md#开始使用)的检查点会自动开启主动审核。其他检查点请将 `BIGRABBIT_SAFETY_CONFIG` 设为匹配的方案路径，或显式设为 `off`。
+匹配[内置 Safety 方案](safety.md#开始使用)的检查点会自动开启主动审核。
+其他检查点请用 `--safety-config ./plan.json` 或环境变量 `BIGRABBIT_SAFETY_CONFIG` 指定匹配的方案路径。
+只有在确认要关闭 Safety 监控和审核时，才使用 `--safety-config off`。
 
 ## 静态图像
 
-如果检查点包含兼容的视觉编码器权重，`br serve` 就会加载该编码器。
-支持图像输入时，`GET /v1/models` 会将 `image` 列入 `input_modalities`。
-使用 `--text-model-only` 可启动纯文本服务，将原本用于视觉编码器的显存留给运行时。
+`br serve` 会自动加载可用的兼容视觉编码器。即使已加载编码器，显存不足时服务也可能只接收文本。
+启动后请查看 `GET /v1/models` 返回的 `input_modalities`。只有其中包含 `image` 时，才能发送图像。
+只需文本时，可用 `--text-model-only` 跳过视觉编码器的加载，节省显存。
 `GET /v1/stats` 通过 `vision_weight_bytes` 报告各并行进程的常驻视觉权重大小。
 
 | 语言模型 | 视觉权重来源 |
@@ -45,7 +47,7 @@ br serve --model /models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 ```
 
 找不到配套文件时，GGUF 仍可提供文本服务。如果显式指定的投影器不兼容，启动时会报错。
-BRW 目录中包含编码器权重和预处理器元数据时，也能处理图像。
+使用 BRW 处理图像时，目录中需要包含编码器权重和预处理器元数据。
 
 可通过 HTTP(S) URL 或 base64 传入 PNG 或 JPEG 图像。
 请将图像和问题按预期顺序放在同一个内容列表里。以下示例发送本地文件 `photo.jpg`。
@@ -72,8 +74,8 @@ print(response.json()["choices"][0]["message"]["content"])
 Responses 接受 `input_image` 和 `input_text`。Anthropic Messages 及其 `/v1/messages/count_tokens` 接口接受 `image` 内容块，图像来源可以是 `url` 或 `base64`。
 图像展开后的 token 计入模型上下文。在上下文长度和 GPU 执行容量允许的情况下，即使单张图像展开后的 token 数超过常规预填分块大小，DeepSeek-V4 Vision-Exp 也能将这一段不可拆分的图像 token 一次处理完。
 
-服务启动时会为可接受的最大图像预留编码显存，`GET /v1/cache/status` 的 `prefix_cache.runtime.image_token_limit` 给出这一上限。
-上限通常是检查点预处理器能生成的最大图像，显存不足时会更小。超过上限的图像会收到 400 错误，错误信息写明可接受的大小。
+`GET /v1/cache/status` 的 `prefix_cache.runtime.image_token_limit` 给出单张图像的 token 数上限。
+显存不足时上限会降低，降到 0 时只支持文本。图像超限会收到 400 错误，错误信息写明可接受的大小。
 
 Qwen4 会逐张编码图像，因此后续轮次新增图像时，已有图像对应的视觉特征行可以复用。
 与其他引擎对比贪心解码的输出时，请记录 KV 精度和预填分块大小。即使语言模型权重为 BF16，这两项设置也可能影响回答。
@@ -182,7 +184,18 @@ Qwen3.8-Flash-Next 已在单卡和双卡 RTX 4090 上测试过（双卡参数为
 | [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | NVFP4 | 126 GiB |
 | [Samfisheryu/Qwen3.8-flash-next-nowag-2bit](https://huggingface.co/Samfisheryu/Qwen3.8-flash-next-nowag-2bit) | bigrabbit-2bit | 92 GiB |
 
-将任一仓库 ID 或下载后的目录传给 `br serve --model` 即可。
+`--model` 可填写仓库 ID 或本地目录。2-bit 版使用默认的 FP8 稠密层时会自动启用[内置 Safety 方案](safety.md#开始使用)。
+
+```bash
+br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit
+```
+
+Flash-Next NVFP4 没有内置方案。请将 `./plan.json` 换成与此检查点和精度匹配的 Safety 方案路径。
+只有在确认要关闭监控和审核时，才改用 `--safety-config off`。
+
+```bash
+br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --safety-config ./plan.json
+```
 
 这两个检查点默认都使用 FP8 运行稠密投影层（非专家层），并将输入嵌入表保存在主机锁页内存中，为专家缓存腾出更多显存。
 bigrabbit-2bit 的[质量评测结果（英文）](../quality.md)是在稠密层权重为 FP8 时测得的。
@@ -346,6 +359,13 @@ FP8 的每个输出行使用一个缩放因子。NVFP4 使用 E2M1 数值，每 
 
 ## 预转换的检查点
 
-`br checkpoint` 可将检查点转换为 BRW 格式。BRW 包含加载所需的全部内容，加载速度更快，`br serve --model <brw_dir>` 会自动识别该格式。
-BRW 仅支持单块 GPU，且无法用 MTP 生成候选 token（转换时会丢弃 MTP 头）。
-如果需要 `--tp-size 2` 或 MTP，请保留原始检查点。
+[`br checkpoint`](cli.md#br-checkpoint) 可将检查点转换为加载更快的 BRW 格式。BRW 仅支持单卡，转换时会丢弃 MTP 头。
+如果需要 `--tp-size 2`、MTP 或原检查点的内置 Safety 方案，请使用原检查点。
+
+BRW 没有内置 Safety 方案。请将 `./brw` 和 `./plan.json` 分别换成转换后的目录和匹配的方案路径。
+
+```bash
+br serve --model ./brw --safety-config ./plan.json
+```
+
+若确认要关闭 Safety 监控和审核，请将 `--safety-config ./plan.json` 改为 `--safety-config off`。

@@ -279,10 +279,9 @@ def parse_args(
         type=float,
         default=None,
         help=(
-            "Fraction of total GPU free memory the engine may use for weights + MoE "
-            "cache + KV cache combined; the remainder is reserved runtime headroom. "
-            f"Default {DEFAULT_MEMORY_RATIO}; with --moe-cache-auto on the shared runtime, "
-            "experts then take the GPU's free memory unless this is given."
+            "Share of free GPU memory before model loading available for resident "
+            f"weights and caches (default {DEFAULT_MEMORY_RATIO}). CUDA graphs "
+            "and execution buffers can use additional memory."
         ),
     )
 

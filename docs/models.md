@@ -23,11 +23,14 @@ GLM-5.3 always reasons: its chat template has no thinking-off switch, so
 thinking budget (`thinking_budget`, see [quickstart](quickstart.md#send-a-request)).
 
 Checkpoints with a [bundled Safety plan](safety.md#start) start with active review.
-For other checkpoints, set `BIGRABBIT_SAFETY_CONFIG` to a matching plan path or explicitly set it to `off`.
+For other checkpoints, pass `--safety-config ./plan.json` or set `BIGRABBIT_SAFETY_CONFIG` to the path of a matching plan.
+Use `--safety-config off` only if you want to disable Safety monitoring and review.
 
 ## Static images
 
-`br serve` loads a compatible visual encoder when the checkpoint contains its weights. `GET /v1/models` reports `image` in `input_modalities` when images are available. `--text-model-only` starts a text service and leaves the encoder's GPU memory available to the runtime. `GET /v1/stats` reports resident `vision_weight_bytes` for each rank.
+`br serve` loads a compatible visual encoder when available. If GPU memory runs short, the server may still accept only text.
+After startup, check `input_modalities` in `GET /v1/models`. Send images only if it lists `image`.
+Use `--text-model-only` to skip loading the encoder and save GPU memory. `GET /v1/stats` reports resident `vision_weight_bytes` for each rank.
 
 | Language model | Source of image weights |
 |---|---|
@@ -43,7 +46,7 @@ An image-capable HF checkpoint keeps its processor files alongside its weights. 
 br serve --model /models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --mmproj /models/mmproj-BF16.gguf
 ```
 
-A GGUF without a matching companion can still serve text. An explicitly supplied incompatible projector produces a startup error. A BRW directory serves images when it includes the encoder weights and processor metadata.
+A GGUF without a matching companion can still serve text. An explicitly supplied incompatible projector produces a startup error. Image input with BRW requires encoder weights and processor metadata in the directory.
 
 Pass PNG or JPEG images by HTTP(S) URL or base64. Keep the images and the question in the intended order in one content list. This example sends a local `photo.jpg`.
 
@@ -68,7 +71,8 @@ print(response.json()["choices"][0]["message"]["content"])
 
 Responses accepts `input_image` and `input_text`. Anthropic Messages and its `/v1/messages/count_tokens` endpoint accept `image` blocks with a `url` or `base64` source. Expanded image tokens count toward the model context. DeepSeek-V4 Vision-Exp can process one indivisible image span above the ordinary prefill tile size when its context and GPU execution capacity permit it.
 
-At startup the server reserves GPU memory to encode the largest image it accepts, which `GET /v1/cache/status` reports as `prefix_cache.runtime.image_token_limit`. This is the largest image that the checkpoint's processor produces, or a smaller one when GPU memory is short, and a larger image gets a 400 error that states the accepted size.
+`GET /v1/cache/status` reports the maximum tokens per image in `prefix_cache.runtime.image_token_limit`.
+Less GPU memory can lower this limit, down to zero for text-only service. Oversized images get a 400 error with the accepted size.
 
 Qwen4 encodes each picture individually so the same visual rows can be reused when a later turn adds another picture. When comparing greedy output with another engine, record the KV precision and the prefill tile size. Both can affect the answer even with BF16 language weights.
 
@@ -181,7 +185,18 @@ when the available KV storage cannot hold one full request.
 | [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | NVFP4 | 126 GiB |
 | [Samfisheryu/Qwen3.8-flash-next-nowag-2bit](https://huggingface.co/Samfisheryu/Qwen3.8-flash-next-nowag-2bit) | bigrabbit-2bit | 92 GiB |
 
-Pass either repository id, or a downloaded directory, to `br serve --model`.
+Pass the repository ID or a local directory to `--model`. With the default FP8 dense layers, the 2-bit version uses [bundled Safety](safety.md#start).
+
+```bash
+br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit
+```
+
+Flash-Next NVFP4 has no bundled plan. Replace `./plan.json` with the path to a Safety plan for this checkpoint and precision.
+Use `--safety-config off` only to run without monitoring or review.
+
+```bash
+br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --safety-config ./plan.json
+```
 
 Both serve their dense (non-expert) projections in FP8 and keep the input embedding table in
 pinned host memory by default, leaving more VRAM for the expert cache; the bigrabbit-2bit
@@ -385,10 +400,16 @@ Use the [same prompts and concurrency settings](../benchmarks/README.md#compare-
 
 ## Pre-converted checkpoints
 
-`br checkpoint` converts a checkpoint into BRW, a self-contained format that loads
-faster; `br serve --model <brw_dir>` detects it. BRW serves with one GPU only and without
-MTP drafting (conversion drops the MTP head); keep the original checkpoint for `--tp-size 2`
-or MTP.
+[`br checkpoint`](cli.md#br-checkpoint) converts a checkpoint into BRW for faster loading. BRW supports one GPU and omits the MTP head.
+Use the original checkpoint for `--tp-size 2`, MTP or its bundled Safety plan.
+
+BRW has no bundled Safety plan. Replace `./brw` and `./plan.json` with the converted directory and a matching plan.
+
+```bash
+br serve --model ./brw --safety-config ./plan.json
+```
+
+To run without Safety monitoring or review, replace `--safety-config ./plan.json` with `--safety-config off`.
 
 ## Wan2.1 video
 

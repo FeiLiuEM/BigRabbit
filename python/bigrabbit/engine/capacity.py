@@ -139,11 +139,13 @@ class RuntimeCapacity:
             budget = self.minimum(1)
         return budget
 
-    def automatic(self, room, *, limit, reserved=0, ceiling=None, fill=True):
+    def automatic(self, room, *, limit, reserved=0, ceiling=None, fill=True, resident_limit=None):
         """Maximize runnable rows, then give history every remaining whole block.
         Reserved expert blocks share the same address range, but cannot hold requests.
+        Borrowed prefill blocks may extend the address range beyond the resident limit.
         """
-        cap = (room if ceiling is None else min(room, ceiling)) - reserved
+        addresses = (room if ceiling is None else min(room, ceiling)) - reserved
+        cap = addresses if resident_limit is None else min(addresses, resident_limit - reserved)
         room -= reserved
         for resident in (True, False) if self.host else (True,):
             # A distant dummy row can straddle a block. Enumerate counts, not splits:
@@ -154,7 +156,7 @@ class RuntimeCapacity:
                     continue
                 if not fill:
                     return floor, self.limits(floor, room - floor, requested=count)
-                blocks = _largest(cap // self.g, lambda n:
+                blocks = _largest(addresses // self.g, lambda n:
                                   n * self.g + self.execution(count, n * self.g + reserved) <= room)
                 budget = blocks * self.g
                 return budget, self.limits(budget, room - budget, requested=count, addresses=budget + reserved)

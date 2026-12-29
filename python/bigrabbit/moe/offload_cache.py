@@ -438,6 +438,8 @@ class OffloadMoeCache:
         self._owned, self._usable = list(self.pool_sizes), list(self.pool_sizes)
         self._usable_device = torch.tensor(self._usable, dtype=torch.int32, device=self.device)
         self._claimed = [0] * self.num_pools
+        # Events and copy plans must also cover groups restored after startup probes.
+        self.prefill_buffer_count = self.effective_prefill_group_size if self.prefill_group_size else 2
 
     @property
     def _pool_floor(self) -> int:
@@ -726,15 +728,8 @@ class OffloadMoeCache:
 
     @staticmethod
     def startup_slots(num_experts: int, prefill_group_size: int, capacity: int) -> int:
-        """Slots owned until the experts are sized: two prefill buffers and a decode layer, as
-        the startup probes run real prefill waves."""
+        """Preferred resident capacity for two prefill groups and a decode layer."""
         return min(capacity, (2 * (prefill_group_size or 2) + 1) * num_experts)
-
-    @property
-    def prefill_buffer_count(self) -> int:
-        if self.prefill_group_size:
-            return self.effective_prefill_group_size
-        return 2
 
     def resident_stages(
         self, max_layers: int | None = None
