@@ -9,7 +9,7 @@ measured (``_round``). A try whose number did not run is dropped.
 The search tries half of what runs until a half does not win by MARGIN, and starts again when
 clearly more or fewer (``changed``) run than at the last one. After it, while the settled limit
 holds requests back, the captured CUDA graph sizes (runtime ``graph_sizes``) next to it are
-tried in turn.
+tried in turn. Each upward win doubles the next step, up to demand.
 
 Two rounds in a row, each more than a quarter slower than the last at the same number, halve a
 settled limit that is full. Without offloaded experts the limit stays at its start."""
@@ -51,6 +51,7 @@ class Aimd:
         self.tried: tuple | None = None  # the limit of a try not yet judged, tokens/s
         self.searching, self.searched = True, 0  # what ran as the search began
         self.direction = -1  # of the next size to try after the search
+        self.growth = 0
         self.slow = self.halvings = self.finished = 0
         self.history: deque[dict] = deque(maxlen=32)
 
@@ -83,6 +84,7 @@ class Aimd:
                 tokens_per_s=round(fast, 1), won=won))
             if won:  # a round of its own before the next try, which goes on the same way
                 self.direction = 1 if limit > self.limit else -1
+                self.growth = max(0, limit - self.limit)
                 self.limit = self.searched = limit
                 return self.rounds.start(limit)
             self.searching = False
@@ -101,6 +103,7 @@ class Aimd:
     def _next(self, ran: int) -> int:
         """The limit to try against what ``ran``, or the settled one when there is none."""
         runs = min(self.rounds.demand, self.limit)  # without a try
+        growth, self.growth = self.growth, 0
         half = at_size(self.sizes, ran // 2)
         if changed(runs, ran):  # measured for another load: a try would hold up this one
             return self.limit
@@ -111,6 +114,9 @@ class Aimd:
             for _ in range(2):
                 beyond = [s for s in self.sizes if (s - self.limit) * self.direction > 0]
                 size = min(beyond, key=lambda s: abs(s - self.limit), default=runs)
+                if growth and self.direction > 0:
+                    goal = min(self.rounds.demand, self.limit + 2 * growth)
+                    size = max(size, at_size(self.sizes, goal))
                 self.direction = -self.direction  # the other way next, unless this try wins
                 if size <= self.rounds.demand and size != runs:
                     return size
