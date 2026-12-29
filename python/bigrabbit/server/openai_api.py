@@ -26,7 +26,7 @@ from .request_logger import log_request
 from .request_ring import correlate
 from .segments import check_tool, is_segmented, keep_effort
 from .tool_decisions import ResponseTools
-from .stats import enforced_context
+from .stats import enforced_context, input_modalities
 from .generation import (
     SERVICE_UNAVAILABLE_CODES,
     unavailable_reason,
@@ -171,7 +171,7 @@ def register_openai_routes(
         return ModelList(instance_id=getattr(state, "instance_id", None), data=[ModelCard(
             id=model_id,
             root=state.config.model_path,
-            input_modalities=["text", "image"] if getattr(state.config, "supports_images", False) else ["text"],
+            input_modalities=input_modalities(state),
             max_model_len=ctx,
             context_length=ctx,
             supported_reasoning_efforts=efforts,

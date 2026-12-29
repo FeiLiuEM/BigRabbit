@@ -93,8 +93,6 @@ or startup failures. To attach to a separately started `br serve`, use
 br serve --model <path-or-hf-id> [options]
 ```
 
-Matching checkpoints automatically use [bundled Safety](safety.md#start).
-For other checkpoints, supply a plan or explicitly select `--safety-config off`.
 Precision, attention backend, MoE backend, expert
 cache size, KV capacity, CUDA-graph sizes, batching policy and the tool-call/reasoning
 parsers all resolve from the checkpoint and the GPU. What was requested and what was
@@ -102,11 +100,14 @@ resolved, with the reason for any fallback, appears under `execution` in `GET /v
 see [runtime statistics](monitoring.md) for every field. See [API behaviour](#api-behaviour)
 for supported request options.
 
+Flash-Next 2-bit uses [bundled Safety](safety.md#start) at the default precision.
+Flash-Next NVFP4 and BRW have no bundled plan. Replace `./plan.json` with the path to a plan for your checkpoint and precision.
+Use `--safety-config off` only if you want to disable Safety monitoring and review.
+
 ```bash
 br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit
-br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --safety-config /path/to/plan.json
-br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --dense-quant bf16 --embedding-placement gpu --safety-config off
 br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit --speculative-method none
+br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --safety-config ./plan.json
 ```
 
 ### Model
@@ -125,7 +126,7 @@ br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit --speculative-method 
 | `--embedding-placement` | host when supported, else gpu | `host` keeps the input embedding table as its exact rows (BF16, or a GGUF's packed rows) in pinned host memory; the GPU still performs the lookup. It needs an ordinary BF16 or GGUF token embedding and an output head that is not tied to it; without one the default is gpu |
 | `--host-table-backend` | pinned | Qwen4 and Flash-Next per-layer embedding tables. `pinned` keeps rows in host memory. `disk` reads the rows each batch needs from the checkpoint |
 | `--text-model-only` | off | Load only language weights and reject image requests. When enabled, the visual tower consumes no GPU memory. |
-| `--mmproj FILE` | discover a compatible companion | Select a local GGUF visual encoder for the language checkpoint. Hugging Face models load the vision weights they carry. See [static images](models.md#static-images). |
+| `--mmproj FILE` | discover a compatible companion | Select a local GGUF visual encoder. Hugging Face models use their own vision weights. With limited GPU memory the server may accept only text. Check for `image` in `GET /v1/models` → `input_modalities` before sending [images](models.md#static-images). |
 | `--nowag-expert-path` | from `--model` | Directory of NoWAG experts exported separately from the base checkpoint. The complete NoWAG checkpoint bundles its experts and does not need this flag |
 | `--expert-load` | auto | How expert weights are read into host memory: `parallel` (fast), `serial` (low peak memory), `auto` picks parallel when free memory allows |
 | `--dummy-weight` | off | Random weights, for testing without a checkpoint |
@@ -142,7 +143,7 @@ br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit --speculative-method 
 | `--max-running-requests` | auto | Independent ceiling for concurrent requests and their execution buffers. The automatic ceiling is what memory allows, at most 64; room beyond it serves as prefix cache. Startup can lower the ceiling, an explicit one too, when memory cannot hold that many requests beside the CUDA graphs and prefill; the log gives the number. It stays fixed during serving |
 | `--max-output-tokens` | 32768 | Output budget for requests that omit one |
 | `--max-seq-len-override` | from checkpoint | Maximum sequence length, kept unchanged. Startup fails with a supported-length suggestion if the configured GPU/host cache cannot hold one full request. Without this option, a model that does not fit at its own limit even with `--dense-split auto` gets the longest context that fits |
-| `--max-prefill-length`, `--max-extend-length` | 8192 | Prompt tokens per prefill tile: an upper bound; startup may fit a smaller tile |
+| `--max-prefill-length`, `--max-extend-length` | 8192 | Maximum prompt tokens processed at once. Startup may use smaller chunks. With recurrent state caching, allow 64 tokens or the longest prompt if shorter (context length minus one token for the reply). A chunk must fit at least one KV page. If startup reports a minimum, use that value or higher. |
 | `--num-tokenizer`, `--tokenizer-count` | 0 | Tokenizer processes; 0 shares the detokenizer process |
 | `--cuda-graph-max-bs`, `--graph` | max running requests | Largest decode batch captured as a CUDA graph. Speculative graphs are also limited by `--speculative-max-requests` and available GPU memory. Set to 0 to disable graphs |
 | `--decode-log-interval` | 40 | Print a scheduler status line every N decode steps |
@@ -201,8 +202,8 @@ Without offloaded experts `aimd` keeps the largest graph batch size within the r
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--memory-ratio` | 0.9 | Fraction of pre-model free GPU memory available for resident weights and caches; graph, workspace and prefill execution room is reserved separately |
-| `--runtime-cache-gib` | auto | With automatic offloaded experts, cap the total common GPU cache per worker, including experts, KV, page and token tables, recurrent states/records and drafter history. Omitted: fill available cache memory after reserving execution space. With an explicit expert cache, this limits request state beside those experts. |
+| `--memory-ratio` | 0.9 | Share of free GPU memory to use for resident weights and caches, measured before loading the model. Total usage can exceed this share because CUDA graphs, workspaces and prompt processing also need memory. |
+| `--runtime-cache-gib` | auto | With automatic offloaded experts, cap the total common GPU cache per worker, including experts, KV, page and token tables, recurrent states/records and drafter history. By default the cache uses the available budget after reserving execution space. With an explicit expert cache, this limits request state beside those experts. |
 | `--page-size` | 1 | KV page size; Flash-Next's attention resolves it to 64 |
 | `--kv-dtype` | auto | KV encoding: `auto` is `int8` where the model's KV pool stores it (Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5) and the native format otherwise (GLM-5.3: BF16); `bf16`, or `int8` with one BF16 scale per token and KV head |
 | `--kv-placement` | auto | Selects `kv-hybrid` for pools that support it with a nonzero host budget, otherwise `gpu`. All three `kv-*` modes require host KV support and a nonzero budget. |
@@ -213,8 +214,11 @@ Without offloaded experts `aimd` keeps the largest graph batch size within the r
 | `--prefix-cache-policy` | baseline | Where linear-attention states are kept: `baseline` near each prompt end, `continuation` at each round's prompt and committed ends and at observed fork points |
 | `--enable-special-token-ckpt` | off | Keep a reuse point right after the tool-call opener token, so a client that rewrites a tool call only invalidates the call body |
 
-The automatic common cache keeps only the expert slots needed for execution pinned.
-Idle blocks hold additional experts; growing request state can reclaim those blocks.
+With automatic expert caching, startup reserves enough GPU memory for one full
+context or a batch of short requests, whichever needs more. If the host cache
+cannot hold a complete paused request, more of its history must fit on the GPU.
+This can reduce speculative CUDA graph coverage, the prefill tile size or the
+number of expert layers staged together. Requests can reclaim idle expert blocks.
 `--max-running-requests` controls the admission ceiling independently, so a larger pool
 does not automatically enlarge captured graphs or execution buffers. See
 [memory accounting](monitoring.md#shared-gpu-memory-accounting) for physical occupancy and
@@ -451,9 +455,12 @@ DSH ignores late results.
 br checkpoint --model <hf_dir> --out <brw_dir> [--dense-quant fp8] [--nowag-expert-path <dir>]
 ```
 
-Converts a Hugging Face safetensors checkpoint to BRW, a self-contained format that loads
-faster. Serve it with `br serve --model <brw_dir> --safety-config /path/to/plan.json`
-or use `--safety-config off` to disable monitoring. Other flags include `--dtype`, `--moe-backend`
+Converts a Hugging Face safetensors checkpoint to BRW, a self-contained format that loads faster.
+BRW does not inherit the original checkpoint's bundled Safety plan. To serve the output directory
+with a matching plan, run `br serve --model ./brw --safety-config ./plan.json` with your paths.
+Use `--safety-config off` only to disable monitoring and review.
+
+Other flags include `--dtype`, `--moe-backend`
 (`offload`, the default, packs experts for the expert cache), `--shard-gib` (default 8) and
 `--gpu`. With `--nowag-expert-path`, the BRW stores the NoWAG experts and serves without
 that directory.

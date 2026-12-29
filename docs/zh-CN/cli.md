@@ -57,17 +57,18 @@ br daemon stop
 br serve --model <path-or-hf-id> [options]
 ```
 
-如果检查点与[内置 Safety 方案](safety.md#开始使用)匹配，服务器会自动使用该方案。
-对于其他检查点，请提供方案或显式指定 `--safety-config off`。
 服务器会根据检查点和 GPU 确定精度、注意力后端、MoE 后端、专家缓存大小、KV 容量、CUDA 图的批大小、组批策略，以及工具调用和推理内容的解析器。
 `execution` 字段列出请求的配置、实际生效的配置，以及发生回退的原因。调用 `GET /v1/stats` 即可查看。各字段说明见[运行时统计](monitoring.md)。
 请求参数的限制见 [API 行为](#api-行为)。
 
+Flash-Next 2-bit 使用默认精度时会自动启用[内置 Safety 方案](safety.md#开始使用)。
+Flash-Next NVFP4 和 BRW 没有内置方案。请将 `./plan.json` 换成与检查点和精度匹配的方案路径。
+只有在确认要关闭 Safety 监控和审核时，才使用 `--safety-config off`。
+
 ```bash
 br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit
-br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --safety-config /path/to/plan.json
-br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --dense-quant bf16 --embedding-placement gpu --safety-config off
 br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit --speculative-method none
+br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --safety-config ./plan.json
 ```
 
 ### 模型
@@ -84,7 +85,7 @@ br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit --speculative-method 
 | `--embedding-placement` | 支持时为 host，否则为 gpu | `host` 将输入嵌入表按原始行格式（BF16 或 GGUF 的打包格式）存放在主机锁页内存中，仍由 GPU 查表。此模式要求使用常规 BF16 或 GGUF 的 token 嵌入，且输出头不与其共享权重。不满足条件时默认使用 gpu。 |
 | `--host-table-backend` | pinned | 控制 Qwen4 和 Flash-Next 各层嵌入表的存储方式。`pinned` 将各行保留在主机内存中。`disk` 从检查点读取每批所需的行。 |
 | `--text-model-only` | off | 只加载语言模型权重，拒绝图像请求。启用后，视觉编码器不占用显存。 |
-| `--mmproj FILE` | 自动查找兼容的配套文件 | 为语言模型检查点指定本地 GGUF 视觉编码器。Hugging Face 模型会加载自带的视觉权重。详见[静态图像](models.md#静态图像)。 |
+| `--mmproj FILE` | 自动查找兼容的配套文件 | 指定本地 GGUF 视觉编码器。Hugging Face 模型使用自带的视觉权重。显存紧张时服务可能只接收文本。发送[图像](models.md#静态图像)前，请确认 `GET /v1/models` 返回的 `input_modalities` 包含 `image`。 |
 | `--nowag-expert-path` | 从 `--model` 获取 | 与基础检查点分开导出的 NoWAG 专家目录。完整的 NoWAG 检查点已包含专家，无需此参数。 |
 | `--expert-load` | auto | 将专家权重读入主机内存的方式。`parallel` 并行读取，速度快。`serial` 串行读取，峰值内存占用低。`auto` 在可用内存充足时选择并行读取。 |
 | `--dummy-weight` | off | 使用随机权重，便于在没有检查点时测试 |
@@ -101,7 +102,7 @@ br serve --model Samfisheryu/Qwen3.8-flash-next-nowag-2bit --speculative-method 
 | `--max-running-requests` | auto | 单独限制并发请求数和对应的执行缓冲区规模。自动计算的上限由显存决定，最多 64，多出的空间用作前缀缓存。启动时，如果显存在 CUDA 图和预填之外放不下这么多请求，服务器会调低上限，手动设置的值也一样，日志会给出实际数值。服务运行期间上限固定。 |
 | `--max-output-tokens` | 32768 | 请求未指定输出上限时，最多可输出的 token 数 |
 | `--max-seq-len-override` | 从检查点读取 | 最大序列长度，设置后保持不变。如果配置的 GPU 和主机缓存容不下一个完整请求，启动会失败并提示可支持的长度。不设置此选项时，如果模型在 `--dense-split auto` 下仍放不下自身的最大长度，则使用能放下的最长上下文。 |
-| `--max-prefill-length`、`--max-extend-length` | 8192 | 每个预填分块中提示词的 token 数上限。启动时可能根据可用空间选用更小的分块。 |
+| `--max-prefill-length`、`--max-extend-length` | 8192 | 一次处理的提示词 token 数上限。启动时可能缩小分块。启用循环状态缓存时，分块需容纳 64 个 token，若最长提示词更短，则按其长度计算（上下文长度减 1，为回复留一个 token）。分块至少要能容纳一页 KV。若启动提示最小值，请将上限调到该值或更高。 |
 | `--num-tokenizer`、`--tokenizer-count` | 0 | 分词进程数。设为 0 时与反分词器共用进程。 |
 | `--cuda-graph-max-bs`、`--graph` | 最大并发请求数 | 捕获解码 CUDA 图的最大批大小。推测解码的图还受 `--speculative-max-requests` 和可用显存限制。设为 0 可禁用 CUDA 图。 |
 | `--decode-log-interval` | 40 | 每解码 N 步打印一行调度器状态 |
@@ -160,8 +161,8 @@ MTP 和 DFlash2 均已正式支持，无需开启实验功能。由目标模型�
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--memory-ratio` | 0.9 | 以加载模型前的可用显存为基数，指定常驻权重和缓存可用的比例。CUDA 图、工作区和预填执行所需的空间另行预留。 |
-| `--runtime-cache-gib` | auto | 自动管理卸载专家的缓存时，限制每个工作进程的 GPU 共享缓存总量，包括专家、KV、页表、token 表、循环状态及记录，以及草稿模型的历史。省略时，预留执行空间后剩余的可用显存都用于缓存。若已显式指定专家缓存大小，此参数只限制专家缓存以外的请求状态空间。 |
+| `--memory-ratio` | 0.9 | 以加载模型前的可用显存为基数，指定常驻权重和缓存可用的比例。CUDA 图、工作区和预填也需要显存，因此总占用可能超过这个比例。 |
+| `--runtime-cache-gib` | auto | 自动管理卸载专家的缓存时，限制每个工作进程的 GPU 共享缓存总量，包括专家、KV、页表、token 表、循环状态及记录，以及草稿模型的历史。默认在显存预算内预留执行空间，再将余量用于缓存。若已显式指定专家缓存大小，此参数只限制专家缓存以外的请求状态空间。 |
 | `--page-size` | 1 | KV 页大小。Flash-Next 的注意力模块会将其设为 64。 |
 | `--kv-dtype` | auto | KV 编码。模型的 KV 池支持存储 INT8 时（Qwen4-35B-A3B、Qwen3.8-Flash-Next 和 Muse Glimmer 1.5），`auto` 选择 `int8`，否则使用原生格式（GLM-5.3 使用 BF16）。也可指定 `bf16` 或 `int8`，后者为每个 token 的每个 KV 头使用一个 BF16 缩放因子。 |
 | `--kv-placement` | auto | 缓存池支持且主机预算大于零时自动选择 `kv-hybrid`，其余情况选择 `gpu`。显式指定三种 `kv-*` 策略均要求主机 KV 可用。 |
@@ -172,8 +173,10 @@ MTP 和 DFlash2 均已正式支持，无需开启实验功能。由目标模型�
 | `--prefix-cache-policy` | baseline | 线性注意力状态的保存位置。`baseline` 在每个提示词末尾附近保存。`continuation` 在每轮提示词末尾、已提交内容的末尾和已观察到的分叉点保存。 |
 | `--enable-special-token-ckpt` | off | 在工具调用起始 token 之后保留一个可复用的状态点。客户端改写工具调用时，只有调用正文的缓存会失效。 |
 
-自动管理的共享缓存只固定执行所必需的专家槽位。
-空闲块可存放更多专家。请求状态占用的空间增大时，可以收回这些块。
+自动管理专家缓存时，引擎会分别计算一条完整上下文和一批短请求所需的显存，按较大值预留。
+如果主机缓存放不下一条暂停请求的完整状态，显卡就要保留更多历史数据。
+此时，投机解码的 CUDA 图可能只覆盖较小批次，预填块和同时加载的专家层数也可能缩小。
+空闲块可存放更多专家，收到请求后可以收回。
 `--max-running-requests` 单独控制请求准入上限，因此扩大缓存池不会自动增大捕获的 CUDA 图或执行缓冲区。
 物理内存占用和专家驻留情况见[显存用量统计](monitoring.md#共享-gpu-显存统计)。
 
@@ -349,7 +352,9 @@ br checkpoint --model <hf_dir> --out <brw_dir> [--dense-quant fp8] [--nowag-expe
 ```
 
 将 Hugging Face safetensors 检查点转换为 BRW 格式。BRW 包含加载所需的全部内容，加载速度更快。
-启动时用 `br serve --model <brw_dir> --safety-config /path/to/plan.json` 指定匹配的 Safety 方案。也可以用 `--safety-config off` 显式关闭监控。
+BRW 不会沿用原检查点的内置 Safety 方案。启动时用 `br serve --model ./brw --safety-config ./plan.json`，将两个路径换成转换后的目录和匹配的方案路径。
+只有在确认要关闭监控和审核时，才改用 `--safety-config off`。
+
 其他参数包括 `--dtype`、`--moe-backend`（默认值 `offload` 会按专家缓存所需的格式打包专家）、`--shard-gib`（默认值为 8）和 `--gpu`。
 指定 `--nowag-expert-path` 后，BRW 会保存 NoWAG 专家，启动服务时不再依赖原目录。
 

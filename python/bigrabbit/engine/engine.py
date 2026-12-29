@@ -397,10 +397,18 @@ class Engine:
         if bind_cache is not None:
             bind_cache(self)
         # Only the startup plan may shrink a runtime it sized itself; rebuilds keep theirs.
-        self._fit_prefill(config, shrink=self._runtime_auto)
+        self._fit_prefill(config, shrink=self._runtime_auto and not _elastic_experts(config))
         if _elastic_experts(config):
             self._fill_shared_cache(config)
         if self.moe_offload_cache is not None:
+            cache = self.moe_offload_cache
+            if config.batching_policy == "wave":
+                logger.info_rank0(
+                    "Resident wave expert cache: "
+                    f"requested_group_size={config.prefill_layer_group_size}, "
+                    f"effective_group_size={cache.effective_prefill_group_size}, "
+                    f"shared_expert_slots={cache.cache_size}"
+                )
             self._prefill_expert_slots(config)
         self.expert_geometry = self._gather_expert_geometry()
 
@@ -412,10 +420,11 @@ class Engine:
             if self._draft_graph_limit is not None:
                 graph_bs_limit = min(graph_bs_limit, self._draft_graph_limit)
         scratch = None
+        shared = _elastic_experts(config)
 
         def reserve_speculative(rows: int) -> int:
             nonlocal scratch
-            automatic = self.dflash is not None and self.execution_requested["speculative_method"] is None
+            automatic = shared or (self.dflash is not None and self.execution_requested["speculative_method"] is None)
             if not automatic:
                 rows = max(1, rows)
             # Only single-token pages use slots beyond the pinned dummy page.
@@ -428,6 +437,9 @@ class Engine:
                 scratch = pages
             return rows
 
+        # Request state and the minimum experts are already backed. Sampling
+        # must still fit outside the blocks that prefill lends back to experts.
+        held = self._shared_reserve(config) + transfer_device_bytes(config) if shared else 0
         drafters = self.drafters
         self.graph_runner = GraphRunner(
             stream=self.stream,
@@ -444,7 +456,7 @@ class Engine:
             moe_offload_cache=self.moe_offload_cache,
             speculative_config=config if config.speculative_graphs and graph_bs_limit else None,
             graph_bs_limit=graph_bs_limit,
-            measure_free=lambda: self._sync_get_memory()[0],
+            measure_free=lambda: max(0, self._sync_get_memory()[0] - held),
             speculative_max_bs=self._speculative_max_bs,
             reserve_speculative=reserve_speculative,
             states=self.elastic_ffn,
@@ -573,30 +585,41 @@ class Engine:
         object.__setattr__(config, "moe_cache_size", size)
         self._alloc_expert_workspace(config)
 
+    def _shared_reserve(self, config) -> int:
+        """Sampling runs outside the common pool, even when prefill borrows expert blocks."""
+        return self._peak_sampling_bytes(config.max_running_req) + _EXPERT_RESERVE_BYTES
+
     def _fill_shared_cache(self, config) -> None:
         """Fill the common cache only after graph and prefill execution memory is known.
         Prefill activations borrow expert slots owned past the execution minimum, so only the
         rest of the tile's peak (including SD verify logits) stays outside it."""
+        from .cache_budget import max_pages
+
         blocks, cache, g = self.runtime, self.moe_offload_cache, self.runtime.granularity
-        arena = _arena_need(self._prefill_activation_bytes)
-        # Without an arena the cache takes what is free beside the tile's peak, within
-        # memory_ratio's share; an arena adds only the activation part of that peak.
-        room = min(self._sync_get_memory()[0] - self._prefill_peak_bytes - _EXPERT_RESERVE_BYTES,
-                   self._fill_limit - blocks.total_bytes)
-        grown = min(room + arena, blocks.capacity_bytes - blocks.total_bytes)
-        agreed = torch.tensor([max(0, room // g), max(0, grown // g)], dtype=torch.int64)
-        torch.distributed.all_reduce(agreed, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
-        plain, count = agreed.tolist()
-        if count - plain < arena // g:  # a cache its size or memory_ratio caps keeps the reserve
-            arena, count = 0, plain
-        blocks.grow(count)
+        arena = div_ceil(_arena_need(self._prefill_activation_bytes), g)
+        # Reserve whole segments even when the activation area is lent to
+        # experts. Only those segments may extend into memory_ratio headroom.
+        free = self._sync_get_memory()[0] - self._shared_reserve(config)
+        room = self._tp_min(min(free - arena * g, self._fill_limit - blocks.total_bytes))
+        blocks.grow(max(0, room // g))
+        expert_room = blocks.total_bytes - self._request_floor
+        # A partly staged layer cannot enlarge a wave group. Leave those
+        # blocks available for loans and the edges of the activation arena.
+        layers = max_pages(lambda n: self._expert_cache_bytes(n * cache.num_experts), expert_room)
+        slots = cache.startup_slots(cache.num_experts, cache.prefill_group_size,
+                                    min(cache.cache_size, self._tp_min(layers) * cache.num_experts))
+        if slots > cache.owned_slots:
+            cache.own(slots - cache.owned_slots)
         handles, lent, reserved = [], "", 0
-        if arena:  # owned past the minimum before the request state is sized
-            fits = torch.tensor([int(cache.prefill_target(arena) is not None)], dtype=torch.int64)
-            torch.distributed.all_reduce(fits, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
-            handles = cache.reserve_prefill(arena) if fits.item() else []
-            if not handles:  # no slot addresses or blocks for it: the tile's peak stays outside
-                blocks.release_free(count - plain)
+        if room >= 0 and arena * g <= blocks.capacity_bytes - blocks.total_bytes:
+            blocks.grow(arena)
+            # Rounding each expert bank outwards must not eat into the request floor.
+            target = cache.prefill_target(arena * g)
+            fits = target is not None and self._expert_cache_bytes(target) <= expert_room + arena * g
+            if self._tp_min(int(fits)):
+                handles = cache.reserve_prefill(arena * g)
+            if not handles:
+                blocks.release_free(arena)
         limits = self._capacity(config, cache_size=cache.cache_size).limits(
             self._tp_min(self._request_budget(blocks.total_bytes)), self._shared_cache_room - blocks.total_bytes,
             prior=self.runtime_limits, addresses=blocks.capacity_bytes)
@@ -623,15 +646,27 @@ class Engine:
         count = torch.tensor([cache.available_loan_slots()], dtype=torch.int64)
         torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
         cache.lend(int(count.item()))
+        ceiling = limits["requested_running_requests"] or limits["default_running_requests"]
+        if config.max_running_req < ceiling:
+            logger.warning_rank0(
+                f"Concurrency limit reduced from {ceiling} to {config.max_running_req} to fit GPU memory")
         logger.info_rank0(
             f"Unified cache: {mem_GB(blocks.total_bytes)}, {config.max_running_req} request rows; "
             f"{cache.owned_slots - reserved} execution-minimum and {cache.lent_slots} reclaimable "
             "expert slots"
             f"{lent}")
 
+    def _minimum_prefill_tile(self, config) -> int:
+        # A non-final chunk must reach the next state capture boundary.
+        if self.linear_state_pool is not None and config.cache_type != "naive":
+            chunk = min(self.max_seq_len - 1, self.linear_state_pool.capture_chunk)
+            return max(config.page_size, chunk)
+        return config.page_size
+
     def _fit_arena(self, config) -> None:
         """Measure whole segments on the serving allocator before lending spare blocks."""
         tile, page = max(config.max_extend_tokens, self.image_prefill_limit), config.page_size
+        minimum = self._minimum_prefill_tile(config)
         while True:
             with self.prefill_scope(None):
                 segments = self._probe_prefill(tile)
@@ -641,9 +676,9 @@ class Engine:
             self.return_prefill()
             if segments is not None:
                 break
-            if tile <= page:
-                raise ValueError("the shared runtime pool cannot fit one prefill page")
-            tile = max(page, tile // 2 // page * page)
+            if tile <= minimum:
+                raise ValueError(f"the shared runtime pool cannot fit the minimum {minimum}-token prefill")
+            tile = max(minimum, tile // 2 // page * page)
         base, per_row = self._wave_peak
         self._segment_per_row = max(per_row, (segments - base) / tile)
         self.prefill_arena.peak = 0
@@ -831,7 +866,9 @@ class Engine:
     def _plan_shared_cache(self, config, capacity: int, minimum: int) -> None:
         """Protect the expert floor. Idle blocks are lent back after probing execution."""
         plan = self._capacity(config, cache_size=capacity)
-        room = self._tp_min(self._runtime_available(config, 0))
+        # Execution may borrow the ratio headroom, except for the driver reserve.
+        resident = self._tp_min(self._runtime_available(config, 0))
+        room = resident + self._arena_headroom(config) - _EXPERT_RESERVE_BYTES
         minimum = -self._tp_min(-minimum)
         requested = config.max_running_req
         if requested is None:
@@ -839,19 +876,17 @@ class Engine:
             default = plan.limits(budget, room - minimum - budget)["max_running_requests"]
         else:
             default = requested
-        headroom = self._arena_headroom(config)
-        room += headroom
         ceiling = None if config.runtime_cache_gib is AUTO_RUNTIME else int(config.runtime_cache_gib * (1 << 30))
-        budget, limits = plan.automatic(room, limit=default, reserved=minimum, ceiling=ceiling)
+        size = partial(plan.automatic, room, reserved=minimum, ceiling=ceiling, resident_limit=resident)
+        budget, limits = size(limit=default)
         if requested is None and config.wide_admission and (wide := _wide_rows(limits)) > default:
-            budget, limits = plan.automatic(room, limit=wide, reserved=minimum, ceiling=ceiling)
-        # The address range includes blocks borrowed from the activation arena.
-        self._fill_limit = min(budget + minimum, room - limits["execution_bytes"] - headroom)
+            budget, limits = size(limit=wide)
+        self._fill_limit = min(budget + minimum, resident)
         self._shared_cache_room = room
-        self._runtime_execution = room - budget - minimum
         rows = limits["max_running_requests"]
-        initial = max(plan.requests(rows), plan.capture_bytes(rows))
-        self._shared_cache_initial = minimum + min(budget, initial)
+        self._request_floor = plan.minimum(rows)
+        initial = max(self._request_floor, plan.capture_bytes(rows))
+        self._shared_cache_initial = min(self._fill_limit, minimum + initial)
         self._set_runtime_plan(config, budget + minimum, limits, default)
 
     def _init_runtime(self, config: EngineConfig, available: int) -> None:
@@ -1465,7 +1500,7 @@ class Engine:
                 min_pool_slots=_pool_floor(config),
             )
             self._resolve_host_budget(config)
-            self._expert_cache_bytes = _expert_cache_price(config, banks)
+            self._expert_cache_bytes = _expert_cache_price(config, banks, self.device)
             self._bind_experts(config, list(iter_offload_moe_layers(self.model)),
                                banks.quant_format, banks.format_state)
             self.expert_shared_bytes = sum(t.numel() * t.element_size()
@@ -1475,8 +1510,7 @@ class Engine:
             if banks.quant_format == "nvfp4_marlin":
                 capacity = min(capacity, MARLIN_MAX_CACHE_SIZE)
             if config.moe_cache_auto:
-                from bigrabbit.engine.cache_budget import expert_cache_bytes, max_pages, net_cache_budget_bytes
-                from bigrabbit.kvcache.runtime_pool import granularity
+                from bigrabbit.engine.cache_budget import max_pages, net_cache_budget_bytes
 
                 room = net_cache_budget_bytes(config.memory_ratio, self._baseline_free,
                                                self._weights_bytes, self.expert_shared_bytes)
@@ -1486,14 +1520,7 @@ class Engine:
                 if size < minimum:
                     raise ValueError(f"common cache holds {size} expert slots; "
                                      f"{minimum} are required for execution")
-                # Reserve addresses now; only execution-minimum slots are pinned permanently.
-                slots = max(minimum, OffloadMoeCache.startup_slots(
-                    config.model_config.num_experts,
-                    cache_options.get("prefill_group_size", 0), size))
-                block_bytes = granularity(self.device)
-                held = expert_cache_bytes(banks.sources, banks.pool_of_layer, _pool_floor(config),
-                                          block_bytes)(slots)
-                self._plan_shared_cache(config, size, held)
+                self._plan_shared_cache(config, size, self._expert_cache_bytes(minimum))
                 object.__setattr__(config, "moe_cache_size", size)
                 logger.info_rank0(f"Automatic expert cache reserves addresses for {size} slots")
             batching_policy = config.batching_policy
@@ -1540,7 +1567,7 @@ class Engine:
                 self._init_runtime(config, int(config.runtime_cache_gib * (1 << 30)))
                 cache.set_bank_sources(
                     banks.sources, layer_residency=banks.layer_residency,
-                    blocks=self.runtime, owned=slots)
+                    blocks=self.runtime, owned=minimum)
             else:
                 cache.set_bank_sources(banks.sources, layer_residency=banks.layer_residency)
             if banks.pool_of_layer is not None:
@@ -1550,13 +1577,6 @@ class Engine:
                 logger.info_rank0(f"Expert slot cache: {cache.num_pools} pool(s); {ranges}")
             cache.set_alphas(banks.gate_up_alpha, banks.down_alpha)
             cache.set_shared(banks.shared)
-            if config.batching_policy == "wave":
-                logger.info_rank0(
-                    "Resident wave expert cache: "
-                    f"requested_group_size={config.prefill_layer_group_size}, "
-                    f"effective_group_size={cache.effective_prefill_group_size}, "
-                    f"shared_expert_slots={cache.cache_size}"
-                )
         else:
             cache = cache_factory(config, self.device)
             self._bind_experts(config, list(iter_offload_moe_layers(self.model)),
@@ -2355,6 +2375,36 @@ class Engine:
             self._runtime_execution -= count * blocks.granularity
         self._resize_runtime(config, count, "beside the graphs and prefill")
 
+    def _make_prefill_room(self, config, missing: int, high: int, per_request: float) -> bool:
+        """The minimum tile missed the estimate. Give back optional graphs
+        first, then reprice the concurrency limit with the now fixed padding row."""
+        if self.graph_runner.speculative is not None:
+            self._destroy_graphs()
+            self._speculative_max_bs = None
+            self._capture_graphs(config, self._baseline_free, graph_bs_limit=0)
+            logger.warning_rank0("Running speculative decoding without graphs to fit prefill")
+            return True
+
+        blocks, plan, count = self.runtime, self._capacity(config), config.max_running_req
+        backed = self._tp_min(self._request_budget(blocks.total_bytes))
+        pinned = backed - self._tp_min(len(blocks.free)) * blocks.granularity
+
+        def execution(rows):
+            return self._peak_sampling_bytes(rows) + int(min(rows, high) * per_request)
+
+        def cost(rows):
+            return max(pinned, plan.minimum(rows)) + execution(rows)
+
+        budget = backed + execution(count) - missing
+        rows = bisect_right(range(1, count), budget, key=cost)
+        if not rows:
+            return False
+        self._request_floor = plan.minimum(rows)
+        blocks.release_free((backed - max(pinned, self._request_floor)) // blocks.granularity)
+        self.runtime_limits["max_running_requests"] = rows
+        object.__setattr__(config, "max_running_req", rows)
+        return True
+
     def _fit_prefill_tile(self, config, shrink: bool = False, reserve: int = 0) -> None:
         """Shared runtime or wave: the largest prefill tile, up to
         --max-extend-tokens, whose activation peak fits the memory left beside the runtime,
@@ -2384,9 +2434,10 @@ class Engine:
         self._asked_extend = getattr(self, "_asked_extend", config.max_extend_tokens)
         ps = config.page_size
         text_limit = min(self._asked_extend, self.max_seq_len)
-        if text_limit < ps:  # ordinary chunks must fit at least one page
-            raise ValueError(f"a {text_limit}-token prefill cap (--max-extend-tokens or the context) "
-                             f"is below one {ps}-token page")
+        minimum = self._minimum_prefill_tile(config)
+        if text_limit < minimum:
+            raise ValueError(f"the prefill cap is {text_limit} tokens. Set --max-prefill-length to at least "
+                             f"{minimum} tokens for this configuration and check the context length")
         high = min(max(text_limit, config.image_prefill_bound), self.max_seq_len)
         small = max(1, min(256, high // 4))  # probes stay within the cap and the context
         retained = self._prefill_retained_bytes(config)
@@ -2403,9 +2454,14 @@ class Engine:
                     break
             if small == 1:
                 if peak_a is None:
+                    if _elastic_experts(config):
+                        free = self._baseline_free - self._synced_used_bytes()
+                        missing = self._shared_reserve(config) + self._prefill_history_bytes - free
+                        if self._make_prefill_room(config, max(1, missing), high, 0):
+                            return self._fit_prefill_tile(config)
                     raise ValueError("a one-token prefill probe does not fit execution memory")
                 # Only one row was measurable. Confirm the minimum tile below.
-                high, large, peak_b = ps, 1, peak_a
+                high, large, peak_b = minimum, 1, peak_a
                 break
             small = max(small // 2, 1)
         # No more requests than run at once: a batch the server really runs, before the fit.
@@ -2419,8 +2475,13 @@ class Engine:
         per_token = max(max(peak_b - peak_a, 0) / measured_rows, workspace_slope) + retained
         base = peak_a - (per_token - retained) * small
 
+        # Only a startup constraint. The online wave accounts for the filled
+        # pool itself and can reuse verification space outside a verify step.
+        held = verify + _EXPERT_RESERVE_BYTES if _elastic_experts(config) else 0
+        concurrent = 0 if held else verify
+
         def available():
-            free = budget - self._synced_used_bytes()
+            free = budget - held - self._synced_used_bytes()
             return _wave_room(free) if wave else free
 
         def padded(size):  # available() holds the margin of a wave, the probe below that of elastic weights
@@ -2438,7 +2499,7 @@ class Engine:
         unit = 1 if config.image_prefill_bound else ps
         tile = bisect_right(range(unit, high + 1, unit), room, key=estimate)
         fitted = tile > 0
-        tile = max(tile * unit, ps)
+        tile = max(tile * unit, minimum)
 
         while True:
             peak = self._probe_prefill(tile, beside=sampling + reserve if self.elastic_ffn is not None else 0)
@@ -2448,7 +2509,7 @@ class Engine:
                 required = peak + tile * retained
                 if wave:  # Admission uses the fitted line even below the smallest probe.
                     required = max(required, base + tile * per_token)
-                peak_bytes = max(padded(required), verify)
+                peak_bytes = max(padded(required), concurrent)
                 if peak_bytes <= remaining:
                     break
                 # A successful probe can exceed the estimate by a few blocks.
@@ -2458,10 +2519,15 @@ class Engine:
                     if 0 < need <= self._releasable_blocks():
                         self._resize_runtime(config, -need, "goes to the prefill tile")
                         break
-            if tile > ps and verify <= remaining:
+            if tile > minimum and concurrent <= remaining:
                 # A runtime that was counted to leave room for the tile lacks little at most.
-                tile = max(ps, (tile * 7 // 8 if self._runtime_grows else tile // 2) // unit * unit)
+                tile = max(minimum, (tile * 7 // 8 if self._runtime_grows else tile // 2) // unit * unit)
                 continue
+            if _elastic_experts(config):
+                g = self.runtime.granularity
+                need = prefill_release_blocks(estimate(minimum), required, remaining, g, wave=wave)
+                if self._make_prefill_room(config, need * g, high, per_request):
+                    return self._fit_prefill_tile(config)
             if shrink:
                 # The automatic runtime is sized before the graphs; speculative graphs can take
                 # the room left for prefill (NoWAG + MTP on 24 GB: ~2.3 GiB of verify, draft and
@@ -2480,7 +2546,9 @@ class Engine:
                 "memory left after runtime, weights, experts, graphs and SD workspace; "
                 "lower --runtime-cache-gib (or the KV cache) or the expert cache")
         self.image_prefill_limit = tile if config.image_prefill_bound else 0
-        object.__setattr__(config, "max_extend_tokens", min(text_limit, tile) // ps * ps)
+        # In a short context a single final chunk may end within a page.
+        text_tile = max(minimum, min(text_limit, tile) // ps * ps)
+        object.__setattr__(config, "max_extend_tokens", text_tile)
         # Keep out-of-wave sampling headroom outside the prefill activation budget.
         reserve_peak = (verify + required if _elastic_experts(config) or self._runtime_grows
                         else max(verify, padded(required)))
@@ -2513,14 +2581,12 @@ class Engine:
 
         # Scratch is linear in the tokens: a small image prices the largest before that must fit.
         size = max(1, tokens // 16)
+        budget = self._baseline_free - self._shared_reserve(config) if elastic else self._execution_budget
         while tokens > 0:
             item, side = images.blank_image(size)
             scratch = self._probe_image(item)
             price = scratch or price
-            spare = self._tp_min(self._request_budget(blocks.total_bytes)) - self.runtime_limits["context_floor_bytes"]
-            room = self._execution_budget - self._synced_used_bytes()
-            if elastic:  # Expert slots take the rest later, but not what the context still lacks.
-                room += min(spare, 0) - _EXPERT_RESERVE_BYTES
+            room = budget - self._synced_used_bytes()
             if shrink and need() > room:
                 give = min(div_ceil(need() - room, g), self._releasable_blocks())
                 if give > 0:
@@ -2778,12 +2844,14 @@ def _pool_floor(config) -> int:
         and config.batching_policy != "wave" else 1)
 
 
-def _expert_cache_price(config, banks):
+def _expert_cache_price(config, banks, device):
     """``slots -> bytes`` of the expert cache these banks fill, split into their pools."""
     from bigrabbit.engine.cache_budget import expert_cache_bytes
+    from bigrabbit.kvcache.runtime_pool import granularity
 
+    block = granularity(device) if _elastic_experts(config) else 1
     return expert_cache_bytes(banks.sources, getattr(banks, "pool_of_layer", None),
-                              _pool_floor(config))
+                              _pool_floor(config), block)
 
 
 def _forward_token_bound(config) -> int:

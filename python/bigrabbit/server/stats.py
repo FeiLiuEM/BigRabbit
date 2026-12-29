@@ -153,12 +153,21 @@ class StatsTracker:
         return self._rate(self._prefill, now)
 
 
+def _runtime_limits(state: Any) -> dict:
+    stats = getattr(state, "stats", None)
+    return ((stats.prefix_cache if stats is not None else None) or {}).get("runtime") or {}
+
+
+def input_modalities(state: Any) -> list[str]:
+    if getattr(state.config, "supports_images", False) and _runtime_limits(state).get("image_token_limit") != 0:
+        return ["text", "image"]
+    return ["text"]
+
+
 def enforced_context(state: Any) -> int:
     """The longest request the engine accepts: the configured maximum, or less when the shared
     runtime cannot hold it (the engine then logs "The GPU holds a N-token context")."""
-    stats = getattr(state, "stats", None)
-    runtime = ((stats.prefix_cache if stats is not None else None) or {}).get("runtime") or {}
-    return runtime.get("context_tokens") or state.config.max_seq_len
+    return _runtime_limits(state).get("context_tokens") or state.config.max_seq_len
 
 
 def derive_model_card(state: Any) -> dict:
@@ -174,7 +183,7 @@ def derive_model_card(state: Any) -> dict:
     return {
         "id": config.served_model_name,
         "ctx": enforced_context(state),
-        "input_modalities": ["text", "image"] if getattr(state.config, "supports_images", False) else ["text"],
+        "input_modalities": input_modalities(state),
         "attn": attn,
         "moe": bool(getattr(mc, "is_moe", False)),
     }
