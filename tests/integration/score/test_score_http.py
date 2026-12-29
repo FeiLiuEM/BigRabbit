@@ -6,6 +6,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 import pytest
 
@@ -109,26 +110,42 @@ def test_invalid_input(prompt, ids):
 
 def test_repeat_and_concurrent_generation():
     ids = [42, 11, 42, 5]
+    prompt = dict(prompt=TOOL_PROMPT, cache_group=uuid4().hex)
 
     def score():
-        result = request_json("score", prompt=TOOL_PROMPT, token_ids=ids)
+        result = request_json("score", token_ids=ids, **prompt)
         check_scores(result, [ids])
         return result
 
     def generate():
-        result = request_json(
-            "completions", model=model, prompt=TOOL_PROMPT, max_tokens=8
-        )
+        result = request_json("completions", model=model, max_tokens=8, **prompt)
         assert isinstance(result["choices"][0]["text"], str)
 
-    original = score()
-    model = original["model"]
+    cursor = request_json("requests?since=0&limit=512")["next_cursor"]
+    cold = score()
+    assert score() == cold
+    model = cold["model"]
     generate()
-    assert score() == original
+    warm = score()
+    assert score() == warm
     with ThreadPoolExecutor(max_workers=4) as pool:
         generation = pool.submit(generate)
         requests = [pool.submit(score) for _ in range(3)]
         for future in requests:
-            assert future.result() == original
+            assert future.result() == warm
         generation.result()
     generate()
+
+    entries = request_json(f"requests?since={cursor}&limit=100")["entries"]
+    scores = [e for e in entries if e["path"] == "/v1/score"]
+    initial, concurrent, repeated = (
+        e["cached_prompt_tokens"] for e in entries if e["path"] == "/v1/completions"
+    )
+    # Repeated generation establishes the reusable prefix, including zero with caching off.
+    assert initial == 0
+    assert concurrent == repeated
+    assert [e["cached_prompt_tokens"] for e in scores] == [0, 0] + [repeated] * 5
+    for entry in scores:
+        assert entry["completion_tokens"] == 0
+        suffix = entry["prompt_tokens"] - entry["cached_prompt_tokens"]
+        assert entry["prefill_tokens"] == entry["engine"]["computed_tokens"] == suffix
