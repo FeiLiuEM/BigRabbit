@@ -70,7 +70,8 @@ original notices in their headers.
 - llama.cpp / ggml (MIT, Copyright (c) 2023-2026 The ggml authors): the Q4_0
   and MXFP4 CPU kernels in kernel/csrc/cpu_moe/cpu_moe_ext.cpp, with its license
   in third_party/licenses/llama.cpp-LICENSE.txt.
-- DMI (Apache-2.0, ProjectDMX) supplies the native transport in
+- DMI (Apache-2.0, ProjectDMX) supplies the unmodified Python HookPoint and
+  its dependencies in third_party/dmi/ and the native transport in
   third_party/dmi/ring/. BigRabbit uses the in-process part of the upstream
   bindings.cpp and exposes the head layout constants. The extra hook
   describes packed QSA observations. See VERSION, LICENSE and bigrabbit.patch.

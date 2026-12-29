@@ -11,7 +11,7 @@ curl http://127.0.0.1:1919/v1/stats
 ```
 
 Counters belong to one server process and reset on restart. Health, statistics,
-cache queries and `/v1/messages/count_tokens` do not count as generation requests.
+cache queries and `/v1/messages/count_tokens` are excluded from [request counts](#requests-and-outcomes).
 
 On a fatal worker error, `GET /health` reports `status: "error"` with the cause
 as soon as the worker reports it. Pending generation requests receive HTTP 503.
@@ -87,7 +87,7 @@ fields are `null` and counters are 0.
 | `requests.active` | int | Submitted engine requests awaiting a terminal reply (`running + queued`). | Always |
 | `requests.running` | int | Runnable or executing engine requests. | Always |
 | `requests.queued` | int | Requests tokenizing, waiting or paused. | Always |
-| `requests.completed` | int | Terminal HTTP generation responses, all outcomes. | Always |
+| `requests.completed` | int | Completed HTTP requests for generation, scoring and plugins, all outcomes. | Always |
 | `requests.successful`, `.rejected`, `.failed`, `.cancelled` | int | HTTP outcomes; see [Requests and outcomes](#requests-and-outcomes). | Always |
 | `requests.p95_ms` | int, ms | Same value as `latency.e2e_ms.p95`. | Always |
 | `requests.ttft_mean_ms` | int, ms | `latency.ttft_ms.mean` rounded to an integer. | Always |
@@ -406,9 +406,9 @@ terminal is too small for all of it.
 waiting and paused requests. Every statistics snapshot satisfies
 `active = running + queued`. State follows the latest worker report.
 
-HTTP outcomes are counted once, when each generation response ends:
+The server counts each HTTP response once when it ends, including validation failures.
 
-- `successful`: the response completed without a generation error.
+- `successful`: the response completed without error.
 - `rejected`: HTTP 4xx, or a 503 before engine submission, such as loading.
 - `failed`: a generation/stream error, a server error or a failed worker. A turn Safety
   halts is `failed` whether it streamed (HTTP 200, then an error event) or not (HTTP 400);
@@ -417,11 +417,12 @@ HTTP outcomes are counted once, when each generation response ends:
 - `completed`: the sum of these four terminal outcomes; it is not a success count.
 
 This covers `/v1/chat/completions`, `/v1/completions`, `/v1/messages`,
-`/v1/responses` and `/generate`. The first four support streaming and non-streaming;
-`/generate` always streams. Validation failures are included.
-Non-streaming completions can contain several prompts: their tokens are summed
-into one HTTP record and outcome, while active/queued/running count engine
-requests. Streaming completions accept only one prompt.
+`/v1/responses`, `/generate` and [scoring and plugin routes](#scoring-and-plugins).
+The first four support streaming and non-streaming responses. `/generate`
+always streams. Scoring and plugins return non-streaming JSON.
+Non-streaming completions, scoring and plugins can take multiple prompts.
+Their tokens are summed into one HTTP record and outcome, while `active`, `queued`
+and `running` count engine requests. Streaming completions accept only one prompt.
 
 `GET /v1/requests?since=0&limit=100` returns `instance_id` (as in `/v1/stats`),
 `entries` and `next_cursor`. Poll with the returned cursor for subsequent records.
@@ -440,7 +441,7 @@ counters continue increasing. `br ctl --json requests` prints this document unch
 | `outcome`, `error` | See the outcome list above. `error` is the generation error, or for a 4xx/5xx response the message of its error body (at most 200 characters; for a request that fails validation, the validation detail); null without one. |
 | `duration_ms`, `ttft_ms` | Integer ms; see [Latency](#latency). `ttft_ms` is null without output. |
 | `decode_ms`, `decode_tps`, `prefill_tokens`, `prefill_ms`, `prefill_tps`, `prefill_compute_tps` | The stage spans of [Per-request processing speed](#per-request-processing-speed). |
-| `id` | The `id` of the response body: `chatcmpl-…` (Chat), `cmpl-…` (Completions), `msg_…` (Messages), `resp_…` (Responses); null for `/generate` and for requests rejected before an id was assigned. Unique within one `instance_id`. |
+| `id` | The `id` of the response body: `chatcmpl-…` (Chat), `cmpl-…` (Completions), `msg_…` (Messages), `resp_…` (Responses); null for `/generate`, scoring, plugins and requests rejected before an id was assigned. Unique within one `instance_id`. |
 | `engine_pending` | True only while an `engine` report can still arrive: a generation of the request reached the engine and its terminal reply has not come yet, as for a cancellation before its acknowledgement. False once every terminal reply came (with `engine` filled, or null after a tokenizer error or a dead backend) and for requests that never reached the engine (rejected, or cancelled before hand-off). A record with `engine_pending` false no longer changes. |
 | `client_id` | The client's own id for the request: a Chat Completions request's optional top-level string `bigrabbit_client_id`, null otherwise. `br launch dsh` sends one per agent step (see [Metrics in DSH](cli.md#dsh)). |
 | `prompt_tokens` | Full input admitted, cached input included. |
@@ -456,8 +457,7 @@ Timings from receipt: `engine.first_token_ms` (first retained token), `ttft_ms` 
 token at the frontend; Safety can hold this until the turn is released) and
 `duration_ms` (end to end). A client's own first-delta time comes after these.
 
-When each generation response ends, the server logs one line with the same content
-`br ctl requests` prints per record:
+When each tracked response ends, the server logs the same summary as `br ctl requests`.
 
 ```text
 request chatcmpl-12 successful status 200  input 76492  cached 76224 (99.65%)  computed 268  output engine 2089 released 2089  |  prefill 173 ms 1551 computed tok/s  decode 17562 ms 119 tok/s  |  first engine 950 ms  first frontend 18433 ms  total 18457 ms  |  aimd target 5  |  paused 0 restored 0 recompute 0  graph 2050 eager 0  drafts accepted 70/100
@@ -471,6 +471,25 @@ or being cancelled. Status is null if no response headers were sent. A cancelled
 record retains the token work observed before its HTTP response ended; only its `engine`
 report is added later. Work reported later still increases the global counters, so summing recent request
 records does not necessarily reproduce lifetime totals.
+
+## Scoring and plugins
+
+[`POST /v1/score`](logit-readouts.md#score-the-next-token) and registered [plugin routes](logit-readouts.md#write-a-plugin)
+(default `POST /v1/readouts/{name}`) process the prompt without generating tokens.
+
+- In `/v1/requests`, use `path` to find the record and `duration_ms` for elapsed time. For successful requests, `prompt_tokens` counts all input tokens, `cached_prompt_tokens` counts [reused prefix tokens](logit-readouts.md#reuse-a-cached-prefix) and `prefill_tokens` counts the rows computed. `completion_tokens` is 0.
+- The time to first token (`ttft_ms`), `engine.first_token_ms` and all per-request prefill and decode durations and rates are null. These requests contribute to `latency.e2e_ms` only, with no sample for `latency.ttft_ms`.
+
+To [compare scores](logit-readouts.md#verify-repeatability), check `prefix_cache.runtime.readout_tile_tokens` in `GET /v1/cache/status` after startup or a cache resize. It limits tokens per prefill chunk for scoring and plugins. The limit can be lower than `prefill_tile_tokens` for ordinary generation. Longer uncached suffixes span multiple chunks.
+
+```bash
+curl -sS http://127.0.0.1:1919/v1/cache/status |
+  python3 -c '
+import json, sys
+runtime = json.load(sys.stdin)["prefix_cache"]["runtime"]
+for key in ("readout_tile_tokens", "prefill_tile_tokens"):
+    print(key, runtime[key])'
+```
 
 ## Per-request processing speed
 
@@ -504,15 +523,16 @@ decimal place.
 
 ## Cache hits in response usage
 
-By default (`--enable-cache-report`), every generation response's final usage states the
-prefix-cache hit explicitly, 0 included, in streaming and non-streaming responses alike.
-`--no-enable-cache-report` turns this off:
+For the generation endpoints below, `--enable-cache-report` includes the prefix-cache
+hit count (even 0) whenever the response reports usage. This is the default.
 
 | Endpoint | On (default) | Off (`--no-enable-cache-report`) |
 |---|---|---|
 | `/v1/chat/completions`, `/v1/completions` | `usage.prompt_tokens` is the full input, cache hits included; `usage.prompt_tokens_details.cached_tokens` the hit | `prompt_tokens_details` absent |
 | `/v1/responses` | `usage.input_tokens` is the full input; `usage.input_tokens_details.cached_tokens` the hit | `input_tokens_details.cached_tokens` is 0 |
 | `/v1/messages` | `usage.input_tokens` is the uncached input; `usage.cache_read_input_tokens` the hit | `input_tokens` is the full input; `cache_read_input_tokens` absent |
+
+Successful [scoring and plugin](#scoring-and-plugins) responses report only `usage.prompt_tokens` and `usage.total_tokens` in their usage block. Both equal the full input count across all prompts, regardless of the cache reporting flag.
 
 In streaming responses the usage arrives once, at the end: Chat and Completions send it in
 a final chunk with empty `choices` only when the request sets

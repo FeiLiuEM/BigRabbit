@@ -103,7 +103,8 @@ class RequestResources:
         plan = self._compactions.get(req.uid)
         if plan is not None and plan.pending:
             plan.pending = False
-            self.cache.drop_cached()
+            if not req.sampling_params.prefill_only:
+                self.cache.drop_cached()
 
     def try_restore(self, req: Req, pending: PendingReq | None, growth: int | None) -> Transfer:
         ps = self.cache.page_size

@@ -292,6 +292,8 @@ class QSASparseAttnBackend(GroupedIndexBackend):
                 tile *= len(q) // tile
         reads = residency.draft_reads if md.shift else residency.decode_reads
         out = torch.empty_like(q)
+        # A readout must reduce each row in the same order regardless of host-cache capacity.
+        split_rows = len(q) if not decode and get_global_ctx().batch.prefill_only else None
         interleave = not decode and md.block_table.shape[0] > 1
         chunks = ((chunk, sparse) for start, stop, sparse in ranges
                   for chunk in _query_slices(start, stop, tile, interleave and sparse))
@@ -315,7 +317,7 @@ class QSASparseAttnBackend(GroupedIndexBackend):
             qsa_sparse_paged_attention(
                 q[chunk], k, v, indices[chunk], table, requests, out[chunk], ks, vs,
                 gathered=gathered, resident=residency.gpu_flags, gather_indices=sources, staged_pages=page_map,
-                resolved=resolved,
+                resolved=resolved, split_rows=split_rows,
                 group_mass=(group_mass[chunk] if group_mass is not None and row_slots is None else group_mass),
                 row_slots=row_slots[chunk].contiguous() if row_slots is not None else None)
         return out

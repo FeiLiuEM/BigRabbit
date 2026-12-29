@@ -381,8 +381,8 @@ class GroupedIndexBackend(BaseAttnBackend):
     ``attend``."""
 
     def attend_selected(self, q, indices, md, layer_id, batch, **options):
-        observer = get_global_ctx().observer
-        if (observer is None or layer_id not in observer.attention_layers
+        dmi = get_global_ctx().dmi
+        if (dmi is None or layer_id not in dmi.attention_layers
                 or batch.draft_experts is not None):
             return self.attend(q, indices, md, layer_id, **options)
         # Only the last prompt row predicts a generated token. Verify windows
@@ -397,7 +397,7 @@ class GroupedIndexBackend(BaseAttnBackend):
             slots[ends] = torch.arange(len(ends), device=q.device, dtype=slots.dtype)
         mass = torch.empty_like(starts, dtype=torch.float32, memory_format=torch.contiguous_format)
         out = self.attend(q, indices, md, layer_id, group_mass=mass, row_slots=slots, **options)
-        observer.attention(batch, layer_id, starts, mass, terminal)
+        dmi.attention(batch, layer_id, starts, mass, terminal)
         return out
 
     def prepare_metadata(self, batch: Batch, *, capture_table: torch.Tensor | None = None) -> None:

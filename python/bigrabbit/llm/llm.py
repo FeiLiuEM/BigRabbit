@@ -125,6 +125,8 @@ class LLM(Scheduler):
         prepared = deque()
         for uid, (prompt, params) in enumerate(zip(prompts, sampling_params)):
             try:
+                if params.prefill_only:
+                    raise ValueError("LLM.generate does not support prefill-only requests")
                 if not isinstance(params.max_tokens, Integral) or params.max_tokens < 1:
                     raise ValueError(f"max_tokens must be a positive integer, got {params.max_tokens}")
                 input_ids = self._tokenize_one(prompt)

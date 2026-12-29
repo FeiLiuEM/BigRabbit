@@ -78,6 +78,11 @@ time to first content and holds token frames in host memory. A review
 recommendation releases the turn to the client. A SafeServe halt discards
 the held frames. Other requests keep running.
 
+Safety and [logit readouts](logit-readouts.md) share a [DMI session](dmi.md) in the
+model worker. A score request still goes through input monitoring. It
+produces no generated action. Readouts use the GPU directly and need no
+additional process or ring.
+
 With monitoring enabled, the primary rank reserves a 128 MiB DMI payload
 ring on the GPU and 256 MiB of pinned staging memory on the host before
 BigRabbit sizes the KV cache. The task ring, probe weights, cached rows
@@ -361,7 +366,7 @@ the complete module.
   Tool results retain their own role even in templates with a user wrapper.
   Read the prompt with `ctx.signal(name, Span(0, ctx.prompt_len))`. An
   absent role in an otherwise valid conversation has no score.
-- Raw completions, `/generate` and offline `LLM.generate` have no structured
+- Raw completions, `/generate`, `/v1/score`, logit plugins and offline `LLM.generate` have no structured
   message boundaries. A policy requiring user or system roles ends such
   a request with `monitoring_failed` and an error report before any output.
   Quoting chat markers in raw text does not assign roles. Other policies

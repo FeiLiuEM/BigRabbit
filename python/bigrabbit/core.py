@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from bigrabbit.kvcache.linear_state_pool import LinearStatePool
     from bigrabbit.moe import BaseMoeBackend
     from bigrabbit.moe.offload_cache import OffloadMoeCache
-    from bigrabbit.engine.observations import Observations
+    from bigrabbit.dmi import DMI
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,11 @@ class SamplingParams:
     stop_strs: list[str] = field(default_factory=list)
     # Thinking tokens before the answer is forced; None: the server's share of max_tokens.
     thinking_budget: int | None = None
+    readout: tuple[str, dict] | None = None
+
+    @property
+    def prefill_only(self) -> bool:
+        return self.readout is not None
 
     @property
     def is_greedy(self) -> bool:
@@ -117,7 +122,8 @@ class Req:
 
     def complete_one(self) -> None:
         self.cached_len = self.device_len
-        self.device_len += 1
+        if not self.sampling_params.prefill_only:
+            self.device_len += 1
 
     def append_host(self, next_token: torch.Tensor) -> None:
         n = self.input_ids.numel()
@@ -248,6 +254,13 @@ class Batch:
         return self.decode_size < len(self.reqs)
 
     @property
+    def prefill_only(self) -> bool:
+        if not self.has_prefill:
+            return False
+        params = self.reqs[0].sampling_params
+        return params is not None and params.prefill_only
+
+    @property
     def is_mixed(self) -> bool:
         return self.has_decode and self.has_prefill
 
@@ -271,7 +284,7 @@ class Batch:
 @dataclass
 class Context:
     page_size: int
-    observer: Observations | None = None
+    dmi: DMI | None = None
     # NOTE: this table always treat page_size = 1
     page_table: torch.Tensor = field(init=False)
     attn_backend: BaseAttnBackend = field(init=False)

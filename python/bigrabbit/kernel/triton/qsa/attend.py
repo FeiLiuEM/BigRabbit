@@ -360,6 +360,7 @@ def qsa_sparse_paged_attention(
     row_slots: torch.Tensor | None = None,
     staged_pages: torch.Tensor | None = None,
     resolved: bool = False,
+    split_rows: int | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged K/V caches: the query dtype, or int8 with per
     (token, head) ``k_scale``/``v_scale`` ``[pages, page_size, heads]`` (``quant.kv``).
@@ -369,7 +370,8 @@ def qsa_sparse_paged_attention(
     physical page ids into packed host history. With resolved=True, gather_indices
     already names resident tokens and scratch cells. Optional FP32 ``group_mass`` receives the head
     mean for each four selection columns. ``row_slots`` maps query rows to output rows
-    (negative for skipped rows)."""
+    (negative for skipped rows). Set ``split_rows`` to the full query count to preserve
+    the reduction layout when the caller processes rows in slices."""
 
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
@@ -412,7 +414,7 @@ def qsa_sparse_paged_attention(
     # the 64-token 2-warp profiles ran 2.5-3.6x slower there). A verify window's rows split
     # by the same rule as decode rows.
     block_n, partial_warps = 16, 4
-    target_splits = qsa_target_splits(q.shape[0], k_cache.shape[2])
+    target_splits = qsa_target_splits(split_rows or q.shape[0], k_cache.shape[2])
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
     # Avoid empty splits when the selection width is smaller than the profile.
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)

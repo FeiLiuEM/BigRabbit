@@ -42,23 +42,25 @@ class Projection:
                 arena[:len(params)].copy_(torch.from_numpy(params))
                 self.groups[layer].append((arena, len(group)))
 
-    def capture(self, transport, batch, layer, hidden, last_indices):
-        x = hidden.reshape(-1, hidden.shape[-1])
+    def capture(self, ring, event, hidden):
+        batch, layer = event.batch, event.layer
+        last_indices = (batch.attn_metadata.get_last_indices(batch.size)
+                        if batch.has_prefill and not batch.is_speculative_verify else None)
         for source in ("linear", "hidden"):
             key = (source, layer)
             if key not in self.sources:
                 continue
             terminal = last_indices is not None and key not in self.cached
-            rows = x
+            rows = hidden
             if terminal:
                 if (self.sources[key] == {"generated"} and not batch.decode_size
                         and all(req.device_len <= req.prompt_len for req in batch.reqs)):
                     continue
-                rows = x.index_select(0, last_indices)
+                rows = hidden.index_select(0, last_indices)
             elif self.sources[key] == {"last_prompt"}:
                 continue
             if source == "linear":
                 for head in self.groups[layer]:
-                    transport.capture(batch, layer, rows, terminal, head=head)
+                    ring.capture(event, rows, terminal=terminal, head=head)
             else:
-                transport.capture(batch, layer, rows, terminal)
+                ring.capture(event, rows, terminal=terminal)

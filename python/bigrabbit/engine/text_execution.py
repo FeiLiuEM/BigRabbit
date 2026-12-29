@@ -25,6 +25,7 @@ from bigrabbit.engine.resident_execution import (
 from bigrabbit.engine.results import Results
 from bigrabbit.engine.status import TextStatus
 from bigrabbit.engine.table import TableManager
+from bigrabbit.dmi import DMI
 from bigrabbit.engine.observations import build as build_observer
 from bigrabbit.kvcache.prefix_store import host_budget_bytes
 from bigrabbit.utils import init_logger, load_tokenizer
@@ -59,21 +60,21 @@ class TextExecution:
             if parser is None:
                 parser = text_protocol(config.model_path).tool_parser_for(tokenizer.chat_template)
             observer.bind_tokenizer(tokenizer, parser)
+        dmi = DMI(config.tp_info, observer)
         try:
-            yield partial(cls, observer=observer, tokenizer=tokenizer)
+            yield partial(cls, dmi=dmi, tokenizer=tokenizer)
         except BaseException:
-            if observer is not None:
-                observer.close()
+            dmi.close()
             raise
 
-    def __init__(self, config, worker: Worker, *, observer, tokenizer):
+    def __init__(self, config, worker: Worker, *, dmi, tokenizer):
         self.config = config
         self.worker = worker
         self.device = worker.device
-        self.observer = observer
+        self.observer = dmi.consumer
         self.tokenizer = tokenizer
         with worker.execution_stream():
-            self.engine = Engine(config, worker.device, worker.execution, observer=self.observer,
+            self.engine = Engine(config, worker.device, worker.execution, observer=dmi,
                                  bind_cache=self._bind_cache)
         pool = self.engine.linear_state_pool
         self.table = TableManager(config.max_running_req, self.engine.page_table,
@@ -169,10 +170,12 @@ class TextExecution:
             self.wave.release_inputs()
 
     def shutdown(self) -> None:
-        if self.observer is not None:
-            self.observer.close()
-        self.tp_group.barrier().wait()
-        self.engine.shutdown()
+        try:
+            self.engine.ctx.dmi.close()
+        finally:
+            # A report writer may fail only on rank zero. Its peers still need the barrier.
+            self.tp_group.barrier().wait()
+            self.engine.shutdown()
 
     def _run(self, batch: Batch, run, *args, riders: Batch | None = None):
         try:

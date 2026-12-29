@@ -259,10 +259,10 @@ def snapshot():
 before = snapshot()
 assert before[1]
 # The native ring and CUDA consumer aren't available on CPU-only CI.
-sys.modules["bigrabbit.safety._dmi"] = SimpleNamespace(HOOK_DEFS=[], BatchQueue=Mock())
 from bigrabbit.safety import miso
-with patch.object(miso, "Transport"), patch.object(miso.ProbeWorker, "start"), patch.object(miso.ProbeWorker, "stop"):
-    executor = miso.Executor({}, [], SimpleNamespace(columns={}, sources=[]), None)
+ring = SimpleNamespace(sink=Mock())
+with patch.object(miso.ProbeWorker, "start"), patch.object(miso.ProbeWorker, "stop"):
+    executor = miso.Executor({}, [], SimpleNamespace(columns={}, sources=[]), ring)
     assert "bigrabbit.moe.cpu_executor" not in sys.modules
     assert snapshot() == before
     executor.close()

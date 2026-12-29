@@ -13,6 +13,10 @@ and remove credentials, DSH sign-in links, and private data. Report suspected
 
 ## Make a change
 
+For next-token scores, custom model readouts or Safety probes, start with the
+[integration guide for coding agents](docs/dmi-extensions.md). Its client
+and plugin templates work outside the engine.
+
 Fork the repository and work on a branch from `main`. Follow the
 [source build guide](docs/install.md#install-from-source). In that checkout,
 install the development dependencies and run the checks relevant to your change.

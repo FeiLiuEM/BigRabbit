@@ -2,7 +2,7 @@
 
 When the ``BIGRABBIT_API_LOG_DIR`` environment variable is set, every request that is
 dispatched to one of the API handlers (``/v1/chat/completions``,
-``/v1/completions``, ``/v1/messages``, ``/v1/responses``, ``/generate``) is
+``/v1/completions``, ``/v1/score``, ``/v1/messages``, ``/v1/responses``, ``/generate``) is
 appended as one JSON record per line to a per-process
 ``requests-<start>-<pid>.jsonl`` file under that directory. (Requests rejected
 by FastAPI's body validation never reach a handler, so they are not recorded.)

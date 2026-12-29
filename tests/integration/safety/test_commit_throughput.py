@@ -7,7 +7,7 @@ import json
 import sys
 import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from pathlib import Path
 from statistics import median
 from types import ModuleType, SimpleNamespace
@@ -70,9 +70,12 @@ class Queue:
         raise AttributeError(name)
 
 
-class Transport:
-    def __init__(self, sink, device, records):
-        self.sink, self.rounds, self.next, self.running = sink, defaultdict(dict), [], []
+class Ring:
+    def __init__(self):
+        self.sink, self.next, self.running = Queue(), [], []
+
+    def capture(self, event, tensor):
+        pass
 
     def drain(self, *, retiring=False):
         batches, self.next = self.next, []
@@ -80,25 +83,24 @@ class Transport:
             batches, self.running = batches + self.running, []
         self.sink.push(batches)
 
-    def close(self):
+
+class Session:
+    def open_ring(self, device, on_verify):
+        self.on_verify = on_verify
+        self.ring = Ring()
+        return self.ring
+
+    def subscribe(self, name, layer, callback):
         pass
 
 
 @pytest.fixture(autouse=True)
 def scripted_ring(monkeypatch):
     """The native ring needs CUDA, and hosted runners do not even build its extension."""
-    native, dmi = ModuleType("bigrabbit.safety._dmi"), ModuleType("bigrabbit.safety.dmi")
-    native.BatchQueue, native.max_heads, native.arena_size = Queue, 16, lambda heads, width: heads * (width + 1)
-    dmi.Transport = Transport
-    package = sys.modules["bigrabbit.safety"]
-    for name, module in (("_dmi", native), ("dmi", dmi)):
-        monkeypatch.setitem(sys.modules, f"bigrabbit.safety.{name}", module)
-        monkeypatch.setattr(package, name, module, raising=False)
-    original = sys.modules.pop("bigrabbit.safety.miso", None)
-    yield
-    sys.modules.pop("bigrabbit.safety.miso", None)
-    if original is not None:
-        sys.modules["bigrabbit.safety.miso"] = package.miso = original
+    native = ModuleType("bigrabbit.safety._dmi")
+    native.max_heads, native.arena_size = 16, lambda heads, width: heads * (width + 1)
+    monkeypatch.setitem(sys.modules, native.__name__, native)
+    monkeypatch.setattr(sys.modules["bigrabbit.safety"], "_dmi", native, raising=False)
 
 
 class RowSum(Probe):
@@ -169,7 +171,8 @@ class Serving:
         (tmp_path / "plan.json").write_text(json.dumps(plan))
         config = load_config(tmp_path / "plan.json", hidden_size=2048, num_layers=40, attention_layers=ATTENTION)
         self.monitor = monitor = runtime.Monitor(config, reasoning_parser="qwen3")
-        monitor.bind(torch.device("cpu"))
+        self.dmi = Session()
+        monitor.bind(torch.device("cpu"), self.dmi)
         tok = byte_tokenizer(CHATML, "<|im_end|>")
         monitor.bind_tokenizer(tok, "qwen3_coder")
         self.custom, self.drafts_first = custom, drafts_first
@@ -217,23 +220,25 @@ class Serving:
         return late
 
     def _commit(self, spans, terminal=False):
-        transport = self.monitor.executor.transport
+        ring = self.dmi.ring
         # The round after a request's last one was already running when it finished.
         late = self._late()
-        transport.next = list(self._batches(spans + late, terminal))
+        ring.next = list(self._batches(spans + late, terminal))
+        if spans and not terminal:
+            uids = tuple(r.uid for r, *_ in spans)
+            ranges = tuple((start, stop) for _, start, _, stop, _ in spans)
+            self.dmi.on_verify(SimpleNamespace(uids=uids, token_ranges=ranges))
         steps = []
-        for r, start, kept, stop, length in spans:
-            if not terminal:
-                transport.rounds[r.uid][start] = stop - start
+        for r, start, kept, _, length in spans:
             steps.append(SimpleNamespace(uid=r.uid, tokens=r.tokens[:length], start=start, end=kept,
                                          finished=length == len(r.tokens), prefix=None))
             self.length[r.uid] = length
         if self.drafts_first and not terminal:
             # Overlapped serving delivers a round before the scheduler has its outcome.
-            transport.drain()
+            ring.drain()
             worker = self.monitor.executor.worker
             deadline = time.monotonic() + 10
-            while worker.speculative_stats()["held_requests"] < len(spans) or worker._ring_sink.qsize:
+            while worker.speculative_stats()["held_requests"] < len(spans) or ring.sink.qsize:
                 assert time.monotonic() < deadline
                 time.sleep(0.001)
         started = time.perf_counter()
@@ -432,7 +437,7 @@ def test_offline_calls_can_reuse_request_ids(tmp_path):
     serving = Serving(tmp_path, [])
     tok = serving.monitor.roles.tokenizer
     serving.requests = {uid: Request(uid, tok, serving.monitor.projection, False) for uid in range(2)}
-    transport = serving.monitor.executor.transport
+    ring = serving.dmi.ring
 
     class Offline(LLM):
         def __init__(self):
@@ -446,11 +451,11 @@ def test_offline_calls_can_reuse_request_ids(tmp_path):
         def run_forever(self):
             serving.start([msg.uid for msg in self.pending_requests])
             # Rows that nothing waited for arrive now, under IDs that are in use again.
-            late, transport.running = transport.running, []
-            transport.sink.push(late)
+            late, ring.running = ring.running, []
+            ring.sink.push(late)
             while serving.monitor.records:
                 serving.step(mixed)
-            transport.running = list(serving._batches(serving._late(), False))
+            ring.running = list(serving._batches(serving._late(), False))
             raise RequestAllFinished
 
     llm = Offline()
@@ -472,7 +477,7 @@ def test_late_drop_notice_does_not_reach_the_next_request_of_its_id(tmp_path):
     while serving.monitor.records:
         serving.step(mixed)
     # DMI sheds a batch of the forward that was still running when the request finished.
-    worker._ring_sink.drop(0, RESID, 26)
+    serving.dmi.ring.sink.drop(0, RESID, 26)
     serving.monitor.drain()
     assert worker.cpp_drop_notices == 1 and not worker._tainted_keys
     serving.retired = []
@@ -483,7 +488,7 @@ def test_late_drop_notice_does_not_reach_the_next_request_of_its_id(tmp_path):
     # The same loss still fails a request that is running.
     serving.retired = []
     serving.start([0])
-    worker._ring_sink.drop(0, RESID, 26)
+    serving.dmi.ring.sink.drop(0, RESID, 26)
     serving.step(mixed)
     assert serving.errors[0][1] == "monitoring_failed"
     assert not worker._tainted_keys

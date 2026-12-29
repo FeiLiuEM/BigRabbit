@@ -235,13 +235,33 @@ token 逐条重建状态，再接着生成，不会重发已有内容。历史�
 | `--tool-call-parser` | auto | 工具调用格式。Flash-Next 选择 `qwen3_coder`。 |
 | `--reasoning-parser` | auto | 将推理内容拆分到 `reasoning_content` 中。Flash-Next 选择 `qwen3`。`off` 禁用拆分。Muse Glimmer 1.5 只接受 `auto` 和 `off`，设为 `off` 时回复不包含推理内容。 |
 | `--thinking-budget-ratio` | 0.75 | [Muse Glimmer 1.5](models.md#推理与工具调用) 在所有输出上限下都按这一比例分配思考预算，切换到正文会占用剩余空间中的 6 个 token。其他模型默认在输出上限达到 2,048 个 token 时预留 25% 给答案，1,024–2,047 时预留 512 个 token，更低时不自动限制。比例设为 0 可关闭自动限制。聊天和补全请求可用 `thinking_budget` 指定 token 数来覆盖自动预算。 |
-| `--enable-cache-report` / `--no-enable-cache-report` | on | 在每个响应的用量信息中报告前缀缓存命中数，未命中时明确返回 0（此时 `/v1/messages` 的 `input_tokens` 会扣除已缓存的前缀）。详见[用量统计](monitoring.md#响应用量中的缓存命中数)。此参数只控制是否报告，不影响缓存复用。 |
+| `--enable-cache-report` / `--no-enable-cache-report` | on | 在 Chat Completions、Completions、Responses 和 Messages 的[用量统计](monitoring.md#响应用量中的缓存命中数)中报告前缀缓存命中数，未命中时返回 0。启用时，Messages 的 `input_tokens` 会扣除命中数。此参数不影响缓存复用、打分或插件响应。 |
 
 服务器会对以下参数返回 HTTP 400，并指出具体参数名。
 
 - Chat Completions 和 Completions 的非零 `presence_penalty` 或 `frequency_penalty`。
 - 强制调用工具，包括 Chat Completions 和 Responses 的 `tool_choice: "required"` 或指定函数，以及 Messages 的 `{"type":"any"}` 或 `{"type":"tool"}`。可使用 `auto` 或 `none`。
 - Chat Completions 和 Responses 的 `parallel_tool_calls: false` 及 Messages 的 `tool_choice.disable_parallel_tool_use: true`。
+
+### 给下一个 token 打分
+
+启动文本服务后，调用大白兔的本地扩展接口 `POST /v1/score` 即可比较同一位置的候选 token 的概率。服务不会生成回复，也无需额外的启动参数或 DMI 客户端。
+
+```bash
+curl -sS http://127.0.0.1:1919/v1/score \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A = billing. B = delivery.\nTicket: I was charged twice.\nAnswer with A or B.\n","token_ids":[32,33]}'
+```
+
+在 Qwen4 上，32 和 33 分别对应 A 和 B。请用当前模型的分词器[核对候选 ID](logit-readouts.md#查候选-id)。接口按原文打分，如需对话模板，请在提交前套好。`results[0].logprobs` 按输入顺序返回每个 `token_id` 和它在**整个词表**上的自然对数概率 `logprob`，重复的 ID 也会保留。`usage` 只统计输入 token。
+
+批量请求可以传 `"prompt":["第一题","第二题"],"token_ids":[[32,33],[42]]`。每次提交 1–64 条非空文本，每条提供 1–256 个候选 ID。
+
+如需自定义计算，请在运行 `br` 的 Python 环境中[安装插件](logit-readouts.md#写一个插件)，然后重启服务。默认接口为 `POST /v1/readouts/{name}`，其中 `name` 是插件在 `bigrabbit.readouts` 下注册的入口名。
+
+打分和插件会[复用普通生成缓存的前缀](logit-readouts.md#复用前缀缓存)，仅限同一 `cache_group`（默认为 `""`），不写入新前缀。[比较分数](logit-readouts.md#复现打分结果)时，请保持输入、服务配置和命中的前缀状态一致。实际生效的分块上限见 `GET /v1/cache/status` 返回的 [`prefix_cache.runtime.readout_tile_tokens`](monitoring.md#打分和插件)。
+
+[DMI 使用指南](dmi.md) · [接入 AnyJev](logit-readouts.md#接入-anyjev) · [编程助手接入模板（英文）](../dmi-extensions.md)
 
 ## br shell
 

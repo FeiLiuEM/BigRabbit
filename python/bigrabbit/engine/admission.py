@@ -183,11 +183,11 @@ class PrefillAdder:
             if pool.num_free_slots < 1:
                 return self.cache_manager.unlock(handle)
 
-        # The first window and its decode step must fit in whole pages.
+        # The first window and any following decode step must fit in whole pages.
         if self.cache_manager.swa_paged:
             ps = self.cache_manager.page_size
             need_swa = div_ceil(
-                min(max(extend_len, 1), self.cache_manager.sliding_window_size) + 1, ps
+                min(max(extend_len, 1), self.cache_manager.sliding_window_size) + min(req.output_len, 1), ps
             ) * ps
             if self.cache_manager.swa_available_size - self.reserved_swa < need_swa:
                 return self.cache_manager.unlock(handle)
@@ -221,10 +221,14 @@ class PrefillAdder:
         cache = self.cache_manager
         remain = pending.input_len - start
         size = min(self.token_budget, remain)
+        if pending.sampling_params.prefill_only:
+            # A borrowed prefix can end inside the tile priced by the startup plan.
+            size = min(size, self.token_budget - start % self.token_budget)
         if self.chunk_token_limit is not None:
             size = min(size, self.chunk_token_limit)
         # Continuations must land on the capture grid or window page boundary.
-        aligned = cache.state_cache or (self.incremental_window_prefill and cache.swa_paged)
+        aligned = ((cache.state_cache and not pending.sampling_params.prefill_only)
+                   or (self.incremental_window_prefill and cache.swa_paged))
         size = self._fit(pending, start, size, alignment if aligned and size < remain else 1)
         if size <= 0:
             return None
@@ -239,6 +243,8 @@ class PrefillAdder:
         budget = cache.swa_available_size + reclaimed - self.reserved_swa
         first = div_ceil(start, ps)
         end = (first + max(budget, 0) // ps) * ps
+        if pending.sampling_params.prefill_only and end - start < size:
+            return None
         size = min(size, max(end - start, 0))
         if 0 < size < remain:
             size = self._fit(pending, start, size, ps)
@@ -295,7 +301,9 @@ class PrefillAdder:
             smaller = self._fit(pending, start, limit, alignment)
             # Even with the whole prompt counted, a shorter chunk can save
             # sliding-window slots or prefill workspace.
-            if smaller > 0 and (not whole or cache.swa_paged or need):
+            # Keep prefill-only chunks the same size under load.
+            if (smaller > 0 and not pending.sampling_params.prefill_only
+                    and (not whole or cache.swa_paged or need)):
                 size = smaller
                 continue
             # A shorter waiter may have restored this prefix for a cheaper first
@@ -379,6 +387,8 @@ class PrefillAdder:
 
     def try_admit(self, pending_req: PendingReq, *, park: bool = False) -> Req | Transfer | None:
         """A materialized request, a host restore in progress, or no room this pass."""
+        if pending_req.sampling_params.prefill_only and self._shared:
+            self.token_budget = min(self.token_budget, self.cache_manager.readout_chunk_budget)
         if self.token_budget <= 0:
             return None
 

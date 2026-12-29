@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bigrabbit-example-topk"
+version = "0.1.0"
+requires-python = ">=3.10"
+
+[project.entry-points."bigrabbit.readouts"]
+topk = "br_topk:TopK"
+
+[tool.setuptools]
+py-modules = ["br_topk"]
