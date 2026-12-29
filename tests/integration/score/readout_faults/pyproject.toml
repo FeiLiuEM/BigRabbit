@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bigrabbit-test-readout-faults"
+version = "0.1.0"
+
+[project.entry-points."bigrabbit.readouts"]
+faults = "br_faults:Faults"
+
+[tool.setuptools]
+py-modules = ["br_faults"]
