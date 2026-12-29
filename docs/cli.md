@@ -322,7 +322,7 @@ For a batch, send `"prompt":["first","second"],"token_ids":[[32,33],[42]]`. Supp
 
 To add a custom calculation, [install a plugin](logit-readouts.md#write-a-plugin) in the Python environment that runs `br` and restart the server. Its default route is `POST /v1/readouts/{name}`, where `name` is the plugin's `bigrabbit.readouts` entry point name.
 
-Scoring and plugins prefill each prompt separately without prefix reuse. Generation keeps its usual batching and prefix cache. When comparing scores, keep the checkpoint, hardware and chunk size fixed. Check [`prefix_cache.runtime.readout_tile_tokens`](monitoring.md#scoring-and-plugins) in `GET /v1/cache/status` for the effective limit.
+Scoring and plugins [reuse prefixes](logit-readouts.md#reuse-a-cached-prefix) cached by generation in the same `cache_group` (default `""`) without adding new ones. [Compare scores](logit-readouts.md#verify-repeatability) with the same input, server configuration and cached prefix state. Check [`prefix_cache.runtime.readout_tile_tokens`](monitoring.md#scoring-and-plugins) in `GET /v1/cache/status` for the effective chunk size limit.
 
 [DMI guide](dmi.md) · [AnyJev adapter](logit-readouts.md#use-an-anyjev-backend) · [Coding assistant templates](dmi-extensions.md)
 

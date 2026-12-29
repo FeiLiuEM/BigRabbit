@@ -151,7 +151,7 @@ environment serving the model and restart it after each install or update.
 
 | Plugin member | Contract |
 | --- | --- |
-| Typed fields | Pydantic validates the request. Shared parameters including defaults reach `compute` as keyword arguments. The base class handles `model` and `prompt`. |
+| Typed fields | Pydantic validates the request. Shared plugin parameters including defaults reach `compute` as keyword arguments. The base class handles `model`, `prompt` and [`cache_group`](logit-readouts.md#reuse-a-cached-prefix). |
 | `arguments(self, count, vocab_size)` | Override for per-prompt inputs or vocabulary checks. Return exactly one JSON-compatible dictionary per prompt, in order. Raise `ValueError` for invalid arguments. |
 | `compute(logits, **kwargs)` | One borrowed GPU row shaped `[vocab_size]` on the current stream. Return a one-dimensional real tensor. Keep reductions on the GPU and return only what the caller needs. |
 | `result(values, /, **kwargs)` | Receives a Python list and the same arguments. Return JSON fields for one row. The default returns `{"values": [...]}`. BigRabbit assigns `index` and ignores a plugin-provided value for it. |
@@ -203,7 +203,8 @@ observed output and any untested cases.
 - **HTTP.** Start with `GET /health` and `GET /v1/models`. Check the route in
   `GET /openapi.json`. Verify single and batched results, invalid input and
   a valid request afterwards. For Top-K, submit the returned IDs to
-  `/v1/score` with the same prompt and compare the scores in order.
+  `/v1/score` with the same prompt, `cache_group` and cached prefix state.
+  Compare the scores in order.
   See [error handling](logit-readouts.md#handle-errors).
 - **Policy.** Exercise a known allowed action and a flagged action with a
   non-executing client. Verify the decision and evidence before connecting

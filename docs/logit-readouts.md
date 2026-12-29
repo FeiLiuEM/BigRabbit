@@ -82,11 +82,17 @@ text = tokenizer.apply_chat_template(
 }
 ```
 
-Send 1–64 nonempty prompts and 1–256 IDs per prompt. The server preserves prompt order, ID order and duplicates. Each prompt is prefilled separately without prefix reuse. The server caps the readout chunk size at startup to fit the configured cache. Ordinary generation keeps batching and its prefix cache. Keep the checkpoint, tokenizer, hardware and [effective readout chunk size](monitoring.md#scoring-and-plugins) fixed when comparing scores.
+Send 1–64 nonempty prompts and 1–256 IDs per prompt. The server preserves prompt order, ID order and duplicates.
+
+### Reuse a cached prefix
+
+By default, `/v1/score` and registered plugins reuse prefixes cached by ordinary generation in the same `cache_group`. This optional string defaults to `""`. If you sent `"cache_group":"support"` to `/v1/chat/completions` or `/v1/completions`, include the same field in the scoring or plugin request.
+
+The server matches leading token IDs. To reuse a chat prefix, send text rendered with the same chat template. The server prefills each remaining suffix separately, running experts on the GPU. It always computes at least the last prompt token to obtain the logits. Scoring and plugins never save new prefixes. Ordinary generation keeps its usual batching and caching behavior.
 
 ## Verify repeatability
 
-Run the [check](examples/verify_score.py) from the repository root against the idle Qwen4 hybrid server above. It uses the Python standard library. The check first scores each input on its own, then compares scores for the same text under repeated and concurrent requests. The prefix check uses its own baseline. The load check runs a long generation alongside scoring.
+Run the [check](examples/verify_score.py) against the idle Qwen4 hybrid server above. The script uses the Python standard library. It seeds a prefix with an ordinary generation request, then checks how much of it each score reuses. It also sends the same prompt in a separate cache group to check isolation.
 
 ```bash
 python3 docs/examples/verify_score.py http://127.0.0.1:1919 --tokens 8192
@@ -94,9 +100,11 @@ python3 docs/examples/verify_score.py http://127.0.0.1:1919 --tokens 8192
 
 For a load prompt of about 100K tokens, start the server with `--max-seq-len-override 131072 --moe-backend hybrid` and omit `--tokens 8192` from the check. Keep prefix caching and cache reporting enabled. Use the reported input count for the actual length.
 
-Compare the unrounded `logprob` values in candidate order, including repeated IDs. On the same server with a fixed configuration, the expected maximum absolute difference is **0**. The check also verifies a prefix hit and requires at least one score to return before the long generation finishes. The engine still prefills each scoring request separately. Establish a fresh baseline if you change the model, hardware or [chunk size](monitoring.md#scoring-and-plugins).
+Compare unrounded `logprob` values in candidate order, including repeated IDs. Expect **bitwise identical** scores for the same input, server configuration and cached prefix state, including where reuse ends. Keep the checkpoint, tokenizer, hardware and [effective chunk size](monitoring.md#scoring-and-plugins) fixed. Scores can differ between hits and misses, when a different prefix matches or after an evicted prefix is recomputed. Use a separate baseline for each case.
 
-In the [recorded run](data/score-repeatability.txt), the server computed all 100,000 input tokens. All four scores matched the standalone result and arrived before generation finished. They took 23–26 seconds, so allow time for long prefills when setting client timeouts.
+The check also verifies a prefix hit and requires at least one score to return before the long generation finishes.
+
+In the [RTX 4090 run](data/score-repeatability.txt), each 397-token scoring request reused 320 tokens and computed 77. All four scores matched the serial result while another request processed 100,000 uncached tokens. They returned in 20.5–21.2 seconds, before generation finished. Allow for prefill queueing when setting timeouts.
 
 ## Use an AnyJev backend
 
@@ -110,7 +118,7 @@ export BIGRABBIT_URL=http://127.0.0.1:1919
 python docs/examples/anyjev_backend.py
 ```
 
-Our example routed a duplicate charge to `billing`. AnyJev's `Decider` computes the category distribution from the scores. For the raw scores, call `BigRabbitBackend.next_token_logprobs(prompts, token_ids)` to get one NumPy FP32 vector per prompt. The adapter leaves the optional shared-prefix shortcut disabled.
+Our example routed a duplicate charge to `billing`. AnyJev's `Decider` computes the category distribution from the scores. For the raw scores, call `BigRabbitBackend.next_token_logprobs(prompts, token_ids)` to get one NumPy FP32 vector per prompt. The adapter leaves AnyJev’s optional shared-prefix shortcut disabled. The server can still reuse cached prefixes.
 
 ## Write a plugin
 

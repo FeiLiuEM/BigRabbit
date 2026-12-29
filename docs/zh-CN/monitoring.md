@@ -365,10 +365,10 @@ HTTP 状态码和请求结果分别记录。流式响应可能先发出 HTTP 200
 
 [`POST /v1/score`](logit-readouts.md#给下一个-token-打分) 和已注册的[插件接口](logit-readouts.md#写一个插件)（默认为 `POST /v1/readouts/{name}`）只处理提示词，不生成 token。
 
-- 在 `/v1/requests` 中按 `path` 查找记录，用 `duration_ms` 查看总耗时。请求成功时，`prompt_tokens` 表示输入量，`prefill_tokens` 表示实际计算的行数。`cached_prompt_tokens` 和 `completion_tokens` 均为 0。
+- 在 `/v1/requests` 中按 `path` 查找记录，用 `duration_ms` 查看总耗时。请求成功时，`prompt_tokens` 表示输入 token 总数，`cached_prompt_tokens` 表示[复用的前缀](logit-readouts.md#复用前缀缓存) token 数，`prefill_tokens` 表示实际计算的行数。`completion_tokens` 为 0。
 - 首 token 延迟（`ttft_ms`）、`engine.first_token_ms` 以及单条请求的预填和解码耗时、速率均为 null。这些请求计入 `latency.e2e_ms`，不计入 `latency.ttft_ms`。
 
-比较分数时，请在启动服务或调整缓存大小后，查看 `GET /v1/cache/status` 返回的 `prefix_cache.runtime.readout_tile_tokens`。它是打分和插件请求每次预填的 token 上限，可能小于普通生成的 `prefill_tile_tokens`。更长的提示词会分块处理。
+[比较分数](logit-readouts.md#复现打分结果)时，请在启动服务或调整缓存大小后，查看 `GET /v1/cache/status` 返回的 `prefix_cache.runtime.readout_tile_tokens`。它是打分和插件请求每次预填的 token 上限，可能小于普通生成的 `prefill_tile_tokens`。未命中的部分超过上限时会分块处理。
 
 ```bash
 curl -sS http://127.0.0.1:1919/v1/cache/status |

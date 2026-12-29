@@ -259,7 +259,7 @@ curl -sS http://127.0.0.1:1919/v1/score \
 
 如需自定义计算，请在运行 `br` 的 Python 环境中[安装插件](logit-readouts.md#写一个插件)，然后重启服务。默认接口为 `POST /v1/readouts/{name}`，其中 `name` 是插件在 `bigrabbit.readouts` 下注册的入口名。
 
-打分和插件请求都对每条文本单独预填，不复用前缀。普通生成仍然可以并批和复用前缀。比较分数时，请保持模型权重、硬件和分块大小一致。实际生效的分块上限见 `GET /v1/cache/status` 返回的 [`prefix_cache.runtime.readout_tile_tokens`](monitoring.md#打分和插件)。
+打分和插件会[复用普通生成缓存的前缀](logit-readouts.md#复用前缀缓存)，仅限同一 `cache_group`（默认为 `""`），不写入新前缀。[比较分数](logit-readouts.md#复现打分结果)时，请保持输入、服务配置和命中的前缀状态一致。实际生效的分块上限见 `GET /v1/cache/status` 返回的 [`prefix_cache.runtime.readout_tile_tokens`](monitoring.md#打分和插件)。
 
 [DMI 使用指南](dmi.md) · [接入 AnyJev](logit-readouts.md#接入-anyjev) · [编程助手接入模板（英文）](../dmi-extensions.md)
 

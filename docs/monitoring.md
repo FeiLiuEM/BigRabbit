@@ -477,10 +477,10 @@ records does not necessarily reproduce lifetime totals.
 [`POST /v1/score`](logit-readouts.md#score-the-next-token) and registered [plugin routes](logit-readouts.md#write-a-plugin)
 (default `POST /v1/readouts/{name}`) process the prompt without generating tokens.
 
-- In `/v1/requests`, use `path` to find the record and `duration_ms` for elapsed time. Successful requests report the input in `prompt_tokens` and the computed rows in `prefill_tokens`. Both `cached_prompt_tokens` and `completion_tokens` are 0.
+- In `/v1/requests`, use `path` to find the record and `duration_ms` for elapsed time. For successful requests, `prompt_tokens` counts all input tokens, `cached_prompt_tokens` counts [reused prefix tokens](logit-readouts.md#reuse-a-cached-prefix) and `prefill_tokens` counts the rows computed. `completion_tokens` is 0.
 - The time to first token (`ttft_ms`), `engine.first_token_ms` and all per-request prefill and decode durations and rates are null. These requests contribute to `latency.e2e_ms` only, with no sample for `latency.ttft_ms`.
 
-To compare scores, check `prefix_cache.runtime.readout_tile_tokens` in `GET /v1/cache/status` after startup or a cache resize. It limits tokens per prefill chunk for scoring and plugins. The limit can be lower than `prefill_tile_tokens` for ordinary generation. Longer prompts span multiple chunks.
+To [compare scores](logit-readouts.md#verify-repeatability), check `prefix_cache.runtime.readout_tile_tokens` in `GET /v1/cache/status` after startup or a cache resize. It limits tokens per prefill chunk for scoring and plugins. The limit can be lower than `prefill_tile_tokens` for ordinary generation. Longer uncached suffixes span multiple chunks.
 
 ```bash
 curl -sS http://127.0.0.1:1919/v1/cache/status |
