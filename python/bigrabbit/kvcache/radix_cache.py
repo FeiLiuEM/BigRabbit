@@ -203,6 +203,9 @@ class RadixCache:
               require_data: bool = False) -> CacheHandle:
         """Deepest ready position on the matched path, and the deepest restorable one, stamping
         the walked path. ``reuse`` marks the returned state as really reused (not ancestors)."""
+        if group not in self.roots:
+            # A read-only lookup must not register a permanent root for an unused group.
+            return CacheHandle(0, TreeNode(self.empty, self.empty, 0), self.empty)
         path = self._walk(ids, group)
         ready, ready_pos, restorable, restorable_pos, pos = -1, 0, -1, 0, 0
         on_gpu = on_host = True

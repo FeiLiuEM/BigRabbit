@@ -85,7 +85,7 @@ class Req:
     # handler must not free resources under an in-flight forward; it sets this flag and
     # _process_last_data frees the request when the batch drains (after copy_done.synchronize).
     aborted: bool = False
-    cache_group: str | None = ""  # None keeps the request private
+    cache_group: str = ""
     # Tokens of the original prompt; a resumed request's input_ids also hold its outputs.
     prompt_len: int = -1
     arrival: int = 0  # order the scheduler received it in

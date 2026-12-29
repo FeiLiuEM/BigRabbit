@@ -21,6 +21,7 @@ class LogitsReadout(BaseModel):
     error_param: ClassVar[str | None] = None
     result_schema: ClassVar[type] = dict  # OpenAPI shape of one result, including its index
     model: str | None = None
+    cache_group: str = Field(default="", description="Reuse prefixes from generation in this cache group.")
     # Keep the explicit HTTP 400 for tokenized prompts without advertising them as valid.
     prompt: str | list[str] | SkipJsonSchema[list[int]] | SkipJsonSchema[list[list[int]]] = Field(
         description="One nonempty text prompt or a list of 1–64 prompts. Render chat templates before sending.",
@@ -28,7 +29,7 @@ class LogitsReadout(BaseModel):
     )
 
     def arguments(self, count: int, vocab_size: int) -> list[dict]:
-        return [self.model_dump(mode="json", exclude={"model", "prompt"})] * count
+        return [self.model_dump(mode="json", exclude={"model", "prompt", "cache_group"})] * count
 
     @staticmethod
     def compute(logits: torch.Tensor, **kwargs) -> torch.Tensor:

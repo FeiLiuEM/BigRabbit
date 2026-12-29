@@ -99,7 +99,9 @@ class RuntimeCapacity:
         return self._blocks(1, capacity, pages, window, 1 + self.checkpoints, pages + 1) * self.g
 
     def readout_tile(self, budget, limit):
-        """One fixed tile for a private prompt, priced with no other requests running."""
+        """One fixed readout tile with no other requests running."""
+        # The borrowed checkpoint stays locked alongside the live state. No new checkpoints.
+        states = 1 + int(bool(self.checkpoints))
         ps = self.config.page_size
         pages = div_ceil(self.context, ps)
         tile = limit // ps
@@ -107,13 +109,13 @@ class RuntimeCapacity:
         while tile > 1:
             # Window slots are claimed before the preceding tile's old slots are released.
             window = min(pages, self.window + 2 * (tile - 1))
-            if self._blocks(1, self.fixed, pages, window, 1, pages + 1) * self.g <= budget:
+            if self._blocks(1, self.fixed, pages, window, states, pages + 1) * self.g <= budget:
                 break
             if host:
                 # Page zero stays pinned. Later writes can straddle different physical blocks.
                 for start in range(0, pages, tile):
                     end = min(start + tile, pages)
-                    blocks = self._blocks(1, self.fixed, end, min(end, window), 1, 0)
+                    blocks = self._blocks(1, self.fixed, end, min(end, window), states, 0)
                     blocks += self.layout.blocks_at("writable", (0, *range(start + 1, end + 1)))
                     if blocks * self.g > budget:
                         break

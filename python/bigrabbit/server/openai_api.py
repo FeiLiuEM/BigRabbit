@@ -529,7 +529,8 @@ async def handle_readout(name: str, req: LogitsReadout, request: Request, state:
     for index, (prompt, args) in enumerate(zip(prompts, rows, strict=True)):
         uid = state.new_user()
         params = SamplingParams(max_tokens=0, readout=(name, args))
-        await state.send_one(TokenizeMsg(uid=uid, text=prompt, sampling_params=params))
+        await state.send_one(TokenizeMsg(uid=uid, text=prompt, sampling_params=params,
+                                         cache_group=req.cache_group))
         async with state.abort_on_disconnect(request, uid):
             async for ack in state.wait_for_ack(uid):
                 if ack.error_code == "readout_failed":

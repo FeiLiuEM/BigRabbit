@@ -51,7 +51,7 @@ class PendingReq:
     sampling_params: SamplingParams
     chunked_req: ChunkedReq | None = None
     mm_input: ImagePrompt | None = None
-    cache_group: str | None = ""  # None keeps the request private
+    cache_group: str = ""
     # Order the scheduler received the request in; a paused request keeps it.
     arrival: int = 0
     # A paused request being recomputed: its tokens are the prompt and committed outputs.
@@ -221,6 +221,9 @@ class PrefillAdder:
         cache = self.cache_manager
         remain = pending.input_len - start
         size = min(self.token_budget, remain)
+        if pending.sampling_params.prefill_only:
+            # A borrowed prefix can end inside the tile priced by the startup plan.
+            size = min(size, self.token_budget - start % self.token_budget)
         if self.chunk_token_limit is not None:
             size = min(size, self.chunk_token_limit)
         # Continuations must land on the capture grid or window page boundary.
