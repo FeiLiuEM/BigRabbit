@@ -472,6 +472,13 @@ def test_a_search_starts_only_after_a_clear_change(strategy):
         assert strategy == "learn" or compared in tries, f"{compared} tries with {requests} requests"
 
 
+def test_aimd_climbs_quickly_with_a_backlog():
+    machine = Machine("aimd", _model(lambda k: 20 + 3 * k, experts=True), cap=15, start=3)
+    machine.decode(25 * 264, 16)
+    assert machine.report["origin"] == 15
+    assert not machine.faults
+
+
 def test_learner_stays_active_while_requests_end_one_after_another():
     machine = Machine("learn", _expert_model(0.6, 0.5, 0.08, 1500, 30, 1), cap=16)
     machine.arrive(41, 73, 105, *[139] * 6, 176, 208, 240, 300)
