@@ -1,124 +1,114 @@
-"""Compare Qwen4 scores on an otherwise idle hybrid server with prefix caching."""
-
+"""Run against an idle, dedicated server. Example: python3 verify_score.py http://127.0.0.1:1919"""
 import argparse
 import json
-import math
-import random
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request, urlopen
 
-
-TICKET = "A = billing. B = delivery.\nTicket: I was charged twice.\nAnswer with A or B.\n"
-PREFIX = "Ticket: My package is late.\nAnswer: B\n" * 32
-IDS = [33, 32, 33]
-LOAD_OUTPUT = 256
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("url", help="server root, e.g. http://127.0.0.1:1919")
-    parser.add_argument("--tokens", type=int, default=100_000, help="approximate load prompt size")
-    args = parser.parse_args()
-
-    def call(path, **body):
-        data = json.dumps(body).encode() if body else None
-        req = Request(args.url.rstrip("/") + "/v1/" + path, data, {"Content-Type": "application/json"})
-        with urlopen(req, timeout=1800) as response:
-            return json.load(response)
-
-    stats = call("stats")
-    model = stats["model"]["id"]
-    backend = stats["execution"]["effective"]["moe_backend"]
-    runtime = call("cache/status")["prefix_cache"]["runtime"]
-    print(f"{model}  backend={backend}  readout_tile_tokens={runtime['readout_tile_tokens']}")
-    if backend != "hybrid":
-        parser.error("start the server with --moe-backend hybrid")
-    max_input = stats["model"]["ctx"] - LOAD_OUTPUT
-    if not 0 < args.tokens <= max_input:
-        parser.error(f"choose --tokens in 1..{max_input} or increase the server context")
-
-    def score(prompt=TICKET):
-        start = time.monotonic()
-        (result,) = call("score", prompt=prompt, token_ids=IDS)["results"]
-        end = time.monotonic()
-        entries = result["logprobs"]
-        if result["index"] != 0 or [e["token_id"] for e in entries] != IDS:
-            raise ValueError(f"unexpected result order: {result}")
-        values = [e["logprob"] for e in entries]
-        if not all(map(math.isfinite, values)) or values[0] != values[2]:
-            raise ValueError(f"invalid or inconsistent duplicate scores: {values}")
-        return values, start, end
-
-    def generate(prompt, limit):
-        start = time.monotonic()
-        reply = call("completions", model=model, prompt=prompt, temperature=0, max_tokens=limit)
-        return reply["id"], start, time.monotonic()
-
-    def report(label, request):
-        entries = call("requests?since=0&limit=512")["entries"]
-        row = next(e for e in entries if e["id"] == request[0])
-        print(f"{label}: input={row['prompt_tokens']}  cached={row['cached_prompt_tokens']}  "
-              f"prefill={row['prefill_tokens']}  output={row['completion_tokens']}")
-        return row
-
-    def compare(label, reference, probes):
-        delta = max(abs(x - y) for values, _, _ in probes for x, y in zip(reference, values))
-        print(f"{label}: requests={len(probes)}  max_abs_diff={delta}")
-        return delta == 0
-
-    def overlap(requests):
-        seconds = min(r[2] for r in requests) - max(r[1] for r in requests)
-        print(f"  common HTTP interval={max(0, seconds) * 1000:.3f} ms")
-        return seconds > 0
-
-    warm = score(PREFIX + TICKET)[0]
-    print(f"Prefixed ticket  token_ids={IDS}  logprobs={warm}")
-    generate(PREFIX, 1)
-    row = report("prefix reuse", generate(PREFIX + TICKET, 1))
-    ok = row["cached_prompt_tokens"] > 0
-    ok &= compare("after generation", warm, [score(PREFIX + TICKET)])
-
-    reference = score()[0]
-    print(f"Short ticket  token_ids={IDS}  logprobs={reference}")
-    ok &= compare("serial", reference, [score() for _ in range(3)])
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        def burst():
-            jobs = [pool.submit(score) for _ in range(4)]
-            return [job.result() for job in jobs]
-
-        probes = burst()
-        ok &= compare("concurrent", reference, probes)
-        ok &= overlap(probes)
-
-        # Fresh input keeps a second run from reusing the entire load prompt.
-        words = "the day sun rain tree river road book sky sea home new old red green blue".split()
-        prompt = " ".join(random.choices(words, k=args.tokens))
-        before = call("stats")["requests"]["prefill_tokens_total"]
-        load = pool.submit(generate, prompt, LOAD_OUTPUT)
-        while not load.done():
-            counts = call("stats")["requests"]
-            computed = counts["prefill_tokens_total"] - before
-            if counts["running"] or computed > 0:
-                break
-            time.sleep(0.1)
-        else:
-            load.result()
-            raise SystemExit("Load finished before any running request or prefill was observed")
-        print(f"before probes: running={counts['running']}  computed_prefill={computed}")
-        probes = burst()
-        generation = load.result()
-        row = report("load", generation)
-        ok &= row["cached_prompt_tokens"] == 0
-        ok &= row["prefill_tokens"] > 0 and row["completion_tokens"] > 0
-        ok &= compare("load probes", reference, probes)
-        overlap([*probes, generation])
-        completed = sum(end < generation[2] for _, _, end in probes)
-        print(f"  completed_before_generation_end={completed}/{len(probes)}")
-        ok &= completed > 0
-        ok &= compare("after load", reference, [score()])
-    return 0 if ok else 1
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("url")
+parser.add_argument("--tokens", type=int, default=100000, help="approximate background prompt length")
+args = parser.parse_args()
+group = uuid.uuid4().hex
+ticket = "Ticket: I was billed twice. Order history:" + " one" * 370
+question = "\nIs this a billing issue? A: yes, B: no. Answer:"
+ids = [33, 32, 33]
+cursor = 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def api(path, **body):
+    data = json.dumps(body).encode() if body else None
+    req = Request(args.url.rstrip("/") + "/v1/" + path, data, {"Content-Type": "application/json"})
+    with urlopen(req, timeout=3600) as response:
+        return json.load(response)
+
+
+def history():
+    global cursor
+    page = api(f"requests?since={cursor}&limit=100")
+    cursor = page["next_cursor"]
+    return page["entries"]
+
+
+def records(label, count):
+    rows = []
+    deadline = time.monotonic() + 10
+    while len(rows) < count:
+        rows.extend(r for r in history() if r["path"] in ("/v1/score", "/v1/completions"))
+        if len(rows) < count:
+            assert time.monotonic() < deadline, f"{label}: missing request records"
+            time.sleep(0.05)
+    assert len(rows) == count, "Run on a dedicated server"
+    for r in rows:
+        print(f"{label:10} {r['path']:15} prompt={r['prompt_tokens']} hit={r['cached_prompt_tokens']} "
+              f"prefill={r['prefill_tokens']} computed={r['engine']['computed_tokens']} "
+              f"output={r['engine']['output_tokens']} ms={r['duration_ms']}", flush=True)
+    return rows
+
+
+def generate(text, limit, key):
+    api("completions", model=model, prompt=text, cache_group=key, temperature=0, max_tokens=limit)
+    return time.monotonic()
+
+
+def score(text=ticket + question, key=group):
+    reply = api("score", prompt=text, cache_group=key, token_ids=ids)
+    entries = reply["results"][0]["logprobs"]
+    assert [item["token_id"] for item in entries] == ids, entries
+    return reply["usage"]["prompt_tokens"], [item["logprob"] for item in entries], time.monotonic()
+
+
+def verify(label, samples, reference=None, cold=False, load=False):
+    rows = records(label, len(samples) + int(load))
+    if load:
+        generation, = [r for r in rows if r["path"] == "/v1/completions"]
+        assert generation["cached_prompt_tokens"] == 0 and generation["engine"]["output_tokens"] > 0
+    scores = [r for r in rows if r["path"] == "/v1/score"]
+    assert len(scores) == len(samples)
+    hit, expected = reference or (scores[0]["cached_prompt_tokens"], samples[0][1])
+    assert hit == 0 if cold else hit > 0
+    for row, (tokens, _, _) in zip(scores, samples):
+        assert row["prompt_tokens"] == tokens and row["cached_prompt_tokens"] == hit, row["id"]
+        assert row["engine"]["computed_tokens"] == row["prefill_tokens"] == tokens - hit >= 1, row["id"]
+        assert row["completion_tokens"] == row["engine"]["output_tokens"] == 0, row["id"]
+    delta = max(abs(a - b) for _, values, _ in samples for a, b in zip(values, expected))
+    duplicate = max(abs(values[0] - values[2]) for _, values, _ in samples)
+    print(f"{label}: n={len(samples)} logprobs={expected} max_diff={delta} duplicate_diff={duplicate}")
+    assert delta == duplicate == 0, label
+    return hit, expected
+
+
+model = api("models")["data"][0]["id"]
+while history():
+    pass
+generate(ticket, 1, group)
+seed, = records("seed", 1)
+assert seed["path"] == "/v1/completions" and seed["cached_prompt_tokens"] == 0
+
+# A second score would see a longer hit if the first had published this extension.
+extended = ticket + " two" * 160 + question
+verify("extension", [score(extended), score(extended)])
+verify("isolated", [score(extended, uuid.uuid4().hex)], cold=True)
+baseline = verify("serial", [score() for _ in range(3)])
+
+with ThreadPoolExecutor(max_workers=5) as pool:
+    def burst():
+        pending = [pool.submit(score) for _ in range(4)]
+        return [task.result() for task in pending]
+
+    verify("parallel", burst(), baseline)
+    background = pool.submit(generate, " two" * args.tokens, 256, uuid.uuid4().hex)
+    while not api("stats")["requests"]["running"]:
+        if background.done():
+            background.result()
+            raise RuntimeError("Missed the background request. Increase --tokens.")
+        time.sleep(0.01)
+    samples = burst()
+    finished = background.result()
+    overlap = sum(end < finished for _, _, end in samples)
+    print(f"Scores returned before background completion: {overlap}/{len(samples)}")
+    verify("under load", samples, baseline, load=True)
+    assert overlap > 0, "No scores finished during generation"
+verify("after", [score()], baseline)
+print("PASS")
