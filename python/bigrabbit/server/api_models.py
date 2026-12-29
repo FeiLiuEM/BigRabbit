@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar
 
 from bigrabbit.protocol.tools import Tool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -135,6 +135,20 @@ class CompletionRequest(BaseModel):
         if self.max_completion_tokens is not None:
             self.max_tokens = self.max_completion_tokens
         return self
+
+
+class ReadoutUsage(BaseModel):
+    prompt_tokens: int
+    total_tokens: int
+
+
+Row = TypeVar("Row")
+
+
+class ReadoutResponse(BaseModel, Generic[Row]):
+    model: str
+    results: list[Row]
+    usage: ReadoutUsage
 
 
 class ModelCard(BaseModel):

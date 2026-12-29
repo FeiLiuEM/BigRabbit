@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 import json
 import time
@@ -13,6 +11,7 @@ from bigrabbit.core import SamplingParams
 from bigrabbit.message import TokenizeMsg
 from bigrabbit.mm.media import image_url
 from bigrabbit.protocol.function_call_parser import ToolCallItem
+from bigrabbit.readouts import LogitsReadout, readouts
 from bigrabbit.tokenizer.effort import EFFORT_SCALE, KNOWN_REASONING_EFFORTS
 
 from .control_api import require_instance
@@ -21,9 +20,10 @@ from .api_models import (
     CompletionRequest,
     ModelCard,
     ModelList,
+    ReadoutResponse,
 )
 from .request_logger import log_request
-from .request_ring import correlate
+from .request_ring import correlate, track_generation
 from .segments import check_tool, is_segmented, keep_effort
 from .tool_decisions import ResponseTools
 from .stats import enforced_context, input_modalities
@@ -161,6 +161,26 @@ def register_openai_routes(
         if (gate := _maintenance_gate(state)) is not None:
             return gate
         return await handle_completion(req, request, state, get_model_sampling())
+
+    def add_readout(name: str, schema: type[LogitsReadout]):
+        path = schema.path or f"/v1/readouts/{name}"
+        track_generation(path)
+
+        @app.post(path, name=name, description=schema.__doc__, responses={
+            200: {"model": ReadoutResponse[schema.result_schema], "description": "One result per prompt, in order."},
+            400: {"description": "Invalid prompt or readout arguments."},
+            500: {"description": "Readout computation failed."},
+            503: {"description": "Server unavailable or insufficient inference memory."},
+        })
+        async def readout(req: schema, request: Request):
+            log_request(path, req, request)
+            state = get_state()
+            if (gate := _maintenance_gate(state)) is not None:
+                return gate
+            return await handle_readout(name, req, request, state)
+
+    for name, schema in readouts().items():
+        add_readout(name, schema)
 
     @app.get("/v1/models")
     async def v1_models():
@@ -482,6 +502,51 @@ async def handle_completion(
         "model": req.model,
         "choices": choices,
         "usage": _usage(prompt_tokens, completion_tokens, _reported_cached(state, cached_tokens)),
+    }
+
+
+def _readout_error(name: str, req: LogitsReadout, exc: Exception) -> JSONResponse:
+    if isinstance(exc, ValueError):
+        return create_error_response(str(exc), param=req.error_param)
+    return create_error_response(f"{name} readout failed: {exc}", 500, "server_error", code="readout_failed")
+
+
+async def handle_readout(name: str, req: LogitsReadout, request: Request, state: Any):
+    if _is_token_prompt(req.prompt):
+        return create_error_response("Pass text prompt strings instead of token IDs", param="prompt")
+    prompts = [req.prompt] if isinstance(req.prompt, str) else req.prompt
+    if not 1 <= len(prompts) <= 64 or not all(prompts):
+        return create_error_response("provide 1 to 64 non-empty text prompts", param="prompt")
+    try:
+        rows = req.arguments(len(prompts), state.config.model_config.vocab_size)
+        if len(rows) != len(prompts):
+            raise RuntimeError("expected one set of arguments per prompt")
+    except Exception as exc:
+        return _readout_error(name, req, exc)
+
+    results = []
+    prompt_tokens = 0
+    for index, (prompt, args) in enumerate(zip(prompts, rows, strict=True)):
+        uid = state.new_user()
+        params = SamplingParams(max_tokens=0, readout=(name, args))
+        await state.send_one(TokenizeMsg(uid=uid, text=prompt, sampling_params=params))
+        async with state.abort_on_disconnect(request, uid):
+            async for ack in state.wait_for_ack(uid):
+                if ack.error_code == "readout_failed":
+                    return create_error_response(ack.error, 500, "server_error", code=ack.error_code)
+                if ack.error:
+                    return create_error_response(ack.error, code=ack.error_code)
+                prompt_tokens += ack.prompt_tokens_delta
+                if ack.finished:
+                    break
+        try:
+            results.append({**req.result(ack.readout, **args), "index": index})
+        except Exception as exc:
+            return _readout_error(name, req, exc)
+    return {
+        "model": _served_model_name(state),
+        "results": results,
+        "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
     }
 
 
