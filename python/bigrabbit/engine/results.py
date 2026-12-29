@@ -28,7 +28,7 @@ class Completion:
         self.retained = [0] * self.batch.size
         self.accepted = [None] * self.batch.size
         self.rollback = [False] * self.batch.size
-        self.errors: dict[int, tuple[str, str]] = {}
+        self.errors: dict[int, tuple[str, str | None]] = {}
         self.delivery = {}
 
     def committed(self, replies):
@@ -162,6 +162,12 @@ class Results:
         batch, output = result.batch, result.output
         decoder, pending = self.batches.speculative, self.batches.pending
         retained, accepted, rollback = result.retained, result.accepted, result.rollback
+        if output.readout_error is not None:
+            # An isolated readout can fail after the forward but before the prompt commits.
+            req = batch.reqs[0]
+            if not req.aborted:
+                self.cancel(req.uid, output.readout_error[0])
+                req.aborted = True
         if self.observations is not None:
             result.errors, result.delivery = self.observations.commit(batch, retained, finished)
             if result.errors:
@@ -214,7 +220,7 @@ class Results:
                 if result.speculative and following is None:
                     self.cache.release_speculative(req, output.speculative_ends[i])
                 if req in finished:
-                    if not req.aborted:
+                    if not req.aborted and not req.sampling_params.prefill_only:
                         self.cache.record_output(req.input_ids.numel() - req.prompt_len)
                         self.served = True
                     if following is None:

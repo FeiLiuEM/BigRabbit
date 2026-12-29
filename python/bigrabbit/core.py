@@ -39,6 +39,11 @@ class SamplingParams:
     stop_strs: list[str] = field(default_factory=list)
     # Thinking tokens before the answer is forced; None: the server's share of max_tokens.
     thinking_budget: int | None = None
+    readout: tuple[str, dict] | None = None
+
+    @property
+    def prefill_only(self) -> bool:
+        return self.readout is not None
 
     @property
     def is_greedy(self) -> bool:
@@ -80,7 +85,7 @@ class Req:
     # handler must not free resources under an in-flight forward; it sets this flag and
     # _process_last_data frees the request when the batch drains (after copy_done.synchronize).
     aborted: bool = False
-    cache_group: str = ""
+    cache_group: str | None = ""  # None keeps the request private
     # Tokens of the original prompt; a resumed request's input_ids also hold its outputs.
     prompt_len: int = -1
     arrival: int = 0  # order the scheduler received it in
@@ -117,7 +122,8 @@ class Req:
 
     def complete_one(self) -> None:
         self.cached_len = self.device_len
-        self.device_len += 1
+        if not self.sampling_params.prefill_only:
+            self.device_len += 1
 
     def append_host(self, next_token: torch.Tensor) -> None:
         n = self.input_ids.numel()
@@ -246,6 +252,13 @@ class Batch:
     @property
     def has_prefill(self) -> bool:
         return self.decode_size < len(self.reqs)
+
+    @property
+    def prefill_only(self) -> bool:
+        if not self.has_prefill:
+            return False
+        params = self.reqs[0].sampling_params
+        return params is not None and params.prefill_only
 
     @property
     def is_mixed(self) -> bool:

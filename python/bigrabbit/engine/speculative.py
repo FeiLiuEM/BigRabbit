@@ -510,6 +510,7 @@ class SpeculativeDecoder:
             self.control.mark(round_.window)
         engine, sampler = self.engine, self.engine.sampler
         batch, verify, proposals = round_.batch, round_.verify, round_.proposals
+        engine.ctx.dmi.final_logits(verify, verify.reqs, logits)
         forced = take_forced(batch)
         if forced is not None:
             _force_first_rows(logits, verify.query_indptr_device, verify.query_lengths_device, forced)

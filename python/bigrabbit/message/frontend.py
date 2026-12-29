@@ -66,6 +66,7 @@ class UserReply(BaseFrontendMsg):
     control_tokens: list[tuple[int, int]] | None = None
     assessment: dict | None = None
     engine_record: dict | None = None
+    readout: list[float] | None = None
 
 
 @dataclass

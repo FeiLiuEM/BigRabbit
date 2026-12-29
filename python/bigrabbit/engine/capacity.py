@@ -85,17 +85,42 @@ class RuntimeCapacity:
                 + self.layout.blocks(pages=pages + 1, windows=windows + 1, states=states + 1,
                                      rows=rows, scratch=dummy + 1, writable=writable))
 
+    def _host_history(self, pages, window):
+        return (pages * self.host_page + window * self.layout.unit_bytes("windows")
+                + self.layout.unit_bytes("states")) <= self.host
+
     def history(self, length, capacity=1, *, resident=False):
         """One request at full length, including padding, checkpoints and a writable tail."""
         pages = self._pages(length)
         window = min(pages, self.window)
-        if self.host and not resident:
-            need = (pages * self.host_page + window * self.layout.unit_bytes("windows")
-                    + self.layout.unit_bytes("states"))
-            if need <= self.host:
-                return (self._blocks(1, capacity, pages, window, 1 + self.checkpoints, 0)
-                        + self.layout.blocks_at("writable", (0, pages))) * self.g
+        if self.host and not resident and self._host_history(pages, window):
+            return (self._blocks(1, capacity, pages, window, 1 + self.checkpoints, 0)
+                    + self.layout.blocks_at("writable", (0, pages))) * self.g
         return self._blocks(1, capacity, pages, window, 1 + self.checkpoints, pages + 1) * self.g
+
+    def readout_tile(self, budget, limit):
+        """One fixed tile for a private prompt, priced with no other requests running."""
+        ps = self.config.page_size
+        pages = div_ceil(self.context, ps)
+        tile = limit // ps
+        host = self.host and self._host_history(pages, self.window)
+        while tile > 1:
+            # Window slots are claimed before the preceding tile's old slots are released.
+            window = min(pages, self.window + 2 * (tile - 1))
+            if self._blocks(1, self.fixed, pages, window, 1, pages + 1) * self.g <= budget:
+                break
+            if host:
+                # Page zero stays pinned. Later writes can straddle different physical blocks.
+                for start in range(0, pages, tile):
+                    end = min(start + tile, pages)
+                    blocks = self._blocks(1, self.fixed, end, min(end, window), 1, 0)
+                    blocks += self.layout.blocks_at("writable", (0, *range(start + 1, end + 1)))
+                    if blocks * self.g > budget:
+                        break
+                else:
+                    break
+            tile //= 2
+        return tile * ps if tile else limit
 
     def requests(self, count):
         """All running requests making minimum progress, with their live windows."""

@@ -184,7 +184,11 @@ class BatchBuilder:
         prepare_image_positions(batch)
         if batch.has_prefill and not batch.is_speculative_verify:
             prepare_image_rows(batch, self.device)
-        write_mapping = None if prepared else _make_write_tuple(batch, self.device)
+        prefill_only = batch.prefill_only
+        if prefill_only:
+            # The mixture of CPU and GPU routes otherwise depends on earlier requests.
+            batch.fetch_all_experts = True
+        write_mapping = None if prepared or prefill_only else _make_write_tuple(batch, self.device)
         sample_args = self.engine.sampler.prepare(
             batch, repeats=[req.extend_len for req in batch.reqs] if batch.is_speculative_verify else None)
         if not batch.is_speculative_verify:

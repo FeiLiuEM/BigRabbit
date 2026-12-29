@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 import torch.nn.functional as F
+from bigrabbit.core import get_global_ctx
 from bigrabbit.kvcache.runtime_pool import PhysicalBlocks, Region, Units, granularity
 from bigrabbit.layers import BaseOP, silu_and_mul
 from bigrabbit.layers.ggml_linear import GgmlLinear, swap_module
@@ -209,7 +210,6 @@ class _ElasticLayer(_Layer):
 
 class SplitFeedForwards:
     layer_type = _Layer
-    resident = 0  # the layers before this one compute all their channels on the GPU
     device_views = {}  # as DenseStream's: every weight here comes from the checkpoint through stage
 
     def __init__(self, model: BaseOP, ffn: FeedForwards, split: DenseSplit, device: torch.device):
@@ -258,8 +258,11 @@ class SplitFeedForwards:
         return self._cpu
 
     def run(self, i: int, x: torch.Tensor) -> torch.Tensor:
+        return self._run_split(i, x, 0)
+
+    def _run_split(self, i: int, x: torch.Tensor, first: int) -> torch.Tensor:
         layer = self.layers[i]
-        if i == self.resident:
+        if i == first:
             self._on_cpu = len(x) < self.split.copy_rows
             self._copied = len(layer.held) - self._on_cpu
             if self._copied:
@@ -308,7 +311,9 @@ class ElasticFeedForwards(SplitFeedForwards):
     def run(self, i: int, x: torch.Tensor) -> torch.Tensor:
         layer = self.layers[i]
         if self._mark is None:
-            return layer.compute_all(x) if i < self.resident else super().run(i, x)
+            # Keep summation order fixed for prefill-only requests regardless of load.
+            first = 0 if get_global_ctx().batch.prefill_only else self.resident
+            return layer.compute_all(x) if i < first else self._run_split(i, x, first)
         out = torch.empty_like(x)
         self.mark(-1)
         layer.compute_all(x, out)

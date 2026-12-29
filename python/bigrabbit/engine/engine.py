@@ -128,8 +128,8 @@ def _materialize_loaded_weight_state_dict(
 
 
 class ForwardOutput(NamedTuple):
-    next_tokens_gpu: torch.Tensor
-    next_tokens_cpu: torch.Tensor
+    next_tokens_gpu: torch.Tensor | None
+    next_tokens_cpu: torch.Tensor | None
     copy_done_event: torch.cuda.Event
     speculative_ends: list[int] | None = None
     speculative_state: object | None = None
@@ -137,6 +137,8 @@ class ForwardOutput(NamedTuple):
     speculative_accepted_cpu: torch.Tensor | None = None
     speculative_lengths_cpu: torch.Tensor | None = None
     speculative_cursor: object | None = None
+    readout: list[float | int] | None = None
+    readout_error: tuple[str, str | None] | None = None
 
 
 class Engine:
@@ -401,6 +403,7 @@ class Engine:
         self._fit_prefill(config, shrink=self._runtime_auto and not _elastic_experts(config))
         if _elastic_experts(config):
             self._fill_shared_cache(config)
+        self._plan_readout_tile()
         if self.moe_offload_cache is not None:
             cache = self.moe_offload_cache
             if config.batching_policy == "wave":
@@ -986,6 +989,12 @@ class Engine:
     def _request_budget(self, budget: int) -> int:
         """Exclude the experts' non-reclaimable slots from the common budget."""
         return budget - self.moe_offload_cache.owned_bytes if _elastic_experts(self.config) else budget
+
+    def _plan_readout_tile(self):
+        """Agree on a private prefill size after startup or a runtime cache resize."""
+        budget = self._request_budget(self.runtime.total_bytes)
+        tile = self._capacity(self.config).readout_tile(budget, self.config.max_extend_tokens)
+        self.runtime.limits["readout_tile_tokens"] = self._tp_min(tile)
 
     def _releasable_blocks(self):
         blocks = self.runtime
@@ -1890,6 +1899,7 @@ class Engine:
                 raise RuntimeError(str(error)) from error
             self.runtime.limits = self.runtime_limits = limits
             self._fit_prefill(config)
+            self._plan_readout_tile()
             self.expert_geometry = self._gather_expert_geometry()
         except Exception:
             # A larger failed plan must not price the previously serving geometry out of
@@ -2007,12 +2017,21 @@ class Engine:
         if self.mtp is not None and batch.is_decode_only:
             self.mtp.history_rows += batch.size
 
-        batch_logits = logits[: batch.size]
-        next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
-        next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
-        copy_done_event = torch.cuda.Event()
-        copy_done_event.record(self.stream)
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+        return self._finish_logits(batch, batch.reqs, logits[:batch.size], args)
+
+    def _finish_logits(self, batch: Batch, reqs: list[Req], logits: torch.Tensor,
+                       args: BatchSamplingArgs) -> ForwardOutput:
+        gpu = cpu = values = error = None
+        if batch.prefill_only:
+            if self.config.tp_info.is_primary():
+                values, error = self.ctx.dmi.prefill_readout(batch, reqs, logits)
+        else:
+            self.ctx.dmi.final_logits(batch, reqs, logits)
+            gpu = self.sampler.sample(logits, args).to(torch.int32)
+            cpu = gpu.to("cpu", non_blocking=True)
+        done = torch.cuda.Event()
+        done.record(torch.cuda.current_stream(self.device))
+        return ForwardOutput(gpu, cpu, done, readout=values, readout_error=error)
 
     def prepare_execution_metadata(
         self,
@@ -2270,11 +2289,7 @@ class Engine:
             replay.counts["ar_tokens"] += sum(id(req) in decode for req in selected_reqs)
         if self.cpu_moe_executor is not None:
             self.cpu_moe_executor.raise_if_unhealthy()
-        next_tokens_gpu = self.sampler.sample(logits, selected_args).to(torch.int32)
-        next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
-        copy_done_event = torch.cuda.Event()
-        copy_done_event.record(torch.cuda.current_stream(self.device))
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+        return self._finish_logits(batch, selected_reqs, logits, selected_args)
 
     @torch.inference_mode()
     def _warmup_prefill(self) -> None:

@@ -44,15 +44,14 @@ class PrefillManager:
 
     recomputed_tokens: int = 0
     recompute_wait_ms: float = 0.0
-
-    def _may_park(self, parks: int) -> bool:
-        return parks < self.park and self.parking
+    _after_prefill_only: bool = field(default=False, init=False)
 
     def add_one_req(self, req: UserMsg) -> None:
         self.arrivals += 1
         self.pending_list.append(
             PendingReq(req.uid, req.input_ids, req.sampling_params,
-                       mm_input=getattr(req, "mm_input", None), cache_group=req.cache_group,
+                       mm_input=getattr(req, "mm_input", None),
+                       cache_group=None if req.sampling_params.prefill_only else req.cache_group,
                        arrival=self.arrivals)
         )
 
@@ -68,23 +67,19 @@ class PrefillManager:
             p.arrival > pending.arrival or mid and p.chunked_req is None)]
         self.pending_list.insert(later[0] if later else len(self.pending_list), pending)
 
+    @property
+    def next_pending(self) -> PendingReq | None:
+        return next((p for p in self.pending_list if p.uid not in self.deferred_uids), None)
+
     def next_image_block(self) -> tuple[int | None, int]:
         """Minimum rows needed by the next admission when it begins on a whole-image attention block."""
-        for pending in self.pending_list:
-            if pending.uid in self.deferred_uids:
-                continue
-            image = getattr(pending, "mm_input", None)
-            if image is None or not image.attention_spans:
-                break
-            cursor = (pending.chunked_req.cached_len if pending.chunked_req is not None else
-                      self.resources.cache.match_req(pending).cached_len)
-            rows = image.block_at(cursor)
-            return (pending.uid, rows) if rows else (None, 0)
-        return None, 0
-
-    @property
-    def replaying_oom(self) -> bool:
-        return next((p.oom_replay for p in self.pending_list if p.uid not in self.deferred_uids), False)
+        pending = self.next_pending
+        if pending is None or pending.mm_input is None or not pending.mm_input.attention_spans:
+            return None, 0
+        cursor = (pending.chunked_req.cached_len if pending.chunked_req is not None else
+                  self.resources.cache.match_req(pending).cached_len)
+        rows = pending.mm_input.block_at(cursor)
+        return (pending.uid, rows) if rows else (None, 0)
 
     def schedule_next_batch(
         self,
@@ -98,8 +93,14 @@ class PrefillManager:
     ) -> Batch | None:
         self.resources.cache.poll()
         self.stalled, self.blocked_head, self.short = False, None, False
-        if len(self.pending_list) == 0:
+        head = self.next_pending
+        after_prefill_only, self._after_prefill_only = self._after_prefill_only, False
+        if head is None:
             return None
+        # Alternating isolated and ordinary prefills must still leave a turn for decode.
+        if after_prefill_only and self.decode_manager.runnable:
+            return None
+        prefill_only = head.sampling_params.prefill_only
         # A prompt parked ahead and still prefilling takes free room before newer prompts: it
         # runs on instead of going to the host and coming back.
         for pending in self.pending_list:
@@ -130,11 +131,12 @@ class PrefillManager:
         log_new_tokens = 0
         log_cached_tokens = 0
         starts = parks = 0
-        replay = self.replaying_oom
         for pending_req in self.pending_list:
             if pending_req.uid in self.deferred_uids:
                 continue
-            if pending_req.oom_replay != replay or (replay and reqs):
+            if pending_req is not head and (prefill_only or pending_req.sampling_params.prefill_only):
+                break
+            if pending_req.oom_replay != head.oom_replay or (head.oom_replay and reqs):
                 break
             if allowed_uids is not None and pending_req.uid not in allowed_uids:
                 break
@@ -145,12 +147,12 @@ class PrefillManager:
                 break
             ahead = (pending_req.chunked_req is None and self.admit_limit is not None
                      and starts >= self.admit_limit)
-            if ahead and not self._may_park(parks):
+            may_park = parks < self.park and self.parking and not prefill_only
+            if ahead and not may_park:
                 break
             is_continuation = pending_req.chunked_req is not None
             req = adder.try_admit(pending_req, park=ahead)
-            if (req is None and self.admit_limit is None and not is_continuation
-                    and self._may_park(parks)):
+            if req is None and self.admit_limit is None and not is_continuation and may_park:
                 # A parked prompt leaves before the resident requests need their growth.
                 growth, adder.growth = adder.growth, None
                 req = adder.try_admit(pending_req, park=True)
@@ -205,6 +207,7 @@ class PrefillManager:
             self.park = 0
         if len(reqs) == 0:
             return None
+        self._after_prefill_only = prefill_only
         self.pending_list = chunked_list + [
             p for p in self.pending_list if id(p) not in admitted]
         batch = Batch(reqs=reqs, decode_size=0)

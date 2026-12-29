@@ -21,6 +21,7 @@ from .tokenizer import (
     ErrorReplyMsg,
     INFERENCE_MEMORY_EXHAUSTED,
     PromptAdmittedMsg,
+    ReadoutReplyMsg,
     TokenizeMsg,
 )
 
@@ -42,6 +43,7 @@ __all__ = [
     "ErrorReplyMsg",
     "INFERENCE_MEMORY_EXHAUSTED",
     "PromptAdmittedMsg",
+    "ReadoutReplyMsg",
     "TokenizeMsg",
     "BaseFrontendMsg",
     "BatchFrontendMsg",

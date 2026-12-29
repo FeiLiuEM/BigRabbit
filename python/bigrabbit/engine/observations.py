@@ -88,15 +88,18 @@ class Observations:
     def commit(self, batch, retained, finished):
         steps, cache = [], []
         for req, count in zip(batch.reqs, retained, strict=True):
-            if not count:
+            if count:
+                # The last sampled token hasn't been read by the target yet.
+                end = len(req.input_ids) - 1
+            elif req in finished and not req.aborted and req.sampling_params.prefill_only:
+                end = req.prompt_len
+            else:
                 continue
-            # The last sampled token hasn't been read by the target yet.
-            end = len(req.input_ids) - 1
-            first = end + 1 - count == req.prompt_len
+            first = len(req.input_ids) - count == req.prompt_len
             start = 0 if first else end - count
             steps.append(CommittedRows(req.uid, req.input_ids, start, end, req in finished, req.reused_prefix))
             req.reused_prefix = None
-            if self.full_prompt and (first or req in finished):
+            if count and self.full_prompt and (first or req in finished):
                 cache.append((req, end))
 
         errors, decisions, data = {}, {}, {}

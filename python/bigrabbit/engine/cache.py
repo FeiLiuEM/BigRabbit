@@ -228,6 +228,10 @@ class CacheManager:
     draft_block = 0  # tokens one draft round adds when the window pool is the drafter's
     anchor_windows = False  # a retained tool-call anchor may hold one more window
 
+    @property
+    def readout_chunk_budget(self) -> int:
+        return self.page_units.blocks.limits["readout_tile_tokens"]
+
     def _make_tree(self) -> RadixCache | None:
         if not self.reuse:
             return None
@@ -255,10 +259,13 @@ class CacheManager:
     def _evictable(self, kind: str) -> int:
         return self.tree.evictable[kind] if self.tree is not None else 0
 
+    def _uses_prefix(self, req: PendingReq | Req) -> bool:
+        return self.tree is not None and getattr(req, "cache_group", "") is not None
+
     def match_req(self, req: PendingReq) -> CacheHandle:
         input_len = req.input_len
         assert input_len > 0, "Input length must be greater than 0."
-        if self.tree is None:
+        if not self._uses_prefix(req):
             return CacheHandle(0, None, self.empty)
         keys = _prefix_ids(req, input_len - 1)
 
@@ -410,7 +417,7 @@ class CacheManager:
     def plan_captures(self, req: PendingReq, handle: CacheHandle, *,
                       start: int | None = None) -> List[StateCapture]:
         """The states a freshly admitted request should freeze during its prefill."""
-        if not self.state_cache:
+        if not self.state_cache or not self._uses_prefix(req):
             return []
         start = handle.cached_len if start is None else start
         targets = self.policy.checkpoint_positions(req.prompt_len, start, handle.matched_len)
@@ -1054,7 +1061,7 @@ class CacheManager:
         the tree's pages because the next allocation hands the duplicates to someone else."""
         self.cancel_decode_reservation(req)
         old = req.cache_handle
-        if self.tree is None:
+        if not self._uses_prefix(req):
             # With prefix reuse disabled, the request owns every page.
             self.unlock(old)
             if finished:
@@ -1366,7 +1373,7 @@ class CacheManager:
             return Transfer.NO_ROOM
         self._commit_req(req, finished=False, pause=True)
         start, whole = req.cache_handle.cached_len, align_down(req.cached_len, self.page_size)
-        if (self.tree is not None and start < whole
+        if (self._uses_prefix(req) and start < whole
                 and self.tree.copying(_prefix_ids(req, whole), req.cache_group)):
             return Transfer.WAIT
         units, window = self._tail_units(req, start)
@@ -1499,7 +1506,7 @@ class CacheManager:
             start = req.cache_handle.cached_len
             # Suspension publishes full pages and checkpoints before saving the tail.
             stops = (self._commit_boundaries(req, finished=False, pause=True, end=end)
-                     if self.tree is not None else [])
+                     if self._uses_prefix(req) else [])
             for stop, _, purpose in [*stops, (end, None, OUTPUT)]:
                 if stop <= start:
                     continue

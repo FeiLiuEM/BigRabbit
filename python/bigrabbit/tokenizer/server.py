@@ -23,6 +23,7 @@ from bigrabbit.message import (
     DetokenizeMsg,
     ErrorReplyMsg,
     PromptAdmittedMsg,
+    ReadoutReplyMsg,
     TokenizeMsg,
     UserReply,
 )
@@ -70,17 +71,17 @@ def _put_user_replies(send_frontend: Any, replies: List[UserReply]) -> None:
 def _send_generation_replies(
     send_frontend: Any,
     admitted: List[UserReply],
-    sampled: List[UserReply],
+    outputs: List[UserReply],
     terminal_errors: List[UserReply],
 ) -> None:
     """Preserve the accounting barrier within one tokenizer queue drain.
 
     Scheduler abort acknowledgements are terminal: every already-sampled DetokenizeMsg
     drained alongside them must reach FrontendManager first. Admission messages remain
-    first so per-request usage precedes that request's sampled completion.
+    first so per-request usage precedes that request's completion or readout.
     """
     _put_user_replies(send_frontend, admitted)
-    _put_user_replies(send_frontend, sampled)
+    _put_user_replies(send_frontend, outputs)
     _put_user_replies(send_frontend, terminal_errors)
 
 
@@ -184,8 +185,14 @@ def tokenize_worker(
             error_reply_msg = [m for m in pending_msg if isinstance(m, ErrorReplyMsg)]
             # Cache-rebuild control messages are pure passthrough (no tokenization):
             # CacheRebuildMsg (api -> scheduler) and CacheRebuildResultMsg (scheduler -> api).
+            output_replies: List[UserReply] = []
             for m in pending_msg:
-                if isinstance(m, CacheRebuildMsg):
+                if isinstance(m, ReadoutReplyMsg):
+                    output_replies.append(UserReply(
+                        uid=m.uid, incremental_output="", finished=True,
+                        readout=m.readout, engine_record=m.engine_record,
+                    ))
+                elif isinstance(m, CacheRebuildMsg):
                     send_backend.put(
                         CacheRebuildBackendMsg(
                             request_id=m.request_id,
@@ -223,7 +230,7 @@ def tokenize_worker(
                 isinstance(
                     m,
                     (CacheRebuildMsg, CacheRebuildResultMsg, CacheStatusMsg, ErrorReplyMsg,
-                     PromptAdmittedMsg),
+                     PromptAdmittedMsg, ReadoutReplyMsg),
                 )
                 for m in pending_msg
             )
@@ -231,10 +238,9 @@ def tokenize_worker(
                 len(detokenize_msg) + len(tokenize_msg) + len(abort_msg) + n_control
                 == len(pending_msg)
             )
-            sampled_replies: List[UserReply] = []
             if len(detokenize_msg) > 0:
                 replies = detokenize_manager.detokenize_with_controls(detokenize_msg)
-                sampled_replies = [
+                output_replies.extend(
                     UserReply(
                         uid=msg.uid,
                         incremental_output=reply,
@@ -262,7 +268,7 @@ def tokenize_worker(
                         engine_record=msg.engine_record,
                     )
                     for msg, (reply, controls) in zip(detokenize_msg, replies, strict=True)
-                ]
+                )
 
             # An error reply and a client abort are both terminal for their uid, and neither
             # produces the finished DetokenizeMsg that would release the decode state.
@@ -274,7 +280,7 @@ def tokenize_worker(
             _send_generation_replies(
                 send_frontend,
                 [_prompt_admitted_reply(msg) for msg in prompt_admitted_msg],
-                sampled_replies,
+                output_replies,
                 [_error_reply(msg) for msg in error_reply_msg],
             )
 

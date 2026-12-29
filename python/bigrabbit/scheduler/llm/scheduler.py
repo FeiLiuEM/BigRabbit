@@ -25,6 +25,7 @@ from bigrabbit.message import (
     ErrorReplyMsg,
     ExitMsg,
     PromptAdmittedMsg,
+    ReadoutReplyMsg,
     UserMsg,
 )
 from bigrabbit.utils import (
@@ -282,18 +283,22 @@ class Scheduler(SchedulerIOMixin):
     def _wave_step(self) -> list[ForwardData]:
         executor = self.flow.wave
         if not executor.active and self.prefill_manager.runnable:
+            decode = self.decode_manager.schedule_next_batch()
+            _, required = self._next_image_block()
+            head = self.prefill_manager.next_pending
+            # Prefill-only requests use the same tiles as legacy prefill, independent of
+            # the queue length, wave loans and the set of requests currently decoding.
+            if head is not None and (required > self.prefill_budget or head.sampling_params.prefill_only):
+                batch = self.prefill_manager.schedule_next_batch(
+                    max(required, self.prefill_budget), allowed_uids={head.uid}, max_reqs=1)
+                if batch is not None:
+                    return self._forward_direct_resident_batch(batch)
+                return self.flow.decode(decode) if decode is not None else []
             # Taken before admission rewrites the pending entries' chunk cursors.
             continuation_uids = {
                 pending.uid for pending in self.prefill_manager.pending_list
                 if pending.chunked_req is not None}
-            decode = self.decode_manager.schedule_next_batch()
-            uid, required = self._next_image_block()
-            if required > self.prefill_budget:
-                batch = self.prefill_manager.schedule_next_batch(required, allowed_uids={uid}, max_reqs=1)
-                if batch is not None:
-                    return self._forward_direct_resident_batch(batch)
-                return self.flow.decode(decode) if decode is not None else []
-            if self.prefill_manager.replaying_oom:
+            if head is not None and head.oom_replay:
                 decode = None  # a failed replay must not take another rider back to the queue
             pending_rows = sum(p.input_len - (p.chunked_req.cached_len if p.chunked_req else 0)
                                for p in self.prefill_manager.pending_list)
@@ -301,9 +306,9 @@ class Scheduler(SchedulerIOMixin):
             decoding = self.decode_manager.running_reqs or self.decode_manager.held
             if geometry is None and not (decoding or self._inflight_reqs()):
                 # Nothing runs or drains, so the room cannot grow: the head would wait forever.
-                head = self.prefill_manager.pending_list[0].uid
-                self._fail_request(head, "request does not fit: no prefill tile fits the "
-                                   "execution memory left", self.prefill_manager.abort_req(head))
+                uid = self.prefill_manager.pending_list[0].uid
+                self._fail_request(uid, "request does not fit: no prefill tile fits the "
+                                   "execution memory left", self.prefill_manager.abort_req(uid))
                 return []
             batch = self.prefill_manager.schedule_next_batch(
                 geometry.wave_tokens, incremental_window_prefill=True,
@@ -415,6 +420,7 @@ class Scheduler(SchedulerIOMixin):
         result = Completion(last_data)
         batch, sampled_at_s = result.batch, result.sampled_at
         reply: list[DetokenizeMsg] = []
+        readout_uid = None
         new_finished_reqs: set[Req] = set()
         for i, req in enumerate(batch.reqs):
             if isinstance(req, ChunkedReq):
@@ -424,6 +430,11 @@ class Scheduler(SchedulerIOMixin):
             if req in suppressed_finished_reqs or not self.flow.results.can_emit(req):
                 continue
             if req.aborted:
+                new_finished_reqs.add(req)
+                continue
+            if req.sampling_params.prefill_only:
+                readout_uid = req.uid
+                self._primary_prefill_tokens.pop(readout_uid, None)
                 new_finished_reqs.add(req)
                 continue
             tokens = result.tokens(i)
@@ -441,6 +452,8 @@ class Scheduler(SchedulerIOMixin):
             result.rollback[i] = j + 1 != len(tokens)
 
         values = self.flow.results.commit(result, new_finished_reqs)
+        if readout_uid is not None and result.output.readout_error is not None:
+            result.errors.setdefault(readout_uid, result.output.readout_error)
         # Aborted requests send no message here; their acknowledgement carries the record.
         terminal = {msg.uid for msg in reply if msg.finished} | result.errors.keys()
         target = self.control.target() if terminal and self.control is not None else None
@@ -487,8 +500,13 @@ class Scheduler(SchedulerIOMixin):
                 m.swa_total_tokens = swa_total
                 m.gpu_mem_bytes = mem
         self._report(batch, used, total, mamba_slots, swa_tokens)
-        self.send_result(reply + [ErrorReplyMsg(uid, error, code=code, engine_record=records[uid])
-                                  for uid, (error, code) in result.errors.items()])
+        if readout_uid is not None and readout_uid not in result.errors:
+            record = self._engine_record(readout_uid)
+            if self.config.tp_info.is_primary():
+                self.send_result([ReadoutReplyMsg(readout_uid, result.output.readout, record)])
+        else:
+            self.send_result(reply + [ErrorReplyMsg(uid, error, code=code, engine_record=records[uid])
+                                      for uid, (error, code) in result.errors.items()])
         return new_finished_reqs
 
     def _report(self, batch: Batch, used: int, total: int, mamba_slots, swa_tokens,
@@ -679,7 +697,7 @@ class Scheduler(SchedulerIOMixin):
             return
         input_len, max_seq_len = len(msg.input_ids), self.flow.max_seq_len
         max_output_len = max_seq_len - input_len
-        if max_output_len <= 0:
+        if max_output_len < (0 if msg.sampling_params.prefill_only else 1):
             # Clients recognize this text even when their protocol omits the error code.
             error = (f"prompt is too long for the {max_seq_len}-token limit. "
                      f"{input_len} input tokens leave no room for generation. "

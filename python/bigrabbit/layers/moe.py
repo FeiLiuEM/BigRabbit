@@ -456,7 +456,7 @@ class OffloadMoELayer(MoELayer):
             resident = True
         split = None
         # An executor without submit_rows keeps the GPU prefill path.
-        if (not resident and self.expert_method.prefill_skips_empty_routes
+        if (not resident and not batch.fetch_all_experts and self.expert_method.prefill_skips_empty_routes
                 and hasattr(cache.cpu_executor, "submit_rows")):
             split = cache.prefill_cpu_split(self.layer_id, topk_ids)
         if split is not None:

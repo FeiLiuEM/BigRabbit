@@ -63,6 +63,13 @@ class DetokenizeMsg(BaseTokenizerMsg):
 
 
 @dataclass
+class ReadoutReplyMsg(BaseTokenizerMsg):
+    uid: int
+    readout: list[float]
+    engine_record: dict | None = None
+
+
+@dataclass
 class PromptAdmittedMsg(BaseTokenizerMsg):
     """Scheduler -> tokenizer accounting signal for an admitted prompt.
 

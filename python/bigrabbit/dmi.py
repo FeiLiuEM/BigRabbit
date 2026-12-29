@@ -10,6 +10,8 @@ import torch
 
 from bigrabbit.core import Batch, Req, get_global_ctx
 from bigrabbit.distributed import DistributedCommunicator
+from bigrabbit.message import INFERENCE_MEMORY_EXHAUSTED
+from bigrabbit.readouts import readouts
 from bigrabbit.third_party.dmi.hooks.point import HookPoint
 from bigrabbit.third_party.dmi_bigrabbit.layout import device_rows_layout, rows_layout, terminal_layout
 
@@ -143,6 +145,33 @@ class DMI:
         rows = event.layout().real_rows if packed else len(reqs)
         if rows:
             self.emit(event, logits[:rows])
+
+    def prefill_readout(self, batch, reqs, logits):
+        name, args = reqs[0].sampling_params.readout
+        values = error = None
+
+        def collect(event, tensor):
+            nonlocal values, error
+            layout = event.layout()
+            if layout.token_ranges[0][1] != layout.prompt_lengths[0]:
+                return
+            try:
+                result = readouts()[name].compute(tensor[layout.dim0_offsets[0]], **args)
+                if result.ndim != 1 or result.is_complex():
+                    raise TypeError("expected a vector of real readout values")
+                # Materialize inside the plugin error boundary, before committing the request.
+                values = result.to_dense().tolist()
+            except (torch.OutOfMemoryError, MemoryError):
+                # Only rank zero runs the consumer, after gathering the target vocabulary.
+                error = ("Insufficient memory for readout.", INFERENCE_MEMORY_EXHAUSTED)
+            except ValueError as exc:
+                error = (str(exc) or f"Invalid arguments for {name}", None)
+            except Exception as exc:
+                error = (f"{name} readout failed: {exc}", "readout_failed")
+
+        with self.listen("final_logits", -1, collect):
+            self.final_logits(batch, reqs, logits)
+        return values, error
 
 
 @contextmanager
