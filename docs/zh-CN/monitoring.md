@@ -10,7 +10,7 @@ br ctl requests --since 0 --limit 100
 curl http://127.0.0.1:1919/v1/stats
 ```
 
-计数器按服务进程独立统计，重启后清零。健康检查、统计查询、缓存查询和 `/v1/messages/count_tokens` 都不计入生成请求。
+计数器按服务进程独立统计，重启后清零。健康检查、统计查询、缓存查询和 `/v1/messages/count_tokens` 都不计入[请求统计](#请求及其结果)。
 
 后端进程报告致命异常时，`GET /health` 立即返回 `status: "error"` 和原因。
 尚未发送响应头的生成请求返回 HTTP 503。已开始的流会保留原 HTTP 状态码，按对应协议发送错误事件后结束。
@@ -80,7 +80,7 @@ curl http://127.0.0.1:1919/v1/stats
 | `requests.active` | 整数 | 已提交到引擎且仍在等待最终回复的请求数（`running + queued`）。 | 始终可用 |
 | `requests.running` | 整数 | 可运行或正在执行的引擎请求数。 | 始终可用 |
 | `requests.queued` | 整数 | 正在分词、等待或暂停的请求数。 | 始终可用 |
-| `requests.completed` | 整数 | 已结束的 HTTP 生成响应数，包含所有结果。 | 始终可用 |
+| `requests.completed` | 整数 | 已结束的生成、打分和插件 HTTP 请求数，包含所有结果。 | 始终可用 |
 | `requests.successful`、`.rejected`、`.failed`、`.cancelled` | 整数 | 各类 HTTP 请求结果的计数，详见[请求及其结果](#请求及其结果)。 | 始终可用 |
 | `requests.p95_ms` | 整数，毫秒 | 与 `latency.e2e_ms.p95` 相同。 | 始终可用 |
 | `requests.ttft_mean_ms` | 整数，毫秒 | `latency.ttft_ms.mean` 四舍五入到整数。 | 始终可用 |
@@ -308,17 +308,17 @@ DSH 占用当前终端时，请另开一个终端。若找不到 `br`，请按[�
 `running` 统计可运行或正在执行的请求，`queued` 包含正在分词、等待或暂停的请求。
 每份统计快照都满足 `active = running + queued`。状态以工作进程的最新报告为准。
 
-每个 HTTP 生成响应结束时，服务端对请求结果计数一次。
+服务端在每个 HTTP 响应结束时记录一次结果，校验失败也计入统计。
 
-- `successful` 表示响应正常结束，未发生生成错误。
+- `successful` 表示响应正常结束，未发生错误。
 - `rejected` 表示 HTTP 4xx，或请求尚未提交到引擎就返回 503（例如模型仍在加载）。
 - `failed` 表示发生生成错误、流式传输错误、服务端错误或工作进程故障。被 Safety 中止的轮次一律计为 `failed`，无论是流式（先返回 HTTP 200，再发出错误事件）还是非流式（HTTP 400），其 `error` 均以 `safety_halted` 开头。
 - `cancelled` 表示客户端断开连接或请求被中止。
 - `completed` 是以上四类结果的总数，包含未成功的请求。
 
-统计覆盖 `/v1/chat/completions`、`/v1/completions`、`/v1/messages`、`/v1/responses` 和 `/generate`，也包含校验失败的请求。
-前四个接口同时支持流式和非流式响应，`/generate` 始终使用流式响应。
-非流式 Completions 请求可以包含多条提示词。它们的 token 数合并到一条 HTTP 记录里，只计一次结果，而 active/queued/running 按引擎请求数统计。流式 Completions 只接收一条提示词。
+统计覆盖 `/v1/chat/completions`、`/v1/completions`、`/v1/messages`、`/v1/responses`、`/generate` 以及[打分和插件接口](#打分和插件)。
+前四个接口支持流式和非流式响应，`/generate` 始终使用流式响应，打分和插件只返回非流式 JSON。
+非流式 Completions、打分和插件请求都可以包含多条提示词。它们的 token 数合并到一条 HTTP 记录里，只计一次结果，而 `active`、`queued`、`running` 按引擎请求数统计。流式 Completions 只接收一条提示词。
 
 `GET /v1/requests?since=0&limit=100` 返回 `instance_id`（与 `/v1/stats` 相同）、`entries` 和 `next_cursor`。
 用返回的游标继续轮询即可读取后续记录。内存中只保留最近 512 条，游标和各类结果的累计计数器会继续增长。
@@ -334,7 +334,7 @@ DSH 占用当前终端时，请另开一个终端。若找不到 `br`，请按[�
 | `outcome`、`error` | 结果分类见上文。`error` 记录生成错误，或 4xx/5xx 错误响应体中的消息（最多 200 个字符，校验失败时为校验详情）。无错误时为 null。 |
 | `duration_ms`、`ttft_ms` | 单位为毫秒，取整数，详见[延迟](#延迟)。没有输出时 `ttft_ms` 为 null。 |
 | `decode_ms`、`decode_tps`、`prefill_tokens`、`prefill_ms`、`prefill_tps`、`prefill_compute_tps` | 各阶段的耗时、处理量和速率，详见[单个请求的处理速度](#单个请求的处理速度)。 |
-| `id` | 响应体的 `id`，分别为 `chatcmpl-…`（Chat）、`cmpl-…`（Completions）、`msg_…`（Messages）、`resp_…`（Responses）。`/generate` 和分配 ID 前就被拒绝的请求为 null。ID 在同一个 `instance_id` 内唯一。 |
+| `id` | 响应体的 `id`，分别为 `chatcmpl-…`（Chat）、`cmpl-…`（Completions）、`msg_…`（Messages）、`resp_…`（Responses）。`/generate`、打分、插件和分配 ID 前就被拒绝的请求为 null。ID 在同一个 `instance_id` 内唯一。 |
 | `engine_pending` | 只有仍可能收到 `engine` 报告时才为 true，即本次请求至少有一个生成任务已到达引擎，但最终回复尚未到达，例如已取消但尚未收到取消确认。所有最终回复都已到达时为 false（`engine` 已填入，分词器出错或后端退出时可能为 null）。从未到达引擎的请求（被拒绝，或交给引擎前已取消）也为 false。`engine_pending` 为 false 后，记录不再变化。 |
 | `client_id` | 客户端为请求指定的 ID，取自 Chat Completions 请求顶层的可选字符串 `bigrabbit_client_id`，其余情况为 null。`br launch dsh` 会在智能体的每一步发送一个 ID，详见 [DSH 中的指标](cli.md#dsh)。 |
 | `prompt_tokens` | 已接纳的完整输入，含缓存命中。 |
@@ -349,7 +349,7 @@ DSH 占用当前终端时，请另开一个终端。若找不到 `br`，请按[�
 `ttft_ms` 计到 HTTP 前端收到首个 token（Safety 可能将其暂存到本轮放行），`duration_ms` 计到整个请求结束。
 客户端还需等到首个增量片段送达，才会记录自己的首片段延迟。
 
-每个生成响应结束时，服务端都会打印一行日志，内容与 `br ctl requests` 输出的单条记录相同。
+每个纳入统计的响应结束时，服务端都会打印一行日志，内容与 `br ctl requests` 输出的单条记录相同。
 
 ```text
 request chatcmpl-12 successful status 200  input 76492  cached 76224 (99.65%)  computed 268  output engine 2089 released 2089  |  prefill 173 ms 1551 computed tok/s  decode 17562 ms 119 tok/s  |  first engine 950 ms  first frontend 18433 ms  total 18457 ms  |  aimd target 5  |  paused 0 restored 0 recompute 0  graph 2050 eager 0  drafts accepted 70/100
@@ -360,6 +360,24 @@ request chatcmpl-12 successful status 200  input 76492  cached 76224 (99.65%)  c
 HTTP 状态码和请求结果分别记录。流式响应可能先发出 HTTP 200，随后失败或被取消。未发送响应头时，状态码为 null。
 已取消的记录保留 HTTP 响应结束前观察到的 token 处理量，此后只补填 `engine` 报告。
 后续上报的工作量仍会增加全局计数器，因此将最近的请求记录相加，结果未必等于服务启动以来的累计值。
+
+## 打分和插件
+
+[`POST /v1/score`](logit-readouts.md#给下一个-token-打分) 和已注册的[插件接口](logit-readouts.md#写一个插件)（默认为 `POST /v1/readouts/{name}`）只处理提示词，不生成 token。
+
+- 在 `/v1/requests` 中按 `path` 查找记录，用 `duration_ms` 查看总耗时。请求成功时，`prompt_tokens` 表示输入量，`prefill_tokens` 表示实际计算的行数。`cached_prompt_tokens` 和 `completion_tokens` 均为 0。
+- 首 token 延迟（`ttft_ms`）、`engine.first_token_ms` 以及单条请求的预填和解码耗时、速率均为 null。这些请求计入 `latency.e2e_ms`，不计入 `latency.ttft_ms`。
+
+比较分数时，请在启动服务或调整缓存大小后，查看 `GET /v1/cache/status` 返回的 `prefix_cache.runtime.readout_tile_tokens`。它是打分和插件请求每次预填的 token 上限，可能小于普通生成的 `prefill_tile_tokens`。更长的提示词会分块处理。
+
+```bash
+curl -sS http://127.0.0.1:1919/v1/cache/status |
+  python3 -c '
+import json, sys
+runtime = json.load(sys.stdin)["prefix_cache"]["runtime"]
+for key in ("readout_tile_tokens", "prefill_tile_tokens"):
+    print(key, runtime[key])'
+```
 
 ## 单个请求的处理速度
 
@@ -385,14 +403,15 @@ MTP 一次生成的多个 token 共用同一个观测时间。若只输出一个
 
 ## 响应用量中的缓存命中数
 
-默认启用 `--enable-cache-report`。无论流式还是非流式响应，每次生成最终返回的用量都会明确给出前缀缓存命中的 token 数，即使命中数为 0 也会显示。
-可用 `--no-enable-cache-report` 关闭。
+默认启用 `--enable-cache-report`。下表中的生成接口返回用量时，会明确给出前缀缓存命中的 token 数，即使命中数为 0 也会显示。
 
 | 接口 | 开启（默认） | 关闭（`--no-enable-cache-report`） |
 |---|---|---|
 | `/v1/chat/completions`、`/v1/completions` | `usage.prompt_tokens` 为完整输入量，含缓存命中。`usage.prompt_tokens_details.cached_tokens` 为命中数 | 不返回 `prompt_tokens_details` |
 | `/v1/responses` | `usage.input_tokens` 为完整输入量。`usage.input_tokens_details.cached_tokens` 为命中数 | `input_tokens_details.cached_tokens` 为 0 |
 | `/v1/messages` | `usage.input_tokens` 为未命中的输入量。`usage.cache_read_input_tokens` 为命中数 | `input_tokens` 为完整输入量，不返回 `cache_read_input_tokens` |
+
+[打分和插件](#打分和插件)请求成功时，用量中只有 `usage.prompt_tokens` 和 `usage.total_tokens`，两者都等于所有提示词的输入 token 总数，不受缓存报告开关影响。
 
 流式响应只在结束时发送一次用量。
 Chat 和 Completions 仅在请求设置了 `stream_options.include_usage: true` 时才发送，放在 `choices` 为空的最后一个分块中。

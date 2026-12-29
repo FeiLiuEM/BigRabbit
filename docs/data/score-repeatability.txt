@@ -1,0 +1,59 @@
+RTX 4090 24 GiB · Qwen4-35B-A3B UD-Q4_K_XL · active Safety
+br serve --model "$BR_MODEL" --max-seq-len-override 131072 --moe-backend hybrid
+python3 docs/examples/verify_score.py http://127.0.0.1:1919
+
+Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf  backend=hybrid  readout_tile_tokens=8192
+Prefixed ticket  token_ids=[33, 32, 33]  logprobs=[-4.62551212310791, -1.5005123615264893, -4.62551212310791]
+prefix reuse: input=408  cached=384  prefill=24  output=1
+after generation: requests=1  max_abs_diff=0.0
+Short ticket  token_ids=[33, 32, 33]  logprobs=[-3.0220229625701904, -1.3345229625701904, -3.0220229625701904]
+serial: requests=3  max_abs_diff=0.0
+concurrent: requests=4  max_abs_diff=0.0
+  common HTTP interval=196.714 ms
+before probes: running=1  computed_prefill=0
+load: input=100000  cached=0  prefill=100000  output=256
+load probes: requests=4  max_abs_diff=0.0
+  common HTTP interval=22983.445 ms
+  completed_before_generation_end=4/4
+after load: requests=1  max_abs_diff=0.0
+
+Request history for this check, in completion order (selected fields)
+path,prompt_tokens,cached_prompt_tokens,prefill_tokens,completion_tokens,duration_ms,outcome
+/v1/score,408,0,408,0,228,successful
+/v1/completions,384,0,384,1,613,successful
+/v1/completions,408,384,24,1,232,successful
+/v1/score,408,0,408,0,2405,successful
+/v1/score,24,0,24,0,923,successful
+/v1/score,24,0,24,0,172,successful
+/v1/score,24,0,24,0,173,successful
+/v1/score,24,0,24,0,173,successful
+/v1/score,24,0,24,0,196,successful
+/v1/score,24,0,24,0,378,successful
+/v1/score,24,0,24,0,565,successful
+/v1/score,24,0,24,0,749,successful
+/v1/score,24,0,24,0,22982,successful
+/v1/score,24,0,24,0,23195,successful
+/v1/score,24,0,24,0,25977,successful
+/v1/score,24,0,24,0,26168,successful
+/v1/completions,100000,0,100000,256,28968,successful
+/v1/score,24,0,24,0,167,successful
+
+Cumulative prefill expert transfer bytes before and after the long request and four probes
+prefill_h2d_bytes_total,79560130560,145251655680
+
+python3 docs/examples/verify_score.py http://127.0.0.1:1919 --tokens 8192
+
+Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf  backend=hybrid  readout_tile_tokens=8192
+Prefixed ticket  token_ids=[33, 32, 33]  logprobs=[-4.62551212310791, -1.5005123615264893, -4.62551212310791]
+prefix reuse: input=408  cached=384  prefill=24  output=1
+after generation: requests=1  max_abs_diff=0.0
+Short ticket  token_ids=[33, 32, 33]  logprobs=[-3.0220229625701904, -1.3345229625701904, -3.0220229625701904]
+serial: requests=3  max_abs_diff=0.0
+concurrent: requests=4  max_abs_diff=0.0
+  common HTTP interval=157.236 ms
+before probes: running=1  computed_prefill=0
+load: input=8192  cached=0  prefill=8192  output=256
+load probes: requests=4  max_abs_diff=0.0
+  common HTTP interval=2044.785 ms
+  completed_before_generation_end=4/4
+after load: requests=1  max_abs_diff=0.0

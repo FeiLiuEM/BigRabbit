@@ -298,13 +298,33 @@ read by that worker. Prefix hits alone do not identify where the payload lives.
 | `--tool-call-parser` | auto | Tool-call format; Flash-Next resolves to `qwen3_coder` |
 | `--reasoning-parser` | auto | Splits reasoning into `reasoning_content`; Flash-Next resolves to `qwen3`; `off` disables. Muse Glimmer 1.5 accepts only `auto` and `off`, and `off` omits its reasoning from replies |
 | `--thinking-budget-ratio` | 0.75 | [Muse Glimmer 1.5](models.md#reasoning-and-tool-calls) applies this share to all output caps, including short replies. The transition to the answer uses six tokens from the remaining space. Other models reserve 25% by default at caps of 2,048 or more, 512 tokens at 1,024–2,047 and nothing below 1,024. Set the ratio to 0 to disable automatic limits. A chat or completion request can override the ratio with `thinking_budget` in tokens. |
-| `--enable-cache-report` / `--no-enable-cache-report` | on | Report prefix-cache hits in each response's usage block, a miss as an explicit 0 (on `/v1/messages`, `input_tokens` then excludes the cached prefix); see [usage](monitoring.md#cache-hits-in-response-usage). Reporting only: reuse is the same either way |
+| `--enable-cache-report` / `--no-enable-cache-report` | on | Report prefix-cache hits (including 0) in [usage](monitoring.md#cache-hits-in-response-usage) for Chat Completions, Completions, Responses and Messages. With reporting on, Messages excludes hits from `input_tokens`. This flag has no effect on cache reuse, scoring or plugin responses. |
 
 The server returns HTTP 400 and names the parameter for these unsupported options.
 
 - Nonzero `presence_penalty` or `frequency_penalty` in Chat Completions and Completions.
 - Forced tool calls, including `tool_choice: "required"` or a named function in Chat Completions and Responses, and `{"type":"any"}` or `{"type":"tool"}` in Messages. Use `auto` or `none`.
 - `parallel_tool_calls: false` in Chat Completions and Responses, or `tool_choice.disable_parallel_tool_use: true` in Messages.
+
+### Score the next token
+
+BigRabbit's local `POST /v1/score` extension compares candidates for the same next token without generating a reply. A running text server needs no DMI client or extra flags.
+
+```bash
+curl -sS http://127.0.0.1:1919/v1/score \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A = billing. B = delivery.\nTicket: I was charged twice.\nAnswer with A or B.\n","token_ids":[32,33]}'
+```
+
+Here 32 and 33 encode A and B on Qwen4. [Check the IDs](logit-readouts.md#find-the-right-token-ids) with the served tokenizer. Send the exact text to score, including any chat template. Each entry in `results[0].logprobs` contains a `token_id` and its natural `logprob` over the **full vocabulary**, in the order supplied. Repeated IDs are preserved. Usage counts input tokens only.
+
+For a batch, send `"prompt":["first","second"],"token_ids":[[32,33],[42]]`. Supply 1–64 nonempty text prompts and 1–256 IDs per prompt.
+
+To add a custom calculation, [install a plugin](logit-readouts.md#write-a-plugin) in the Python environment that runs `br` and restart the server. Its default route is `POST /v1/readouts/{name}`, where `name` is the plugin's `bigrabbit.readouts` entry point name.
+
+Scoring and plugins prefill each prompt separately without prefix reuse. Generation keeps its usual batching and prefix cache. When comparing scores, keep the checkpoint, hardware and chunk size fixed. Check [`prefix_cache.runtime.readout_tile_tokens`](monitoring.md#scoring-and-plugins) in `GET /v1/cache/status` for the effective limit.
+
+[DMI guide](dmi.md) · [AnyJev adapter](logit-readouts.md#use-an-anyjev-backend) · [Coding assistant templates](dmi-extensions.md)
 
 ## br shell
 

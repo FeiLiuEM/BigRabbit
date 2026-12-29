@@ -91,12 +91,19 @@ draft rows fit in the same chunk. The next round always starts a new selection.
 
 ## Request monitoring
 
-The [Safety plan](safety.md#start) selects which layers to observe. The
-[DMI adapter](../python/bigrabbit/safety/dmi.py) transfers observations from
-the GPU to the host. [MISO](../python/bigrabbit/safety/miso.py) scores the
-retained tokens and [SafeServe](../python/bigrabbit/safety/safeserve.py)
-applies the configured policies. A reused prefix can carry cached observations
-alongside its KV pages.
+Each model worker owns one [DMI session](dmi.md). Its
+hook registry maps target rows to requests and positions. The primary
+worker publishes observations for both [Safety](safety.md#start) and
+[logit readouts](logit-readouts.md).
+
+- Readouts compute on the GPU after the target forward or graph replay,
+  before forced tokens and sampling. Only the requested values return to
+  the host. The vocabulary tensor stays on the device.
+- Safety registers selected layers and opens a single [native ring](../python/bigrabbit/engine/dmi_ring.py).
+  Hidden rows, GPU probe scores and attention data use this ring.
+  [MISO](../python/bigrabbit/safety/miso.py) scores retained tokens and
+  [SafeServe](../python/bigrabbit/safety/safeserve.py) applies the configured
+  policies. A reused prefix can carry cached observations alongside its KV pages.
 
 In active mode the server holds output until review completes. If a user
 rejects a tool call in DSH, the [next matching request](safety.md#replay-after-rejection)

@@ -1,0 +1,9 @@
+{
+  "mode": "monitor",
+  "report": "observations.jsonl",
+  "attention_layers": [15],
+  "probes": [
+    {"name": "channel0", "kind": "layer_probe:Channel",
+     "scope": "all", "weights": "channel.npz", "threshold": 0.0}
+  ]
+}

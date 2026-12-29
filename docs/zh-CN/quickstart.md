@@ -81,11 +81,13 @@ curl http://127.0.0.1:1919/v1/chat/completions \
 
 大白兔同时支持 OpenAI 和 Anthropic 的客户端。把客户端的基础 URL 指向本机服务即可。
 
-- **OpenAI** 支持 `/v1/chat/completions`、`/v1/responses` 和 `/v1/models`。
+- **OpenAI** 支持 `/v1/chat/completions`、`/v1/completions`、`/v1/responses` 和 `/v1/models`。
 - **Anthropic** 支持 `/v1/messages` 和 `/v1/messages/count_tokens`。
 - **原始提示词** 可直接发给 `POST /generate`。该接口不套用聊天模板，使用贪心解码，接受 `{"prompt": ..., "max_tokens": N, "ignore_eos": false}`，以 `data: {"text": ...}` 事件流返回结果。命令行可使用 `br ctl generate`。
 
 请求参数和限制见 [API 行为](cli.md#api-行为)。
+
+大白兔的本地扩展接口 [`POST /v1/score`](logit-readouts.md#给下一个-token-打分) 可以比较下一个 token 的候选概率，不生成文本。另见[自定义 DMI 插件](logit-readouts.md#写一个插件)和[编程助手接入模板（英文）](../dmi-extensions.md)。
 
 ## 在终端对话
 

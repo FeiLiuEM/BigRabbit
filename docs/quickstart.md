@@ -100,13 +100,15 @@ curl http://127.0.0.1:1919/v1/chat/completions \
   }'
 ```
 
-BigRabbit serves the OpenAI API (`/v1/chat/completions`, `/v1/responses`,
+BigRabbit serves the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
 `/v1/models`) and the Anthropic API (`/v1/messages`,
 `/v1/messages/count_tokens`), so a client library for either works by pointing
 its base URL at the server. `POST /generate` takes a raw prompt without a chat
 template (`{"prompt": ..., "max_tokens": N, "ignore_eos": false}`, greedy decoding)
 and streams `data: {"text": ...}` events; `br ctl generate` wraps it. See [API behaviour](cli.md#api-behaviour)
 for request options and limits.
+
+BigRabbit's local [`POST /v1/score`](logit-readouts.md#score-the-next-token) extension compares next-token probabilities without generating text. See [custom DMI plugins](logit-readouts.md#write-a-plugin) and [templates for coding assistants](dmi-extensions.md).
 
 ## Chat in the terminal
 
