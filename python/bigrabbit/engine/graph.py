@@ -66,7 +66,7 @@ class _GraphCapture:
     def replay(self, batch, model, timing=None):
         with model.host_table_replay(self.batch):
             if self.batch.observations:
-                get_global_ctx().observer.prepare_replay(batch, self.batch.observations)
+                get_global_ctx().dmi.prepare_replay(batch, self.batch.observations)
             if timing:
                 timing[0].record()
             self.graph.replay()

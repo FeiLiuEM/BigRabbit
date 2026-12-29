@@ -411,7 +411,7 @@ class SpeculativeDecoder:
 
             graphs = self.engine.graph_runner.speculative
             defer = (not window.in_wave and draft.history is None and not self.drafter.uses_target_state
-                     and self.engine.ctx.observer is None and graphs is not None and graphs.by_rows
+                     and self.engine.ctx.dmi.consumer is None and graphs is not None and graphs.by_rows
                      and graphs.covers_verify(1, lengths[0] + 1))
             return prepare_one(verify, batch.query_lengths_device, draft, self.engine,
                                self.table.token_pool, P_MIN, defer=defer)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from functools import partial
 import json
 import logging
 from queue import SimpleQueue
@@ -63,27 +64,23 @@ class Monitor:
         self._report_error = None
         self.timing = dict.fromkeys(("commits_total", "commit_ms_total", *(f"{p}_ms_total" for p in PHASES)), 0)
 
-    def bind(self, device):
+    def bind(self, device, dmi):
         from .miso import Executor
 
         config = self.config
         self.projection = Projection(config.probes, device)
         config.report.parent.mkdir(exist_ok=True, parents=True)
         config.report.open("a").close()
-        self.executor = Executor(self.records, config.probes, self.projection, device)
-        return self.projection.layers
+        ring = dmi.open_ring(device, lambda layout: self.executor.on_verify(layout))
+        self.executor = Executor(self.records, config.probes, self.projection, ring)
+        capture = partial(self.projection.capture, ring)
+        for layer in self.projection.layers:
+            dmi.subscribe("resid_pre", layer, capture)
+        for layer in self.attention_layers:
+            dmi.subscribe("qsa_pages", layer, ring.capture)
 
     def bind_tokenizer(self, tokenizer, parser):
         self.roles = bind_roles(self.config, tokenizer, parser, self.reasoning_parser)
-
-    def input(self, batch, layer, hidden, ends):
-        self.projection.capture(self.executor.transport, batch, layer, hidden, ends)
-
-    def attention(self, batch, layer, rows, terminal):
-        self.executor.transport.capture(batch, layer, rows, terminal, attention=True)
-
-    def prepare_replay(self, batch, hooks):
-        self.executor.transport.prepare(batch, hooks)
 
     def _enqueue(self, report):
         with self._writer_lock:
@@ -152,7 +149,7 @@ class Monitor:
                 record = r.record
                 try:
                     prefixes[step.uid] = record.commit(step, r)
-                    if record.gate is not None or record.assessment:
+                    if record.completion and (record.gate is not None or record.assessment):
                         decisions[step.uid] = record.publish, record.assessment
                 except Halt as exc:
                     errors[step.uid] = str(exc), "safety_halted"
@@ -221,7 +218,7 @@ class Record:
         try:
             r.inputs, r.data = self.rows.inputs(
                 self.monitor.projection, step.start, step.end, step.finished, step.prefix)
-            if layers:
+            if layers and len(step.tokens) > self.prompt:
                 r.query = max(step.start, self.prompt - 1)
                 r.blocks = self.rows.attention(layers, r.query, step.end)
         except Exception as exc:
@@ -270,6 +267,9 @@ class Record:
                 {name: r.binding.spec.threshold for name, r in self.reports.items()}, self.attention,
                 images=self.images, prompt_roles=self.prompt_roles),
                 self.monitor.roles.tokenizer, active=self.gate is not None)
+            if len(tokens) == self.prompt:
+                self.verdicts = self.turn.verdicts
+                return
             # A replacement can use another tool. Recheck every output, not only same-name calls.
             for name, denied in self.rejected_calls.items():
                 self.turn.reject(name, denied)

@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from bigrabbit.kvcache.linear_state_pool import LinearStatePool
     from bigrabbit.moe import BaseMoeBackend
     from bigrabbit.moe.offload_cache import OffloadMoeCache
-    from bigrabbit.engine.observations import Observations
+    from bigrabbit.dmi import DMI
 
 
 @dataclass(frozen=True)
@@ -271,7 +271,7 @@ class Batch:
 @dataclass
 class Context:
     page_size: int
-    observer: Observations | None = None
+    dmi: DMI | None = None
     # NOTE: this table always treat page_size = 1
     page_table: torch.Tensor = field(init=False)
     attn_backend: BaseAttnBackend = field(init=False)

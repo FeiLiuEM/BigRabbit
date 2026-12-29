@@ -1,6 +1,7 @@
 """Join BigRabbit's committed ranges and prefix hits to the MISO consumer."""
 from __future__ import annotations
 
+from collections import defaultdict
 from math import inf
 
 import numpy as np
@@ -9,21 +10,20 @@ import torch
 from bigrabbit.third_party.miso.callback import ProbeWorker, reads_logit
 from bigrabbit.third_party.miso.probes import Slice
 
-from . import _dmi
-from .dmi import Transport
 from .probes import RESID, Callback
 
 _SOURCES = {RESID: "hidden", RESID + "_head": "linear", "blocks.attn.hook_qsa_pages": "attention"}
 
 
 class Executor:
-    def __init__(self, records, probes, projection, device):
+    def __init__(self, records, probes, projection, ring):
         self.records = records
-        queue = _dmi.BatchQueue()
+        self.ring = ring
+        self.rounds = defaultdict(dict)
         self.declarations = {p.spec.name: p.declaration(projection.columns) for p in probes}
         self.worker = ProbeWorker(
             [p.program for p in probes], declarations=self.declarations,
-            ring_sink=queue, batch_sink=True, speculative=True,
+            ring_sink=ring.sink, batch_sink=True, speculative=True,
             stage_rows=self._stage, on_score=self._receive,
         )
         self.worker.admit_capture_inventory({
@@ -36,8 +36,13 @@ class Executor:
         self.linear = {p.spec.name: [(p.key(layer), projection.columns[layer][p.spec.name]) for layer in p.layers]
                        for p in built_in}
         self.linear_programs = [p.program for p in built_in]
-        self.transport = Transport(queue, device, records)
         self.worker.start()
+
+    def on_verify(self, layout):
+        # A verify launched before cancellation must not recreate a retired round.
+        for uid, (start, end) in zip(layout.uids, layout.token_ranges):
+            if uid in self.records:
+                self.rounds[uid][start] = end - start
 
     def _stage(self, hooks, rows):
         # Stop trimming and prefix restore must both happen before a stateful
@@ -62,7 +67,6 @@ class Executor:
             record.reports[event.probe].receive(event)
 
     def close(self):
-        self.transport.close()
         self.worker.stop()
 
     def start(self, uid, prompt):
@@ -72,12 +76,12 @@ class Executor:
 
     def drain(self):
         """Deliver the rows of every forward launched so far, also those of finished requests."""
-        self.transport.drain(retiring=True)
+        self.ring.drain(retiring=True)
         self.worker.wait_for_scores(timeout=None)
 
     def cancel(self, uid):
-        self.transport.drain(retiring=True)
-        self.transport.rounds.pop(uid, None)
+        self.ring.drain(retiring=True)
+        self.rounds.pop(uid, None)
         # Retire the MISO state without publishing a partial pooled verdict.
         self.worker.select(str(uid), ())
         self.worker.finalize_request(str(uid), valid=False)
@@ -85,10 +89,10 @@ class Executor:
 
     def run(self, steps, score):
         for step in steps:
-            proposed = self.transport.rounds.get(step.uid, {}).pop(step.start, None)
+            proposed = self.rounds.get(step.uid, {}).pop(step.start, None)
             if proposed is not None:
                 self.worker.on_speculative_commit(str(step.uid), step.start, proposed, step.end - step.start)
-        self.transport.drain()
+        self.ring.drain()
         self.worker.wait_for_scores(timeout=None, on_ready=score)
 
     def scopes(self, record):
@@ -178,7 +182,7 @@ class Executor:
         # The next forward can still deliver rows of this request. MISO holds nothing for a
         # finalized request, and _stage drops them, so its last commit need not wait for them.
         # Whoever reuses a request ID has to drain first.
-        self.transport.rounds.pop(record.uid, None)
+        self.rounds.pop(record.uid, None)
         self.worker.finalize_request(str(record.uid))
         for report in record.reports.values():
             if report.error:

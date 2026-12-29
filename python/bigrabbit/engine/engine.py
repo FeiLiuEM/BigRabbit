@@ -12,6 +12,7 @@ from typing import Callable, Dict, Iterable, NamedTuple, Sequence, Tuple
 import torch
 from bigrabbit.attention import create_attention_backend
 from bigrabbit.core import Batch, Context, Req, set_global_ctx
+from bigrabbit.dmi import DMI
 from bigrabbit.distributed import destroy_distributed, enable_pynccl_distributed
 from bigrabbit.gpu_select import gpu_identity
 from bigrabbit.layers import set_rope_device
@@ -157,7 +158,7 @@ class Engine:
     gpu_copy_gbs = None  # measured at this start when the profile lacked it
 
     def __init__(self, config: EngineConfig, device: torch.device, stream: torch.cuda.Stream,
-                 observer=None, *, bind_cache: Callable[[Engine], None] | None = None):
+                 observer: DMI | None = None, *, bind_cache: Callable[[Engine], None] | None = None):
         self.device = device
         # What the caller asked for, before resolution replaces auto values.
         self.execution_requested = dict(
@@ -191,7 +192,7 @@ class Engine:
         # page-token geometry and cost arithmetic the engine needs BEFORE the pool exists
         # (num_pages sizing, --moe-cache-auto); the instance owns rebuild/validation after.
         self._pool_cls = resolve_pool_class(config.model_config)
-        self.ctx = Context(config.page_size, observer=observer)
+        self.ctx = Context(config.page_size, dmi=observer or DMI(config.tp_info))
         set_global_ctx(self.ctx)
 
         self.tp_cpu_group = self._init_communication(config)
@@ -248,8 +249,8 @@ class Engine:
         # that decides which of the target's leave.
         self._load_dflash(config)
         self.model.load_state_dict(self._load_weight_state_dict(config))
-        if observer is not None:
-            observer.bind(self.ctx, self.model.observation_layers, self.device, self.tp_cpu_group)
+        if self.ctx.dmi.consumer is not None:
+            self.ctx.dmi.bind(self.ctx, self.model.observation_layers, self.device, self.tp_cpu_group)
         visual = getattr(self.model, "visual", None)
         self.vision_weight_bytes = sum(t.nbytes for t in visual.state_dict().values()
                                        if t.is_cuda) if visual is not None else 0
