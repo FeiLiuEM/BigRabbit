@@ -20,20 +20,22 @@ from typing import Callable, List
 
 import torch
 from bigrabbit.kernel.pinned import alloc_pinned_tensor
+from bigrabbit.kvcache.host_budget import default_host_budget_bytes, explicit_host_budget_bytes
 from bigrabbit.kvcache.runtime_pool import upload
-from bigrabbit.utils import mem_available
+from bigrabbit.utils import mem_available, mem_total
 
 _ALIGN = 512
 STAGING_BYTES = 8 << 20  # per copy direction; a starting point, not a tuned value
 
 
 def host_budget_bytes(config, group=None) -> int:
-    """--prefix-cache-host-gib, or omitted: 10% of the host memory available now -- after the
-    weights, expert banks and host tables -- at most 32 GiB. The smallest over TP ranks, so
-    every rank keeps the same data."""
+    """--prefix-cache-host-gib, or omitted: the RAM-aware auto rule of host_budget.py --
+    10% of the host memory available now -- after the weights, expert banks and host
+    tables -- at most 32 GiB, raised on machines with more than 64 GiB of RAM. The
+    smallest over TP ranks, so every rank keeps the same data."""
     if config.prefix_cache_host_gib is not None:
-        return int(config.prefix_cache_host_gib * (1 << 30))
-    budget = torch.tensor([min((mem_available() or 0) // 10, 32 << 30)])
+        return explicit_host_budget_bytes(config.prefix_cache_host_gib)
+    budget = torch.tensor([default_host_budget_bytes(mem_available() or 0, mem_total())])
     if group is not None:
         torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=group)
     return int(budget.item())

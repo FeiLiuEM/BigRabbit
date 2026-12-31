@@ -17,6 +17,7 @@ from .hf import (
 from .logger import init_logger
 from .misc import (
     UNSET, Unset, align_ceil, align_down, call_if_main, div_ceil, div_even, mem_available, mem_GB,
+    mem_total,
 )
 from .mp import (
     ZmqAsyncPullQueue,

@@ -789,6 +789,8 @@ class Engine:
                                          config.kv_soft_limit, host_enabled=host_bytes > 0)
         object.__setattr__(config, "prefix_cache_host_gib", host_bytes / (1 << 30))
         object.__setattr__(config, "kv_placement", placement)
+        logger.info_rank0(f"Host KV tier budget: {mem_GB(host_bytes)} per worker (auto; "
+                          "--prefix-cache-host-gib sets it explicitly)")
 
     def _tp_min(self, value: int) -> int:
         if self.config.tp_info.size == 1:

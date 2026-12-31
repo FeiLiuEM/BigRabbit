@@ -41,17 +41,29 @@ def align_down(a: int, b: int) -> int:
     return (a // b) * b
 
 
-def mem_available() -> int | None:
-    """Host bytes the kernel reports available (MemAvailable, reclaimable cache included);
-    None without /proc."""
+def _meminfo_bytes(field: str) -> int | None:
+    """One /proc/meminfo field in bytes; None without /proc."""
     try:
         with open("/proc/meminfo") as f:
             for line in f:
-                if line.startswith("MemAvailable:"):
+                if line.startswith(field + ":"):
                     return int(line.split()[1]) * 1024
     except OSError:
         pass
     return None
+
+
+def mem_available() -> int | None:
+    """Host bytes the kernel reports available (MemAvailable, reclaimable cache included);
+    None without /proc."""
+    return _meminfo_bytes("MemAvailable")
+
+
+def mem_total() -> int | None:
+    """Host bytes the kernel reports as total RAM (MemTotal); None without /proc. Inside a
+    memory-limited container both this and mem_available() show the host's figures unless
+    the runtime virtualizes /proc/meminfo."""
+    return _meminfo_bytes("MemTotal")
 
 
 def mem_GB(size: int) -> str:

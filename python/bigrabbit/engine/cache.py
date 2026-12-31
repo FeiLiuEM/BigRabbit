@@ -168,7 +168,8 @@ class CacheManager:
         self.stats = dict.fromkeys((
             "checkpoint_created", "checkpoint_deduplicated", "checkpoint_pruned",
             "checkpoint_evicted", "gpu_checkpoint_peak", "host_checkpoint_peak",
-            "gpu_reused_tokens", "host_reused_tokens", "recomputed_tokens", "capture_skipped"), 0)
+            "gpu_reused_tokens", "host_reused_tokens", "host_evicted_bytes",
+            "recomputed_tokens", "capture_skipped"), 0)
         if host_bytes and not self.reuse and page_units is None:
             if host_required:
                 raise ValueError("--prefix-cache-host-gib needs prefix reuse (--cache-type radix)")
@@ -1168,8 +1169,13 @@ class CacheManager:
         # A longer prompt moves the state lock. Keep the reader's original
         # branch in the normal resume order, without pinning it like a restore.
         active = {r.round_states[0] for r in self._residents.values()} if self._protect_history else ()
+        before = self.host.store.used if self.host is not None else 0
         self.tree.evict_host(enough, reach, tiered=self.residency is not None,
                              restore_targets=self._host_restore_targets(), active_entries=active)
+        if self.host is not None:
+            # Eviction only releases host copies, and the store frees them synchronously
+            # when their last reference goes: the drop is what eviction reclaimed.
+            self.stats["host_evicted_bytes"] += max(0, before - self.host.store.used)
 
     def _make_host_room(self, rows: list[int], units: int, reach: int) -> None:
         def enough():
