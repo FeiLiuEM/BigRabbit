@@ -52,7 +52,7 @@ def middleware_headers(raw_headers: list[tuple[bytes, bytes]]) -> dict[str, str]
 TESTS: list[tuple[str, object]] = []
 
 
-def test(fn):
+def _case(fn):
     TESTS.append((fn.__name__, fn))
     return fn
 
@@ -60,7 +60,7 @@ def test(fn):
 # ---------------------------------------------------------------- no key: auth off
 
 
-@test
+@_case
 def no_keys_configured_passes_everything():
     # Backward compat: unconfigured server behaves exactly as before — any
     # request, with or without credentials, is decided "disabled"/ok.
@@ -77,13 +77,13 @@ def no_keys_configured_passes_everything():
 # ---------------------------------------------------------------- happy paths
 
 
-@test
+@_case
 def bearer_key_is_accepted():
     decision = auth.check_auth({"Authorization": "Bearer secret123"}, ("secret123",))
     assert decision.ok and decision.code == "authorized", decision
 
 
-@test
+@_case
 def scheme_and_header_names_are_case_insensitive():
     for name in ("Authorization", "authorization", "AUTHORIZATION"):
         for scheme in ("Bearer", "bearer", "BEARER"):
@@ -91,13 +91,13 @@ def scheme_and_header_names_are_case_insensitive():
             assert decision.ok, (name, scheme, decision)
 
 
-@test
+@_case
 def extra_whitespace_around_key_is_tolerated():
     decision = auth.check_auth({"Authorization": "Bearer   secret  "}, ("secret",))
     assert decision.ok, decision
 
 
-@test
+@_case
 def x_api_key_header_is_accepted_as_fallback():
     decision = auth.check_auth({"x-api-key": "secret"}, ("secret",))
     assert decision.ok and decision.code == "authorized", decision
@@ -105,7 +105,7 @@ def x_api_key_header_is_accepted_as_fallback():
     assert decision.ok, decision
 
 
-@test
+@_case
 def authorization_wins_when_both_headers_present():
     # Correct Authorization + wrong x-api-key -> authorized (Authorization wins).
     decision = auth.check_auth(
@@ -123,7 +123,7 @@ def authorization_wins_when_both_headers_present():
 # ---------------------------------------------------------------- rejection paths
 
 
-@test
+@_case
 def wrong_key_is_rejected():
     decision = auth.check_auth({"Authorization": "Bearer nope"}, ("secret",))
     assert not decision.ok, decision
@@ -131,7 +131,7 @@ def wrong_key_is_rejected():
     assert "nope" not in decision.message, "the error must not echo the key back"
 
 
-@test
+@_case
 def missing_or_empty_credentials_are_rejected():
     for headers in (
         {},
@@ -149,7 +149,7 @@ def missing_or_empty_credentials_are_rejected():
     assert "x-api-key" in auth.check_auth({}, ("s",)).message
 
 
-@test
+@_case
 def near_miss_keys_are_rejected():
     # Prefix, suffix and case variants of the key must not pass. (Trailing
     # whitespace is HTTP-parser territory — OWSP never reaches the handler —
@@ -162,14 +162,14 @@ def near_miss_keys_are_rejected():
 # ---------------------------------------------------------------- multi key
 
 
-@test
+@_case
 def multiple_keys_any_match_passes():
     keys = ("k1", "k2", "k3")
     for key in keys:
         assert auth.check_auth({"Authorization": f"Bearer {key}"}, keys).ok, key
 
 
-@test
+@_case
 def comma_separated_configuration_splits_and_dedupes():
     assert auth.normalize_keys("k1, k2 ,,k1") == ("k1", "k2")
     assert auth.normalize_keys(["a,b", "b,c"]) == ("a", "b", "c")  # order, first wins
@@ -181,7 +181,7 @@ def comma_separated_configuration_splits_and_dedupes():
 # ---------------------------------------------------------------- env convention
 
 
-@test
+@_case
 def env_keys_use_the_shared_name():
     assert auth.API_KEY_ENV == "BIGRABBIT_API_KEY"
     assert auth.keys_from_env({}) == ()
@@ -202,7 +202,7 @@ def env_keys_use_the_shared_name():
 # ---------------------------------------------------------------- public paths
 
 
-@test
+@_case
 def public_paths_stay_open_others_are_protected():
     for path in ("/health", "/v1/stats", "/v1/telemetry", "/v1/requests"):
         assert auth.is_public_path(path), path
@@ -218,7 +218,7 @@ def public_paths_stay_open_others_are_protected():
 # ---------------------------------------------------------------- bind warning
 
 
-@test
+@_case
 def loopback_hosts_recognized():
     for host in ("127.0.0.1", "localhost", "LOCALHOST", "::1", "[::1]", "127.5.5.5", ""):
         assert auth.is_loopback_host(host), host
@@ -226,7 +226,7 @@ def loopback_hosts_recognized():
         assert not auth.is_loopback_host(host), host
 
 
-@test
+@_case
 def warn_never_refuse_decision():
     # No key + non-loopback bind -> warn (the one startup warning).
     assert auth.should_warn_open_bind("0.0.0.0", ()) is True
@@ -243,7 +243,7 @@ def warn_never_refuse_decision():
 # ---------------------------------------------------------------- 401 body
 
 
-@test
+@_case
 def error_body_matches_the_route_layer_envelope():
     # Same shape as openai_api._error_body: {"error": {message, type, code, param}}.
     for decision_code in ("missing_key", "invalid_key"):
@@ -263,7 +263,7 @@ def error_body_matches_the_route_layer_envelope():
 # ---------------------------------------------------------------- byte round-trip
 
 
-@test
+@_case
 def non_ascii_keys_survive_the_middleware_decode():
     # A UTF-8 key sent by the client arrives as bytes; the middleware decodes
     # latin-1; check_auth must still match the configured text key.
@@ -276,7 +276,7 @@ def non_ascii_keys_survive_the_middleware_decode():
     assert auth.check_auth(headers, (legacy,)).ok
 
 
-@test
+@_case
 def middleware_sim_end_to_end():
     """Simulate ApiKeyAuthMiddleware.__call__'s decision for whole scopes:
     public path -> pass; keyless config -> pass; protected + valid -> pass;
