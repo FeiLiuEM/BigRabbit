@@ -96,6 +96,7 @@ br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --safety-config ./plan.json
 |---|---|---|
 | `--host` | 127.0.0.1 | 监听地址 |
 | `--port` | 1919 | 监听端口 |
+| `--api-key` | 无（鉴权关闭） | 要求受保护路由携带此密钥（`Authorization: Bearer <key>` 或 `x-api-key` 头）。可重复传参，或在单个值中用逗号分隔多个密钥；未传该 flag 时读取 `$BIGRABBIT_API_KEY`。见下方“API 密钥鉴权”一节 |
 | `--gpu` | 第一块 GPU | 用逗号分隔多块 GPU，每个张量并行（TP）进程对应一块。可填写 `nvidia-smi -L` 列出的 UUID（能唯一标识该卡的前缀即可）或 `nvidia-smi` 中的序号。 |
 | `--tp-size`、`--tensor-parallel-size` | 1 | 张量并行度。Qwen4-35B-A3B、Flash-Next 和 Muse Glimmer 1.5 支持 1 和 2。 |
 | `--disable-pynccl` | 默认启用 PyNCCL | 使用 torch 的 NCCL 实现进行张量并行通信 |
@@ -108,6 +109,14 @@ br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --safety-config ./plan.json
 | `--decode-log-interval` | 40 | 每解码 N 步打印一行调度器状态 |
 | `--cors-origins` | 本地 Tauri/Vite 来源 | 用逗号分隔允许跨域访问的来源。`''` 禁用 CORS，`*` 允许任意来源。 |
 | `--shell-mode` | off | 由 `br shell --model` 设置，无需手动指定 |
+
+#### API 密钥鉴权
+
+服务器默认不做鉴权。设置 `--api-key`（或 `BIGRABBIT_API_KEY` 环境变量；flag 优先）后，受保护路由要求携带密钥：通过 `Authorization: Bearer <key>` 头（或 `x-api-key` 头）发送。可重复传参，或在单个值中用逗号分隔多个密钥——任意一个都能通过。
+
+即使设置了密钥，以下端点保持开放：`GET /health`（生命周期探测）与只读指标端点（`GET /v1/stats`、`GET /v1/telemetry`、`GET /v1/requests`）——它们不含提示词文本、也不产生任何生成，所有客户端都能在知道密钥之前轮询。其余一律保护：整个 `/v1/*` 面（聊天、补全、messages、responses、模型列表、缓存控制、safety、admin）以及 `/generate`，在密钥缺失或错误时返回 HTTP 401 和常规的 `{"error": {...}}` 错误体。密钥比较为恒定时间，服务器从不记录密钥本身。
+
+以密钥启动的服务器，需要让同环境的客户端也携带它：`br launch` 读取 `BIGRABBIT_API_KEY`，把同一个密钥交给它配置的智能体（并用于模型发现）；`br ctl`、`br shell` 和守护进程也会发送。任何地方都未配置密钥时，行为与之前完全一致——且无密钥服务器监听非回环 `--host` 时，启动会打一条警告（只警告，不拒绝）。
 
 #### 选择 GPU
 
@@ -320,6 +329,7 @@ br launch {claude,codex,dsh,hermes,openclaw,opencode} [options] [-- <agent args>
 命令会从 `/v1/models` 读取服务器提供的模型，写入智能体的模型提供方配置，然后启动智能体。
 如果尚未安装智能体 CLI，命令会先询问是否安装。在非交互式终端中请传入 `-y`，否则会取消安装并显示提示。
 启动器会从智能体的环境中移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 等云端聊天密钥。[DSH 网页搜索](#网页工具)使用独立密钥。
+如果服务器以 API 密钥启动，请在运行 `br launch` 前把同一个密钥导出为 `BIGRABBIT_API_KEY`：启动器会把它交给智能体，并用于模型发现。未设置时，智能体照旧发送占位密钥——无鉴权的服务器会忽略它。
 
 | 参数 | 说明 |
 |---|---|
@@ -453,6 +463,7 @@ GPU 已排队的工作会延迟暂停，最后一次更新已提交时任务将�
 | 变量 | 说明 |
 |---|---|
 | `BIGRABBIT_HOST` | `br shell` 和 `br launch` 使用的默认服务器 URL |
+| `BIGRABBIT_API_KEY` | 服务器实例的 API 密钥：`br serve` 在未传 `--api-key` 时接受它；`br launch`、`br ctl`、`br shell` 和守护进程向服务器发送它 |
 | `BIGRABBIT_API_LOG_DIR` | 在此目录下按 JSON Lines 格式追加记录每个 API 请求 |
 | `BIGRABBIT_SAFETY_CONFIG` | 指定方案路径或 `off`，在调用方省略 `--safety-config` 时生效 |
 | `BIGRABBIT_BENCHBW_PATH` | 张量并行度为 1 时，`br serve` 读取的带宽测量结果文件路径 |

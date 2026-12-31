@@ -21,6 +21,8 @@ DEFAULT_SERVER = "http://127.0.0.1:1919"
 CODEX_PROFILE = "bigrabbit-launch"
 CODEX_PROVIDER_NAME = "BigRabbit"
 CODEX_CATALOG_NAME = "bigrabbit-model.json"
+# The server's key convention (see bigrabbit/server/auth.py): the one env name
+# both the server and the clients it launches read the instance's API key from.
 CODEX_PROVIDER_API_KEY_ENV = "BIGRABBIT_API_KEY"
 # Used when the server reports no context length. Guessing low only costs earlier compaction.
 FALLBACK_CONTEXT_WINDOW = 128_000
@@ -134,6 +136,18 @@ def _format_netloc(host: str, port: int | None) -> str:
     return f"{host}:{port}"
 
 
+def _client_api_key() -> str | None:
+    """The API key this launcher hands to agent clients, read from
+    ``BIGRABBIT_API_KEY`` — the same name and meaning the server reads its own
+    key from: one credential, two ends (server accepts it, clients send it).
+    ``None`` when unset, in which case clients keep the dummy placeholder they
+    have always sent: a server without auth ignores it, and that stays the
+    default. When several keys are configured (comma-separated), the first is
+    handed out — any accepted key authenticates, but a client sends one."""
+    parts = (part.strip() for part in os.environ.get(CODEX_PROVIDER_API_KEY_ENV, "").split(","))
+    return next((part for part in parts if part), None)
+
+
 def _connectable_host(host: str) -> str:
     if host == "0.0.0.0":
         return "127.0.0.1"
@@ -167,7 +181,12 @@ def resolve_server_url(server: str | None) -> ServerURL:
 
 
 def _get_json(url: str) -> object:
-    request = Request(url, headers={"Accept": "application/json"})
+    headers = {"Accept": "application/json"}
+    if (key := _client_api_key()) is not None:
+        # Discovery (/v1, /v1/models, /v1/stats, /health) must survive a server
+        # started with --api-key: stats and health are open, models is not.
+        headers["Authorization"] = f"Bearer {key}"
+    request = Request(url, headers=headers)
     with urlopen(request, timeout=5) as response:
         return json.loads(response.read().decode("utf-8"))
 
@@ -412,7 +431,7 @@ def prepare_codex(ctx: LaunchContext) -> CommandSpec:
     ]
     return CommandSpec(
         argv=argv,
-        env={CODEX_PROVIDER_API_KEY_ENV: "bigrabbit"},
+        env={CODEX_PROVIDER_API_KEY_ENV: _client_api_key() or "bigrabbit"},
         unset_env=CODEX_CLEAR_ENV,
     )
 
@@ -427,7 +446,7 @@ def prepare_claude(ctx: LaunchContext) -> CommandSpec:
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(_max_output_tokens(ctx)),
             "ANTHROPIC_BASE_URL": ctx.server.origin,
             "ANTHROPIC_API_KEY": "",
-            "ANTHROPIC_AUTH_TOKEN": "bigrabbit",
+            "ANTHROPIC_AUTH_TOKEN": _client_api_key() or "bigrabbit",
             "ANTHROPIC_MODEL": model_id,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": model_id,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": model_id,
@@ -455,13 +474,19 @@ def _opencode_model_entries(
 
 def _opencode_config(ctx: LaunchContext) -> str:
     model_ids = _ordered_model_ids(ctx)
+    # No apiKey entry when no key is configured: the config stays byte-identical
+    # to what an unauthenticated server expects. With one, the openai-compatible
+    # provider sends it as a Bearer token.
+    provider_options: dict[str, object] = {"baseURL": ctx.server.openai_base_url}
+    if (key := _client_api_key()) is not None:
+        provider_options["apiKey"] = key
     config = {
         "$schema": "https://opencode.ai/config.json",
         "provider": {
             OPENCODE_PROVIDER: {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": OPENCODE_PROVIDER_NAME,
-                "options": {"baseURL": ctx.server.openai_base_url},
+                "options": provider_options,
                 "models": _opencode_model_entries(
                     model_ids, _context_window(ctx), _max_output_tokens(ctx), ctx.model.input_modalities
                 ),
@@ -611,7 +636,7 @@ def _patch_openclaw_config(
         new_models.append(entry)
 
     provider["baseUrl"] = ctx.server.openai_base_url
-    provider["apiKey"] = "bigrabbit-local"
+    provider["apiKey"] = _client_api_key() or "bigrabbit-local"
     provider["api"] = "openai-completions"
     provider["models"] = new_models
     providers[OPENCLAW_PROVIDER] = provider
@@ -694,8 +719,9 @@ def prepare_hermes(ctx: LaunchContext) -> CommandSpec:
         model_section["default"] = ctx.model.model_id
         model_section["provider"] = "custom"
         model_section["base_url"] = ctx.server.openai_base_url
-        # A non-empty dummy: BigRabbit is unauthenticated, but some clients reject an empty key.
-        model_section["api_key"] = HERMES_API_KEY
+        # The configured key when the user exported one; else a non-empty dummy:
+        # some clients reject an empty key, and a server without auth ignores it.
+        model_section["api_key"] = _client_api_key() or HERMES_API_KEY
         # Hermes' name for the window (prompt + generation). Left unset it auto-detects, and a
         # miss lands on a 32k default that trips the floor below.
         window = _context_window(ctx)
@@ -911,7 +937,7 @@ def prepare_dsh(ctx: LaunchContext) -> CommandSpec:
         argv=argv,
         env={
             "DEEPSEEK_BASE_URL": ctx.server.openai_base_url,
-            "BIGRABBIT_DSH_CHAT_KEY": DSH_API_KEY,
+            "BIGRABBIT_DSH_CHAT_KEY": _client_api_key() or DSH_API_KEY,
             "DSH_TELEMETRY_DISABLED": "1",
         },
         unset_env=(*CLOUD_PROVIDER_API_KEY_ENV, "DEEPSEEK_API_KEY"),

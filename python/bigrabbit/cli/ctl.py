@@ -19,6 +19,15 @@ from typing import Any
 DEFAULT_BASE_URL = "http://127.0.0.1:1919"
 
 
+def _server_api_key() -> str | None:
+    """The server's key convention (see bigrabbit/server/auth.py): ``br ctl``
+    sends the key the user's environment carries under ``BIGRABBIT_API_KEY``,
+    so it keeps working against a server started with ``--api-key``. Unset ->
+    no header is sent, exactly as before."""
+    parts = (part.strip() for part in os.environ.get("BIGRABBIT_API_KEY", "").split(","))
+    return next((part for part in parts if part), None)
+
+
 class ControlCliError(Exception):
     def __init__(self, message: str, *, exit_code: int = 1) -> None:
         super().__init__(message)
@@ -166,6 +175,8 @@ def _open_request(
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
+    if (key := _server_api_key()) is not None:
+        headers["Authorization"] = f"Bearer {key}"
 
     try:
         request = urllib.request.Request(

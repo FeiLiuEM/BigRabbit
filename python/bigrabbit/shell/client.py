@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -34,6 +35,15 @@ CONTROL_TIMEOUT = 10.0
 # Per-read timeout on the chat stream. Generous: it has to cover the gap before the first
 # token, which is a full prefill of the whole conversation on a cold cache.
 CHAT_READ_TIMEOUT = 900.0
+
+
+def _server_api_key() -> str | None:
+    """The server's key convention (see bigrabbit/server/auth.py): the shell sends
+    the key the user's environment carries under ``BIGRABBIT_API_KEY`` — the same
+    name the server reads its own key from — so ``br shell`` keeps working against
+    a server started with ``--api-key``. Unset -> the dummy placeholder below."""
+    parts = (part.strip() for part in os.environ.get("BIGRABBIT_API_KEY", "").split(","))
+    return next((part for part in parts if part), None)
 
 
 class ShellClientError(Exception):
@@ -98,14 +108,17 @@ class ShellClient:
         self,
         origin: str,
         *,
-        api_key: str = LOCAL_API_KEY,
+        api_key: str | None = None,
         timeout: float = CONTROL_TIMEOUT,
     ) -> None:
         self.origin = origin.rstrip("/")
         self.timeout = timeout
+        # An explicit key wins; else the configured one from the environment;
+        # else the dummy the SDK needs (a keyless server ignores it).
+        self._api_key = api_key or _server_api_key() or LOCAL_API_KEY
         self._openai = AsyncOpenAI(
             base_url=f"{self.origin}/v1",
-            api_key=api_key,
+            api_key=self._api_key,
             max_retries=0,  # a retried chat request would generate the turn twice
             timeout=openai.Timeout(CHAT_READ_TIMEOUT, connect=10.0),
         )
@@ -123,6 +136,7 @@ class ShellClient:
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
+        headers["Authorization"] = f"Bearer {self._api_key}"
         request = urllib.request.Request(
             f"{self.origin}{path}", data=data, headers=headers, method=method
         )

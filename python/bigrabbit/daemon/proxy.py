@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import re
 import socket
 import threading
@@ -26,6 +27,15 @@ from .accounting import AccountingPrepareError, PrepareStopUnavailable
 from .identity import model_origin
 
 _SNAKE_RE = re.compile(r"_([a-z0-9])")
+
+
+def _server_api_key() -> str | None:
+    """The server's key convention (see bigrabbit/server/auth.py): the daemon
+    probes the serve it manages with the key the environment carries under
+    ``BIGRABBIT_API_KEY``, so prepare-stop keeps working against a server
+    started with ``--api-key``. Unset -> no header, exactly as before."""
+    parts = (part.strip() for part in os.environ.get("BIGRABBIT_API_KEY", "").split(","))
+    return next((part for part in parts if part), None)
 
 
 def _camel_key(key: str) -> str:
@@ -122,7 +132,10 @@ class ServeProbe:
         conn = http.client.HTTPConnection(addr[0], target.port, timeout, source_address=(source, 0))
         try:
             body = b"{}" if method == "POST" else None
-            conn.request(method, target.path, body, {"Content-Type": "application/json"})
+            headers = {"Content-Type": "application/json"}
+            if (key := _server_api_key()) is not None:
+                headers["Authorization"] = f"Bearer {key}"
+            conn.request(method, target.path, body, headers)
             with conn.getresponse() as response:
                 if response.status >= 400:
                     raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
