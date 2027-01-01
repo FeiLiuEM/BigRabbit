@@ -67,11 +67,24 @@ def mem_total() -> int | None:
     return _meminfo_bytes("MemTotal")
 
 
-# cgroup v2 memory accounting of this process's cgroup. Shared by the benchmark
-# (br bench bw sizes its scratch buffers inside the limit) and the engine's host KV
-# budget (the startup pinning allocation must fit the container, not the host).
+# The host KV budget and br bench bw use the same container limits.
 _CGROUP_V2_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
 _CGROUP_V2_MEMORY_CURRENT = "/sys/fs/cgroup/memory.current"
+_CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+_CGROUP_V1_MEMORY_USAGE = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
+
+
+def _read_cgroup_limit(limit_path: str, current_path: str) -> tuple[str, str]:
+    """Keep limit and usage on the same controller. A v2 'max' is authoritative."""
+    try:
+        with open(limit_path) as f:
+            return f.read().strip(), current_path
+    except FileNotFoundError:
+        if (limit_path, current_path) != (_CGROUP_V2_MEMORY_MAX, _CGROUP_V2_MEMORY_CURRENT):
+            raise
+    # An unlimited v1 limit is a large number. Both callers cap it at host RAM.
+    with open(_CGROUP_V1_MEMORY_LIMIT) as f:
+        return f.read().strip(), _CGROUP_V1_MEMORY_USAGE
 
 
 def parse_cgroup_v2_mem_headroom(limit_text: str, current_text: str) -> int | None:
@@ -92,13 +105,10 @@ def parse_cgroup_v2_mem_headroom(limit_text: str, current_text: str) -> int | No
 
 def cgroup_mem_headroom(limit_path: str = _CGROUP_V2_MEMORY_MAX,
                         current_path: str = _CGROUP_V2_MEMORY_CURRENT) -> int | None:
-    """Free bytes under this process's cgroup v2 memory limit (limit minus current
-    usage, floored at 0), or None if there is none: file missing/unreadable, ``max``
-    (unlimited) or unparseable content. Callers fall back to the host's figures."""
+    """Bytes left under the cgroup limit, or None if no numeric limit is available."""
     try:
-        with open(limit_path) as f:
-            limit_text = f.read()
-        if limit_text.strip() == "max":
+        limit_text, current_path = _read_cgroup_limit(limit_path, current_path)
+        if limit_text == "max":
             return None
         with open(current_path) as f:
             current_text = f.read()
@@ -108,18 +118,11 @@ def cgroup_mem_headroom(limit_path: str = _CGROUP_V2_MEMORY_MAX,
 
 
 def cgroup_mem_limit(limit_path: str = _CGROUP_V2_MEMORY_MAX) -> int | None:
-    """The cgroup v2 memory limit in bytes, or None exactly like cgroup_mem_headroom
-    (no limit file, unreadable, ``max`` or unparseable)."""
+    """Numeric cgroup memory limit in bytes, if available."""
     try:
-        with open(limit_path) as f:
-            raw = f.read().strip()
-    except OSError:
-        return None
-    if raw == "max":
-        return None
-    try:
+        raw, _ = _read_cgroup_limit(limit_path, _CGROUP_V2_MEMORY_CURRENT)
         return int(raw)
-    except ValueError:
+    except (OSError, ValueError):
         return None
 
 

@@ -232,14 +232,12 @@ free after loading budgets 20 GiB for the host and 5 GiB per worker over four
 workers — and the smallest value over TP ranks wins, so every rank keeps the same
 data. An explicit `--prefix-cache-host-gib` is per worker, always wins and is used as
 given, never clamped; the engine logs the effective budget once the host cache is
-initialized. Inside a memory-limited container the formula works from the cgroup limit
-instead of the host's `/proc/meminfo` figures — the free-memory term is clamped to the
-limit's headroom (limit minus current usage) and the RAM-total term to the limit
-itself — because a container's `/proc/meminfo` reports the host's numbers, which the
-container cannot actually use; the shared detection also backs `br bench bw`. To restore
-the historical budget, pass the value the old rule produced
-there (10% of the memory available after loading, at most 32 GiB); `0` still disables
-the tier entirely.
+initialized. In containers, BigRabbit checks cgroup v2 first and falls back to
+cgroup v1. The budget uses the smaller of host and container memory for both
+total and available RAM. `br bench bw` uses the same headroom estimate to size
+its CPU memory bandwidth test buffer. To restore the historical budget, pass
+10% of the memory available after loading, capped at 32 GiB. Set `0` to
+disable the tier entirely.
 
 Automatic memory sizing never shortens a context set with `--max-seq-len-override`. It
 shortens the checkpoint's own only for a model that `--dense-split auto` cannot fit

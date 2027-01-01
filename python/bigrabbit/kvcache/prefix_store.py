@@ -37,7 +37,7 @@ def host_budget_bytes(config, group=None) -> int:
     the TP workers sharing this host, so the workers together stay inside the host's
     budget. An explicit value is per worker and used as given, never divided or
     clamped. The smallest over TP ranks, so every rank keeps the same data. Inside a
-    memory-limited container the meminfo figures are clamped to the cgroup v2 limit
+    memory-limited container the meminfo figures are clamped to the cgroup limit
     first (clamp_to_cgroup_memory): the host's /proc/meminfo cannot be trusted there,
     and the startup pinning allocation must fit what the container can actually use."""
     if config.prefix_cache_host_gib is not None:

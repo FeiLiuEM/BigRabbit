@@ -42,7 +42,7 @@ def default_host_budget_bytes(available: int, total: int | None = None, workers:
 
 def clamp_to_cgroup_memory(available: int, total: int | None,
                            headroom: int | None, limit: int | None) -> tuple[int, int | None]:
-    """Clamp the /proc/meminfo figures to this container's cgroup v2 memory limit.
+    """Clamp the /proc/meminfo figures to this container's cgroup memory limit.
 
     Inside a memory-limited container /proc/meminfo reports the host's figures, but
     the process can only address the cgroup limit -- and the tier's budget becomes
