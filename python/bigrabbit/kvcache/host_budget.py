@@ -40,6 +40,27 @@ def default_host_budget_bytes(available: int, total: int | None = None, workers:
     return host_budget // max(workers, 1)
 
 
+def clamp_to_cgroup_memory(available: int, total: int | None,
+                           headroom: int | None, limit: int | None) -> tuple[int, int | None]:
+    """Clamp the /proc/meminfo figures to this container's cgroup v2 memory limit.
+
+    Inside a memory-limited container /proc/meminfo reports the host's figures, but
+    the process can only address the cgroup limit -- and the tier's budget becomes
+    one pinned allocation at startup, so over-estimating fails the start. ``headroom``
+    (``cgroup_mem_headroom``: limit minus current usage, floored at 0) bounds what is
+    still allocatable and so caps the free term; ``limit`` (``cgroup_mem_limit``)
+    bounds the addressable RAM the quarter-of-total term should use. Both are None
+    outside a container (no limit file, unreadable or ``max``), which passes the
+    figures through unchanged; a container limit only ever lowers them, never raises
+    them, so a non-container host is bit-for-bit unaffected.
+    """
+    if headroom is not None:
+        available = min(available, headroom)
+    if limit is not None and total is not None:
+        total = min(total, limit)
+    return available, total
+
+
 def explicit_host_budget_bytes(gib: float) -> int:
     """An explicit ``--prefix-cache-host-gib``, used as given and never clamped to
     the auto rule; EngineConfig rejects negative values when it validates."""

@@ -1,5 +1,5 @@
 """G05 review-round mirror tests: unified host-tier sizing, per-worker split, eviction
-accounting, and eviction-key semantics.
+accounting, eviction-key semantics, and container (cgroup) memory-limit awareness.
 
 Stdlib only, no torch: the pure modules are loaded straight from their files, and the
 few torch-bound functions that carry review-round logic (prefix_store.host_budget_bytes,
@@ -15,6 +15,11 @@ Covered here:
   * the real host_budget_bytes wrapper: division by the TP worker count, the MIN
     reduction across ranks, and the explicit value passing through untouched
     (prefix_store.py, extracted + mocked torch)
+  * cgroup v2 memory detection shared with the benchmark: the pure content parser
+    (max/unparseable -> fallback, headroom, current>limit floor) and the file wrapper
+    (missing files -> fallback) in utils/misc.py, the clamp-to-limit figures in
+    host_budget.py, and the wrapper end-to-end inside a container limit
+    (PR #32 round 3: the engine must honor cgroup limits, not the host's meminfo)
   * eviction accounting: the evicted bytes counter must include what the release step
     -- not the unlink -- gives back, including deferred releases (cache.py methods
     extracted + mocked; PR #32 review: the old in-_evict_host sampling missed the
@@ -33,6 +38,7 @@ there); its lease/reserve machinery needs torch and is left to the real suite.
 import ast
 import importlib.util
 import sys
+import tempfile
 import traceback
 import types
 from pathlib import Path
@@ -76,6 +82,7 @@ def _run_function(node, rel: str, ns: dict):
 
 budget = _load("g05_host_budget", "python/bigrabbit/kvcache/host_budget.py")
 policy = _load("g05_prefix_policy", "python/bigrabbit/kvcache/prefix_policy.py")
+utils_misc = _load("g05_utils_misc", "python/bigrabbit/utils/misc.py")
 
 
 # ---------------------------------------------------------------- capacity: the unified formula
@@ -180,11 +187,15 @@ def _budget_wrapper_ns(other_ranks=()):
                                      all_reduce=all_reduce,
                                      ReduceOp=SimpleNamespace(MIN="min"))),
         "default_host_budget_bytes": budget.default_host_budget_bytes,
+        "clamp_to_cgroup_memory": budget.clamp_to_cgroup_memory,
         "explicit_host_budget_bytes": budget.explicit_host_budget_bytes,
         "mem_available": lambda: ns["__avail__"],
         "mem_total": lambda: ns["__total__"],
+        "cgroup_mem_headroom": lambda: ns["__headroom__"],
+        "cgroup_mem_limit": lambda: ns["__limit__"],
     }
     ns["__avail__"], ns["__total__"] = 0, 0
+    ns["__headroom__"], ns["__limit__"] = None, None
     ns["host_budget_bytes"] = _run_function(_function_node(rel, None, "host_budget_bytes"), rel, ns)
     return ns
 
@@ -221,6 +232,93 @@ def test_wrapper_uses_an_explicit_value_as_given_per_worker():
     ns2 = _budget_wrapper_ns()
     ns2["__avail__"], ns2["__total__"] = 50 * GIB, 128 * GIB
     assert ns2["host_budget_bytes"](_wrap_config(512, 4), group=None) == 512 * GIB
+
+
+# ---------------------------------------------------------------- container: cgroup limit awareness
+
+def test_cgroup_parser_max_and_unparseable_fall_back():
+    """No limit to enforce -> None (callers keep the host's figures): memory.max is
+    the literal 'max' (unlimited), or either value is unparseable."""
+    parse = utils_misc.parse_cgroup_v2_mem_headroom
+    assert parse("max", "123") is None
+    assert parse("  max\n", "123") is None
+    assert parse("garbage", "123") is None          # unparseable limit
+    assert parse("17179869184", "garbage") is None  # unparseable usage
+    assert parse("", "0") is None
+
+
+def test_cgroup_parser_headroom_and_floor():
+    """Limit present -> headroom = limit - current, floored at 0 (current > limit)."""
+    parse = utils_misc.parse_cgroup_v2_mem_headroom
+    assert parse("17179869184", "4294967296") == 17179869184 - 4294967296  # 16g limit, 4g used
+    assert parse("17179869184", "17179869184") == 0
+    assert parse("17179869184", "99999999999") == 0  # current > limit: floor at 0, never negative
+
+
+def test_cgroup_wrapper_reads_synthetic_files():
+    """The file wrapper on synthetic contents -- the same bytes the benchmark saw
+    before the move: 'max' and missing files fall back, a limit gives the headroom."""
+    with tempfile.TemporaryDirectory() as d:
+        limit, current = Path(d) / "memory.max", Path(d) / "memory.current"
+        limit.write_text("17179869184\n")
+        current.write_text("4294967296\n")
+        assert utils_misc.cgroup_mem_headroom(str(limit), str(current)) == 17179869184 - 4294967296
+        assert utils_misc.cgroup_mem_limit(str(limit)) == 17179869184
+        limit.write_text("max\n")
+        assert utils_misc.cgroup_mem_headroom(str(limit), str(current)) is None
+        assert utils_misc.cgroup_mem_limit(str(limit)) is None
+        # memory.current missing/unreadable -> fallback (the pre-move benchbw semantics:
+        # any read error on either file means "no limit information to enforce")
+        limit.write_text("17179869184\n")
+        current.unlink()
+        assert utils_misc.cgroup_mem_headroom(str(limit), str(current)) is None
+
+
+def test_cgroup_wrapper_missing_files_fall_back():
+    """Non-container host: no cgroup v2 limit files at all -> None, figures untouched."""
+    missing = "/nonexistent/memory.max"
+    assert utils_misc.cgroup_mem_headroom(missing, missing) is None
+    assert utils_misc.cgroup_mem_limit(missing) is None
+
+
+def test_container_clamp_passes_non_container_figures_through():
+    clamp = budget.clamp_to_cgroup_memory
+    assert clamp(50 * GIB, 128 * GIB, None, None) == (50 * GIB, 128 * GIB)
+    # headroom known but no separate limit figure: only the free term converges
+    assert clamp(50 * GIB, 128 * GIB, 14 * GIB, None) == (14 * GIB, 128 * GIB)
+    # a limit above the host figures never raises them
+    assert clamp(50 * GIB, 128 * GIB, 100 * GIB, 256 * GIB) == (50 * GIB, 128 * GIB)
+
+
+def test_container_clamp_converges_to_the_limit():
+    """128 GiB host, container limit 16 GiB with 2 GiB used: free clamps to the 14 GiB
+    headroom, the RAM total clamps to the 16 GiB limit (the addressable RAM)."""
+    clamp = budget.clamp_to_cgroup_memory
+    assert clamp(100 * GIB, 128 * GIB, 14 * GIB, 16 * GIB) == (14 * GIB, 16 * GIB)
+
+
+def test_container_budget_end_to_end_16gib_limit():
+    """The review's failure shape: 128 GiB host with 100 GiB free budgets 32 GiB --
+    which OOMs a 16 GiB container at the startup pinning allocation. With the cgroup
+    figures (limit 16 GiB, 2 GiB used -> headroom 14 GiB): min(40% x 14, 25% x 16,
+    64) = min(5.6, 4, 64) = 4 GiB, which fits."""
+    assert budget.default_host_budget_bytes(100 * GIB, 128 * GIB) == 32 * GIB  # host view
+    a, t = budget.clamp_to_cgroup_memory(100 * GIB, 128 * GIB, 14 * GIB, 16 * GIB)
+    assert budget.default_host_budget_bytes(a, t) == 4 * GIB
+
+
+def test_wrapper_container_limit_converges_the_budget():
+    """The real host_budget_bytes inside a 16 GiB container: meminfo shows the host
+    (100 GiB free, 128 GiB total) but the cgroup clamps to headroom 14 GiB / limit
+    16 GiB -> min(5.6, 4, 64) = 4 GiB. Without the container the same figures give
+    the unchanged host-wide 32 GiB."""
+    ns = _budget_wrapper_ns()
+    ns["__avail__"], ns["__total__"] = 100 * GIB, 128 * GIB
+    ns["__headroom__"], ns["__limit__"] = 14 * GIB, 16 * GIB
+    assert ns["host_budget_bytes"](_wrap_config(None, 1), group=None) == 4 * GIB
+    ns2 = _budget_wrapper_ns()
+    ns2["__avail__"], ns2["__total__"] = 100 * GIB, 128 * GIB
+    assert ns2["host_budget_bytes"](_wrap_config(None, 1), group=None) == 32 * GIB
 
 
 # ---------------------------------------------------------------- eviction accounting (F1)

@@ -210,7 +210,7 @@ Without offloaded experts `aimd` keeps the largest graph batch size within the r
 | `--kv-soft-limit` | 16384 | Preferred GPU KV tokens per active request, rounded up to a page. Applies only when the effective placement is `kv-hybrid`. |
 | `--attention-backend`, `--attn` | auto | Leave on `auto`; Flash-Next uses `qsa_sparse` |
 | `--cache-type` | radix | `radix` reuses shared prompt prefixes (including linear-attention states); `naive` disables reuse |
-| `--prefix-cache-host-gib` | auto: min(40% of the host memory available once weights, experts and host tables are loaded, 25% of the RAM, 64 GiB), computed for the whole host and divided by the TP workers sharing it (the smallest over TP ranks). An explicit value is per worker, used as given, never clamped | Pinned host GiB per worker shared by cached prefixes, paused requests and active host KV. Set to 0 to disable the host tier. |
+| `--prefix-cache-host-gib` | auto: min(40% of the host memory available once weights, experts and host tables are loaded, 25% of the RAM, 64 GiB), computed for the whole host and divided by the TP workers sharing it (the smallest over TP ranks; inside a container, clamped to the cgroup memory limit). An explicit value is per worker, used as given, never clamped | Pinned host GiB per worker shared by cached prefixes, paused requests and active host KV. Set to 0 to disable the host tier. |
 | `--prefix-cache-policy` | baseline | Where linear-attention states are kept: `baseline` near each prompt end, `continuation` at each round's prompt and committed ends and at observed fork points |
 | `--enable-special-token-ckpt` | off | Keep a reuse point right after the tool-call opener token, so a client that rewrites a tool call only invalidates the call body |
 
@@ -232,7 +232,12 @@ free after loading budgets 20 GiB for the host and 5 GiB per worker over four
 workers — and the smallest value over TP ranks wins, so every rank keeps the same
 data. An explicit `--prefix-cache-host-gib` is per worker, always wins and is used as
 given, never clamped; the engine logs the effective budget once the host cache is
-initialized. To restore the historical budget, pass the value the old rule produced
+initialized. Inside a memory-limited container the formula works from the cgroup limit
+instead of the host's `/proc/meminfo` figures — the free-memory term is clamped to the
+limit's headroom (limit minus current usage) and the RAM-total term to the limit
+itself — because a container's `/proc/meminfo` reports the host's numbers, which the
+container cannot actually use; the shared detection also backs `br bench bw`. To restore
+the historical budget, pass the value the old rule produced
 there (10% of the memory available after loading, at most 32 GiB); `0` still disables
 the tier entirely.
 
