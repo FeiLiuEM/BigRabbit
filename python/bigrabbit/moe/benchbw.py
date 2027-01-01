@@ -69,7 +69,7 @@ from bigrabbit.moe.cpu_executor import (
 )
 from bigrabbit.moe.bench_profile import MIN_HYBRID_GAIN, hybrid_gain, recommend
 from bigrabbit.moe.expert_format import E4M3_GROUP128_UE8M0
-from bigrabbit.utils import init_logger
+from bigrabbit.utils import cgroup_mem_headroom, init_logger
 
 logger = init_logger(__name__)
 
@@ -211,28 +211,16 @@ def default_out_path(gpu_uuid: str | None = None, tp: int = 1) -> str:
     return default_profile_path(gpu_uuid, tp)
 
 
-def _cgroup_mem_headroom() -> int | None:
-    """Free bytes under this process's cgroup v2 memory limit, or None if unlimited."""
-    try:
-        with open("/sys/fs/cgroup/memory.max") as f:
-            raw = f.read().strip()
-        if raw == "max":
-            return None
-        limit = int(raw)
-        with open("/sys/fs/cgroup/memory.current") as f:
-            used = int(f.read().strip())
-        return max(0, limit - used)
-    except (OSError, ValueError):
-        return None
-
-
 def _available_ram_bytes() -> int:
-    """Free host RAM, clamped to the cgroup memory limit so a container isn't over-estimated."""
+    """Free host RAM, clamped to the cgroup memory limit so a container isn't
+    over-estimated. The detection itself is shared with the engine's host KV budget
+    (bigrabbit.utils.cgroup_mem_headroom); only this bench's "free" source -- the
+    sysconf figure with an 8 GiB floor -- stays here."""
     try:
         host = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (ValueError, OSError, AttributeError):
         host = 8 << 30
-    cg = _cgroup_mem_headroom()
+    cg = cgroup_mem_headroom()
     return min(host, cg) if cg is not None else host
 
 

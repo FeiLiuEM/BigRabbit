@@ -20,20 +20,32 @@ from typing import Callable, List
 
 import torch
 from bigrabbit.kernel.pinned import alloc_pinned_tensor
+from bigrabbit.kvcache.host_budget import (
+    clamp_to_cgroup_memory, default_host_budget_bytes, explicit_host_budget_bytes,
+)
 from bigrabbit.kvcache.runtime_pool import upload
-from bigrabbit.utils import mem_available
+from bigrabbit.utils import cgroup_mem_headroom, cgroup_mem_limit, mem_available, mem_total
 
 _ALIGN = 512
 STAGING_BYTES = 8 << 20  # per copy direction; a starting point, not a tuned value
 
 
 def host_budget_bytes(config, group=None) -> int:
-    """--prefix-cache-host-gib, or omitted: 10% of the host memory available now -- after the
-    weights, expert banks and host tables -- at most 32 GiB. The smallest over TP ranks, so
-    every rank keeps the same data."""
+    """--prefix-cache-host-gib, or omitted: the auto rule of host_budget.py applied to
+    the host as a whole -- min(40% of the memory available after the weights, expert
+    banks and host tables are loaded, 25% of the machine's RAM, 64 GiB) -- divided by
+    the TP workers sharing this host, so the workers together stay inside the host's
+    budget. An explicit value is per worker and used as given, never divided or
+    clamped. The smallest over TP ranks, so every rank keeps the same data. Inside a
+    memory-limited container the meminfo figures are clamped to the cgroup limit
+    first (clamp_to_cgroup_memory): the host's /proc/meminfo cannot be trusted there,
+    and the startup pinning allocation must fit what the container can actually use."""
     if config.prefix_cache_host_gib is not None:
-        return int(config.prefix_cache_host_gib * (1 << 30))
-    budget = torch.tensor([min((mem_available() or 0) // 10, 32 << 30)])
+        return explicit_host_budget_bytes(config.prefix_cache_host_gib)
+    available, total = clamp_to_cgroup_memory(mem_available() or 0, mem_total(),
+                                              cgroup_mem_headroom(), cgroup_mem_limit())
+    budget = torch.tensor([default_host_budget_bytes(available, total,
+                                                     max(config.tp_info.size, 1))])
     if group is not None:
         torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=group)
     return int(budget.item())

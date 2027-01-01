@@ -418,8 +418,10 @@ def parse_args(
         default=ServerArgs.prefix_cache_host_gib,
         help="Host memory in GiB per engine worker for cached prefixes, paused requests and "
         "active KV on supported pools. Set to 0 to disable the host tier. "
-        "Omitted: 10%% of the host memory available once the model is loaded, at most 32 GiB, "
-        "where the cache layout can move its data to the host.",
+        "Omitted: auto sizing where the cache layout can move its data to the host -- "
+        "min(40%% of the memory available once the model is loaded, 25%% of the machine's "
+        "RAM, 64 GiB), computed for the whole host and divided by the TP workers sharing "
+        "it. An explicit value is per worker, used as given, never clamped.",
     )
 
     parser.add_argument(

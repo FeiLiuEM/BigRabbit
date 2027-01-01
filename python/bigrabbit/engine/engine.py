@@ -789,6 +789,8 @@ class Engine:
                                          config.kv_soft_limit, host_enabled=host_bytes > 0)
         object.__setattr__(config, "prefix_cache_host_gib", host_bytes / (1 << 30))
         object.__setattr__(config, "kv_placement", placement)
+        # The effective budget is logged once the host cache is actually built
+        # (text_execution._bind_cache), covering explicit values and every placement.
 
     def _tp_min(self, value: int) -> int:
         if self.config.tp_info.size == 1:
