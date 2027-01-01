@@ -27,6 +27,7 @@ Covered here:
     401s otherwise; the key seam normalizes flags and falls back to the
     BIGRABBIT_API_KEY env convention
 """
+import __future__
 import ast
 import asyncio
 import importlib.util
@@ -341,7 +342,11 @@ def _extract(rel: str, name: str, async_ok=False):
     mod = ast.Module(body=[node], type_ignores=[])
     ast.fix_missing_locations(mod)
     ns: dict = {}
-    exec(compile(mod, rel, "exec"), ns)
+    # future-annotations (PEP 563) so annotations like ``request: Request`` are
+    # stored lazily: on Python <=3.13 annotations are evaluated eagerly at def
+    # time, which would NameError on names only injected into ns after exec
+    # returns (Request is a test stub, injected by _run_route afterwards).
+    exec(compile(mod, rel, "exec", flags=__future__.annotations.compiler_flag), ns)
     return ns, ns[name]
 
 
@@ -360,7 +365,7 @@ def _run_route(keys, headers_raw, state=None, ring=None):
         "request_ring": ring if ring is not None else _Ring(),
         "JSONResponse": _CapturedResponse,
         "Response": _CapturedResponse,
-        "Request": object,  # annotation only
+        "Request": object,  # annotation never evaluated (future-annotations); intent stub
     })
     request = SimpleNamespace(headers=SimpleNamespace(raw=headers_raw))
     return asyncio.run(route(request))
@@ -403,7 +408,8 @@ def test_key_seam_normalizes_and_falls_back_to_env():
     mod = ast.Module(body=nodes, type_ignores=[])
     ast.fix_missing_locations(mod)
     shared: dict = {"List": typing.List, "os": os, "_METRICS_KEYS": ()}
-    exec(compile(mod, API_REL, "exec"), shared)
+    exec(compile(mod, API_REL, "exec",
+                 flags=__future__.annotations.compiler_flag), shared)
     os.environ.pop("BIGRABBIT_API_KEY", None)
     assert shared["get_metrics_keys"]() == ()
     set = shared["set_metrics_keys"]
