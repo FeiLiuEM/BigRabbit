@@ -79,6 +79,13 @@ _WEIGHT_SUFFIXES = {".gguf", ".safetensors", ".bin", ".pth", ".pt", ".ckpt"}
 
 _DEP_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(.*)$")
 
+# A dependency line is a quoted string literal (possibly followed by a `#`
+# comment, a trailing comma and whitespace). Extracting the literal FIRST kills
+# the comment, the stray closing quote and the comma in one step -- parsing the
+# raw line instead used to leak e.g. `[cpp]==0.1.16", # includes ninja ...`
+# into the specifier (probe-verified in G09r2).
+_QUOTED_RE = re.compile(r'"([^"]*)"')
+
 _REPO_ROOT = Path(__file__).resolve().parents[3]  # .../python/bigrabbit/cli -> repo root
 
 
@@ -99,14 +106,23 @@ def _pyproject_dependencies() -> tuple[str, list[tuple[str, str]]]:
     block = re.search(r"^dependencies\s*=\s*\[(.*?)^\]", text, re.S | re.M)
     if block:
         for line in block.group(1).splitlines():
-            line = line.strip().strip(",")
-            if not line.startswith('"') or line.startswith("#"):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue  # blank / standalone comment lines
+            # 1) Extract the quoted string literal: this drops any trailing
+            #    `# ...` comment, the closing quote and the trailing comma.
+            literal = _QUOTED_RE.search(line)
+            if literal is None:
                 continue
-            body = line.strip('"').split(";")[0].strip()
+            # 2) Drop the PEP 508 environment marker (`; python_version < ...`):
+            #    doctor checks the core contract only.
+            body = literal.group(1).split(";")[0].strip()
+            # 3) Drop `[extras]` from the requirement (they never carry a version).
+            body = re.sub(r"\[[^\]]*\]", "", body).strip()
+            # 4) Split name and specifier.
             found = _DEP_RE.match(body)
-            if found:
-                name = re.sub(r"\[.*\]", "", found.group(1))
-                deps.append((name, found.group(2).strip()))
+            if found and found.group(1):
+                deps.append((found.group(1), found.group(2).strip()))
     if not deps:
         deps = [(name, "") for name in _CORE_MODULES]
     return requires, deps

@@ -91,23 +91,43 @@ def _compatible_release(version: tuple[int, ...], spec: tuple[int, ...]) -> bool
     return version >= spec and version < upper
 
 
-def satisfies(version: str, specifier: str) -> bool:
-    """Does ``version`` satisfy a PEP 440-style ``specifier`` (comma-separated
-    clauses with ==, !=, <=, >=, <, >, ~=)? Uses ``packaging`` when importable
-    (exact); otherwise a stdlib fallback good enough for the pyproject
-    floor/ceiling ranges BigRabbit declares."""
-    try:
-        from packaging.specifiers import SpecifierSet
+def evaluate(version: str, specifier: str) -> tuple[bool, tuple[str, ...]]:
+    """Does ``version`` satisfy a PEP 440-style ``specifier``?
 
-        return SpecifierSet(specifier).contains(version)
+    Returns ``(satisfied, unparsed_clauses)``. ``packaging`` (exact) is used
+    when importable; an ``InvalidSpecifier`` falls through to the stdlib
+    checker instead of crashing -- doctor must not traceback on a malformed
+    clause. Clauses neither backend can parse impose NO constraint: the check
+    is skipped (treated as satisfied) and the unparsed text is returned so
+    the report can say so. A false FAIL caused by doctor's own parsing limits
+    is worse than a skipped check."""
+    try:
+        from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+        try:
+            return SpecifierSet(specifier).contains(version), ()
+        except InvalidSpecifier:
+            pass  # malformed clause -> let the stdlib checker try
     except ImportError:
         pass
+    return _fallback_evaluate(version, specifier)
+
+
+def _fallback_evaluate(version: str, specifier: str) -> tuple[bool, tuple[str, ...]]:
+    """Stdlib checker: good enough for the pyproject floor/ceiling ranges
+    BigRabbit declares. Unparseable clauses are skipped (no constraint),
+    never turned into a failure."""
     got = _version_tuple(version)
+    unparsed: list[str] = []
+    ok = True
     for clause in specifier.split(","):
         clause = clause.strip()
+        if not clause:
+            continue
         match = re.match(r"^(==|!=|~=|>=|<=|>|<)\s*(.+)$", clause)
         if match is None:
-            return False
+            unparsed.append(clause)
+            continue
         op, raw = match.groups()
         want = _version_tuple(raw)
         got, want = _pad(got, want)
@@ -121,8 +141,18 @@ def satisfies(version: str, specifier: str) -> bool:
             "~=": _compatible_release(got, want),
         }[op]
         if not ok:
-            return False
-    return True
+            break
+    if unparsed:
+        # The version contract for this dependency is (partly) unknown to us;
+        # skip the check rather than guess or fail.
+        return True, tuple(unparsed)
+    return ok, ()
+
+
+def satisfies(version: str, specifier: str) -> bool:
+    """Boolean form of :func:`evaluate` (unparseable clauses count as no
+    constraint, i.e. satisfied -- see there)."""
+    return evaluate(version, specifier)[0]
 
 
 def check_gpu(gpus: list[dict] | None, driver_version: str | None = None) -> Check:
@@ -186,17 +216,33 @@ def check_python(python_version: str, requires_python: str,
     details: list[str] = [f"python {python_version} ({requires_python})"]
     hints: list[str] = []
     verdict = PASS
-    if python_version and not satisfies(python_version, requires_python):
-        verdict = FAIL
-        details.append(f"python {python_version} does not satisfy {requires_python!r}")
-        hints.append(f"Install a Python interpreter matching {requires_python!r}.")
+    if python_version:
+        satisfied, unparsed = evaluate(python_version, requires_python)
+        if unparsed:
+            details.append(f"python version check skipped: {requires_python!r} "
+                           f"not parseable (treated as no constraint)")
+        elif not satisfied:
+            verdict = FAIL
+            details.append(f"python {python_version} does not satisfy {requires_python!r}")
+            hints.append(f"Install a Python interpreter matching {requires_python!r}.")
     missing = []
     mismatched = []
+    skipped = []
+    checked = 0
     for module, specifier, installed in deps:
         if installed is None:
             missing.append(module)
-        elif not satisfies(installed, specifier):
+            continue
+        satisfied, unparsed = evaluate(installed, specifier)
+        if unparsed:
+            # The clause is beyond our parsers: skip this version check and
+            # say so, rather than FAIL on doctor's own parsing limits.
+            skipped.append(f"{module} ({specifier})")
+            checked += 1
+        elif not satisfied:
             mismatched.append(f"{module} {installed} (needs {specifier})")
+        else:
+            checked += 1
     if missing:
         verdict = FAIL
         details.append("not installed: " + ", ".join(sorted(missing)))
@@ -207,8 +253,13 @@ def check_python(python_version: str, requires_python: str,
         details.append("version mismatch: " + "; ".join(sorted(mismatched)))
         hints.append("Re-resolve the environment against pyproject.toml "
                      "(e.g. `uv pip install -e .`).")
+    if skipped:
+        details.append("version check skipped (unparseable specifier, treated as "
+                       "no constraint): " + "; ".join(sorted(skipped)))
     if verdict is PASS:
-        details.append(f"{len(deps)} declared dependencies satisfied")
+        details.append(f"{checked}/{len(deps)} declared dependencies satisfied"
+                       if skipped else
+                       f"{len(deps)} declared dependencies satisfied")
     return Check("python", verdict,
                  f"python {python_version}" if python_version else "python environment",
                  tuple(details[1:]), tuple(hints))

@@ -13,7 +13,12 @@ Covered here:
     unreadable-driver warn path
   * python: requires-python satisfaction, missing modules, out-of-range
     versions against the pyproject-style specifiers (packaging when present,
-    the stdlib fallback otherwise -- both must agree on these clauses)
+    the stdlib fallback otherwise -- both must agree on these clauses), and
+    garbage-specifier robustness (no traceback, no false FAIL -- G09r2)
+  * pyproject parser: the CLI-layer _pyproject_dependencies() fed REALISTIC
+    pyproject text (trailing # comments, [extras], PEP 508 markers) and the
+    repo's real pyproject.toml -- every specifier must come out clean
+    (the regression test that catches the G09r2 parse defect)
   * disk: weights + KV reserve vs free space (pass / reserve-short warn /
     hard fail / skip without a model directory)
   * port: bind-probe verdicts with an injected probe (free, in use, out of
@@ -32,9 +37,11 @@ bigrabbit/cli/doctor.py -- they are the IO layer around these pure verdicts,
 verified on a real machine per the window checklist in report.md.
 """
 import json
+import re
 import sys
 import tempfile
 import traceback
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -340,6 +347,122 @@ def test_cgroup_unlimited_and_zero_headroom():
         check = doctor.check_cgroup(limit, headroom)
         assert check.verdict == WARN
         assert any("zero" in h or "Free memory" in h for h in check.hints), check.hints
+
+
+# --- pyproject parser + specifier robustness (G09r2 regression) -------------
+#
+# Lesson from the G09r2 probe: mirror tests must feed the parser REALISTIC
+# input -- trailing `#` comments, [extras], PEP 508 markers, stray closing
+# quotes -- not just clean fake lines. The old parser only stripped `;`
+# markers, so `"textual>=8,<9",  # br monitor` leaked the comment into the
+# specifier; satisfies() then either crashed (packaging InvalidSpecifier) or
+# reported a false "version mismatch" on healthy machines.
+
+def _load_cli_doctor():
+    """Load python/bigrabbit/cli/doctor.py under a synthetic package so its
+    relative `from ..doctor import ...` resolves to the already-loaded verdict
+    module -- without importing the torch-laden bigrabbit/__init__.py."""
+    pkg = types.ModuleType("g09_cli_pkg")
+    pkg.__path__ = []
+    sub = types.ModuleType("g09_cli_pkg.cli")
+    sub.__path__ = []
+    sys.modules["g09_cli_pkg"] = pkg
+    sys.modules["g09_cli_pkg.cli"] = sub
+    pkg.doctor = doctor
+    sys.modules["g09_cli_pkg.doctor"] = doctor
+    return _load("g09_cli_pkg.cli.doctor", "python/bigrabbit/cli/doctor.py")
+
+
+cli_doctor = _load_cli_doctor()
+
+# Four line shapes the real pyproject.toml uses: plain, comment tail, extras,
+# marker -- plus the exact probe cases from the orchestrator's G09r2 report.
+SIMULATED_PYPROJECT = '''\
+[project]
+requires-python = ">=3.10"
+dependencies = [
+    "apache-tvm-ffi[cpp]==0.1.16", # includes ninja for runtime compilation
+    "einops>=0.8,<1",
+    # slot_cache: a standalone comment line, no quotes to extract
+    "flashlib==0.3.0", # pin it
+    "nvidia-ml-py>=12",  # NVML: GPU telemetry and per-process device memory
+    "textual>=8,<9",  # br monitor
+    "triton==3.6.0; platform_system == 'Linux'",
+    "foo>=1; python_version<'3.12'",
+]
+'''
+
+def _assert_specifiers_clean(deps):
+    """Every specifier is either empty or starts with a comparison operator
+    and contains no comment/quote/bracket/semicolon debris."""
+    for name, spec in deps:
+        assert spec == "" or re.match(r"^[=<>!~]", spec), (name, spec)
+        assert not set(spec) & set('#"[];'), (name, spec)
+
+
+def test_parser_cleans_simulated_pyproject_lines():
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "pyproject.toml").write_text(SIMULATED_PYPROJECT)
+        saved = cli_doctor._REPO_ROOT
+        try:
+            cli_doctor._REPO_ROOT = Path(d)
+            requires, deps = cli_doctor._pyproject_dependencies()
+        finally:
+            cli_doctor._REPO_ROOT = saved
+    assert requires == ">=3.10"
+    got = dict(deps)
+    # The exact probe cases: clean specifiers, extras and comments gone.
+    assert got["apache-tvm-ffi"] == "==0.1.16"
+    assert got["einops"] == ">=0.8,<1"
+    assert got["flashlib"] == "==0.3.0"
+    assert got["nvidia-ml-py"] == ">=12"
+    assert got["textual"] == ">=8,<9"
+    assert got["triton"] == "==3.6.0"       # marker dropped
+    assert got["foo"] == ">=1"              # marker with inner quotes dropped
+    _assert_specifiers_clean(deps)
+
+
+def test_parser_clean_on_real_repo_pyproject():
+    """Regression test for the G09r2 defect: run the parser against the
+    repository's REAL pyproject.toml (checkout-local) and assert every
+    specifier is clean. This is the check that would have caught the bug."""
+    requires, deps = cli_doctor._pyproject_dependencies()  # reads repo pyproject.toml
+    assert len(deps) >= 20, deps  # the core contract parsed, not the fallback list
+    assert requires  # e.g. ">=3.10"
+    by_name = dict(deps)
+    for name in ("apache-tvm-ffi", "einops", "flashlib", "nvidia-ml-py",
+                 "textual", "torch", "transformers", "triton"):
+        assert name in by_name, name
+    _assert_specifiers_clean(deps)
+
+
+def test_satisfies_garbage_specifiers_never_raise():
+    # Whatever backend is present (packaging or stdlib), a malformed clause
+    # must not traceback -- doctor runs on the broken environments it reports on.
+    for junk in ('[cpp]==0.1.16"', '==0.3.0", # pin it', "nonsense!!", "",
+                 ">=12\"  # NVML", "; python_version<'3.12'", "==="):
+        try:
+            result = doctor.satisfies("1.2.3", junk)
+        except Exception:
+            raise AssertionError(f"satisfies raised on {junk!r}")
+        assert isinstance(result, bool)
+
+
+def test_check_python_skips_unparseable_specifier_without_failing():
+    # The G09r2 failure mode: a garbage specifier used to yield "version
+    # mismatch" (false FAIL) or an InvalidSpecifier traceback. It must now be
+    # skipped with a note in details -- the verdict stays PASS.
+    check = doctor.check_python("3.12.3", ">=3.10",
+                                [("apache-tvm-ffi", '[cpp]==0.1.16"', "0.1.16"),
+                                 ("numpy", ">=2.0,<2.5", "2.3.2")])
+    assert check.verdict == PASS, check
+    assert any("skipped" in d and "apache-tvm-ffi" in d for d in check.details), check.details
+    # A genuinely mismatched version still FAILs (skip must not mask real breaks).
+    check = doctor.check_python("3.12.3", ">=3.10",
+                                [("apache-tvm-ffi", '[cpp]==0.1.16"', "9.9.9"),
+                                 ("numpy", ">=2.0,<2.5", "1.26.0")])
+    assert check.verdict == FAIL
+    assert any("numpy" in d for d in check.details), check.details
 
 
 # --- aggregation, exit code, report ----------------------------------------
