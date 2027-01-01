@@ -49,6 +49,9 @@ def _load_prom():
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load {PROM_REL}")
     module = importlib.util.module_from_spec(spec)
+    # Register before exec: 3.14's dataclasses resolves the module namespace
+    # via sys.modules when processing the Family dataclass.
+    sys.modules["g11_prom"] = module
     spec.loader.exec_module(module)
     return module
 
