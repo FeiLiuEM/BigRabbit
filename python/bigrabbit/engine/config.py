@@ -155,9 +155,9 @@ class EngineConfig:
     use_pynccl: bool = True
     max_seq_len_override: int | None = None
     # Host memory (GiB) for idle prefix-cache data per engine worker; 0 keeps it off.
-    # None: RAM-aware auto sizing (kvcache/host_budget.py): 10% of the host memory
-    # available once the model is loaded, at most 32 GiB; above 64 GiB of total RAM the
-    # auto budget may rise (40% of that free memory, 25% of the RAM, at most 64 GiB).
+    # None: auto sizing (kvcache/host_budget.py), one formula on every machine:
+    # min(40% of the host memory available once the model is loaded, 25% of the RAM,
+    # 64 GiB), computed host-wide and divided by the TP workers sharing the host.
     prefix_cache_host_gib: float | None = None
     # GiB per GPU worker shared by target KV, GDN states and records, and drafter history.
     # None sizes the shared pool automatically.

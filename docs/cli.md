@@ -210,7 +210,7 @@ Without offloaded experts `aimd` keeps the largest graph batch size within the r
 | `--kv-soft-limit` | 16384 | Preferred GPU KV tokens per active request, rounded up to a page. Applies only when the effective placement is `kv-hybrid`. |
 | `--attention-backend`, `--attn` | auto | Leave on `auto`; Flash-Next uses `qsa_sparse` |
 | `--cache-type` | radix | `radix` reuses shared prompt prefixes (including linear-attention states); `naive` disables reuse |
-| `--prefix-cache-host-gib` | auto: RAM-aware — 10% of the host memory available once weights, experts and host tables are loaded, at most 32 GiB; above 64 GiB of total RAM the budget rises up to 40% of that free memory and 25% of the RAM, at most 64 GiB, and never below the 10%/32 GiB rule (the smallest over TP ranks). An explicit value is used as given, never clamped | Pinned host GiB per worker shared by cached prefixes, paused requests and active host KV. Set to 0 to disable the host tier. |
+| `--prefix-cache-host-gib` | auto: min(40% of the host memory available once weights, experts and host tables are loaded, 25% of the RAM, 64 GiB), computed for the whole host and divided by the TP workers sharing it (the smallest over TP ranks). An explicit value is per worker, used as given, never clamped | Pinned host GiB per worker shared by cached prefixes, paused requests and active host KV. Set to 0 to disable the host tier. |
 | `--prefix-cache-policy` | baseline | Where linear-attention states are kept: `baseline` near each prompt end, `continuation` at each round's prompt and committed ends and at observed fork points |
 | `--enable-special-token-ckpt` | off | Keep a reuse point right after the tool-call opener token, so a client that rewrites a tool call only invalidates the call body |
 
@@ -224,15 +224,17 @@ does not automatically enlarge captured graphs or execution buffers. See
 [memory accounting](monitoring.md#shared-gpu-memory-accounting) for physical occupancy and
 expert residency.
 
-The host tier's automatic budget is RAM-aware. Machines with 64 GiB of RAM or less keep
-the historical rule: 10% of the memory available once the model is loaded, at most 32 GiB.
-Larger machines may get more — up to 40% of that free memory and a quarter of the
-machine's RAM, at most 64 GiB, and never less than the historical rule — so long-context
-multi-agent workloads can park more conversations in host memory without a flag. An
-explicit `--prefix-cache-host-gib` always wins and is used as given; the engine logs the
-budget it resolved at startup. To restore the historical budget on a large machine, pass
-the value the old rule produced there (10% of the memory available after loading, at most
-32 GiB); `0` still disables the tier entirely.
+The host tier's automatic budget uses one formula on every machine: the smaller of
+40% of the memory free once the model is loaded, a quarter of the machine's RAM and
+64 GiB. Host memory is shared by the engine's workers, so the formula sizes the host
+as a whole and each TP worker on it gets its share — a 128 GiB machine with 50 GiB
+free after loading budgets 20 GiB for the host and 5 GiB per worker over four
+workers — and the smallest value over TP ranks wins, so every rank keeps the same
+data. An explicit `--prefix-cache-host-gib` is per worker, always wins and is used as
+given, never clamped; the engine logs the effective budget once the host cache is
+initialized. To restore the historical budget, pass the value the old rule produced
+there (10% of the memory available after loading, at most 32 GiB); `0` still disables
+the tier entirely.
 
 Automatic memory sizing never shortens a context set with `--max-seq-len-override`. It
 shortens the checkpoint's own only for a model that `--dense-split auto` cannot fit

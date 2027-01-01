@@ -1169,19 +1169,21 @@ class CacheManager:
         # A longer prompt moves the state lock. Keep the reader's original
         # branch in the normal resume order, without pinning it like a restore.
         active = {r.round_states[0] for r in self._residents.values()} if self._protect_history else ()
-        before = self.host.store.used if self.host is not None else 0
         self.tree.evict_host(enough, reach, tiered=self.residency is not None,
                              restore_targets=self._host_restore_targets(), active_entries=active)
-        if self.host is not None:
-            # Eviction only releases host copies, and the store frees them synchronously
-            # when their last reference goes: the drop is what eviction reclaimed.
-            self.stats["host_evicted_bytes"] += max(0, before - self.host.store.used)
 
     def _make_host_room(self, rows: list[int], units: int, reach: int) -> None:
         def enough():
             return self.host.store.fits(rows, units)
 
         self._retire_host_pages()
+        # The eviction counter samples the store around this whole cycle, not inside
+        # _evict_host: eviction only unlinks tree entries, and the unlinked nodes keep
+        # the last host-copy references until they are released here -- or until their
+        # deferred page frees flush with the next retire below -- so the bytes the
+        # eviction reclaims land in store.used only after the release, not during it
+        # (PR #32 review: sampling inside _evict_host missed the evicted KV payload).
+        before = self.host.store.used if self.host is not None else 0
         while self.tree is not None and not enough():
             self._evict_host(enough, reach)
             released = self.tree.take_released()
@@ -1189,6 +1191,8 @@ class CacheManager:
             if self.residency is None or not released.kv.numel():
                 break
             self._retire_host_pages()
+        if self.host is not None:
+            self.stats["host_evicted_bytes"] += max(0, before - self.host.store.used)
 
     def _retire_host_pages(self) -> None:
         # A page freed earlier in this batch can still own the last host reference.
@@ -1447,9 +1451,13 @@ class CacheManager:
         store = self.host.store
         pause = self.pause_reserve()
         if self.tree is not None:
+            # Same accounting as _make_host_room: the release below, not the eviction's
+            # unlink, is where evicted pages give their host bytes back.
+            before = store.used
             self._evict_host(lambda: store.budget - store.used >= size + pause and store.fits([size], 1),
                              reach=3)
             self._release(self.tree.take_released())
+            self.stats["host_evicted_bytes"] += max(0, before - store.used)
         grant = store.reserve(size, pause, self._pause_copies())
         if not self._agree(grant is not None):
             if grant is not None and grant[1]:

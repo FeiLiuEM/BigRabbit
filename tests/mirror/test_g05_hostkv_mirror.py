@@ -1,28 +1,40 @@
-"""G05 mirror tests: host KV tier capacity sizing and eviction-key semantics.
+"""G05 review-round mirror tests: unified host-tier sizing, per-worker split, eviction
+accounting, and eviction-key semantics.
 
-Stdlib only, no torch: the pure modules are loaded straight from their files so this
-runs anywhere python3 does, on any machine:
+Stdlib only, no torch: the pure modules are loaded straight from their files, and the
+few torch-bound functions that carry review-round logic (prefix_store.host_budget_bytes,
+CacheManager._make_host_room/_evict_host) are extracted with ``ast`` and run against
+mocks, so this runs anywhere python3 does, on any machine:
 
     python3 tests/mirror/test_g05_hostkv_mirror.py   # exit 0 = all pass, 1 = a failure
 
-Covered here (the dependency-free layers):
-  * the auto host-tier budget rule -- the historical 10% / 32 GiB rule, the 64 GiB
-    total-RAM gate, the 40%-of-free / 25%-of-total / 64 GiB adaptive terms, the
-    raise-only invariant and monotonicity (kvcache/host_budget.py),
-  * explicit --prefix-cache-host-gib pass-through (never clamped) and negative
-    rejection (the same helper EngineConfig calls),
+Covered here:
+  * the auto host-tier budget rule -- one formula on every machine (no 64 GiB gate,
+    no legacy floor): min(40% of free-after-load, 25% of total RAM, 64 GiB), the cap
+    boundaries, monotonicity, and the host-wide -> per-worker division (host_budget.py)
+  * the real host_budget_bytes wrapper: division by the TP worker count, the MIN
+    reduction across ranks, and the explicit value passing through untouched
+    (prefix_store.py, extracted + mocked torch)
+  * eviction accounting: the evicted bytes counter must include what the release step
+    -- not the unlink -- gives back, including deferred releases (cache.py methods
+    extracted + mocked; PR #32 review: the old in-_evict_host sampling missed the
+    evicted KV payload held by unlinked nodes' host-copy references)
   * the policy eviction keys that order host-tier eviction within a priority level
-    (kvcache/prefix_policy.py).
+    (kvcache/prefix_policy.py)
 
 Not mirror-able by design: the eviction priority *levels* (cold prefix first, then
 resume points / active entries, pending restores last; pauses lease-protected) live
 in radix_cache.evict_host / _host_eviction behind torch. Their ordering is pinned by
 the real-suite CPU test tests/engine/test_host_resume_priority.py, which the
-orchestrator runs in the final verification (see report.md).
+orchestrator runs in the final verification (see report.md). The lease_park eviction
+accounting follows the same evict-then-release sampling as _make_host_room (covered
+there); its lease/reserve machinery needs torch and is left to the real suite.
 """
+import ast
 import importlib.util
 import sys
 import traceback
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,33 +51,71 @@ def _load(name: str, rel: str):
     return module
 
 
+def _function_node(rel: str, class_name: str | None, name: str):
+    """The ast node of one function of a class (or of the module), without executing
+    the module's heavy imports."""
+    tree = ast.parse((ROOT / rel).read_text())
+    scope = tree
+    if class_name is not None:
+        scope = next(n for n in ast.walk(tree)
+                     if isinstance(n, ast.ClassDef) and n.name == class_name)
+    node = next((n for n in ast.walk(scope)
+                 if isinstance(n, ast.FunctionDef) and n.name == name), None)
+    if node is None:
+        raise RuntimeError(f"{rel}: function {name!r} not found")
+    return node
+
+
+def _run_function(node, rel: str, ns: dict):
+    """Exec one function node into ``ns`` (its globals) and return the function."""
+    mod = ast.Module(body=[node], type_ignores=[])
+    ast.fix_missing_locations(mod)
+    exec(compile(mod, rel, "exec"), ns)
+    return ns[node.name]
+
+
 budget = _load("g05_host_budget", "python/bigrabbit/kvcache/host_budget.py")
 policy = _load("g05_prefix_policy", "python/bigrabbit/kvcache/prefix_policy.py")
 
 
-# ---------------------------------------------------------------- capacity: legacy rule
+# ---------------------------------------------------------------- capacity: the unified formula
 
-def test_small_machines_keep_the_legacy_rule():
-    """Total RAM at or below 64 GiB: exactly min(10% of available, 32 GiB), as before."""
-    for total_gib, avail_gib in [(8, 6), (16, 14), (32, 30), (32, 1), (64, 64),
-                                 (64, 60), (64, 8), (8, 0)]:
-        want = min(avail_gib * GIB // 10, 32 * GIB)
-        got = budget.default_host_budget_bytes(avail_gib * GIB, total_gib * GIB)
-        assert got == want, (total_gib, avail_gib, got, want)
-
-
-def test_unknown_total_keeps_the_legacy_rule():
-    """MemTotal unreadable (None): fall back to the historical rule, whatever is free."""
-    for avail_gib in (10, 100, 500):
-        want = min(avail_gib * GIB // 10, 32 * GIB)
-        got = budget.default_host_budget_bytes(avail_gib * GIB, None)
-        assert got == want, (avail_gib, got, want)
+def test_small_machines_get_the_unified_formula():
+    """No 64 GiB gate anymore: a 32 GiB machine gets min(40% of free, 25% of RAM, 64 GiB).
+    24 GiB free, 32 GiB total -> min(9.6, 8, 64) = 8 GiB (the old rule gave 2.4)."""
+    got = budget.default_host_budget_bytes(24 * GIB, 32 * GIB)
+    assert got == 8 * GIB, got
+    # An 8 GiB machine with 6 free: min(2.4, 2, 64) = 2 GiB.
+    assert budget.default_host_budget_bytes(6 * GIB, 8 * GIB) == 2 * GIB
 
 
-def test_legacy_cap_is_32gib():
-    assert budget.legacy_host_budget_bytes(1024 * GIB) == 32 * GIB
-    # A tiny machine with (impossibly) much free memory still caps at 32 GiB.
-    assert budget.default_host_budget_bytes(1000 * GIB, 32 * GIB) == 32 * GIB
+def test_free_share_bounds_the_budget():
+    """Plenty of RAM, modest free memory: 40% of free binds first.
+    1 TiB total, 100 GiB free -> min(40, 256, 64) = 40 GiB."""
+    assert budget.default_host_budget_bytes(100 * GIB, 1024 * GIB) == 40 * GIB
+
+
+def test_total_share_bounds_the_budget():
+    """200 GiB total, 190 free: 40% of free would be 76 GiB, a quarter of RAM is 50."""
+    assert budget.default_host_budget_bytes(190 * GIB, 200 * GIB) == 50 * GIB
+
+
+def test_absolute_cap_is_64gib():
+    assert budget.default_host_budget_bytes(1000 * GIB, 1024 * GIB) == 64 * GIB
+    # Exactly at the cap: 40% of 160 GiB free is exactly 64 GiB.
+    assert budget.default_host_budget_bytes(160 * GIB, 1024 * GIB) == 64 * GIB
+
+
+def test_maintainer_example_128gib_machine():
+    """The review's host-wide example: 128 GiB RAM, 50 GiB free after loading ->
+    min(20, 32, 64) = 20 GiB for the host."""
+    assert budget.default_host_budget_bytes(50 * GIB, 128 * GIB) == 20 * GIB
+
+
+def test_unreadable_total_drops_only_the_total_term():
+    """MemTotal unreadable (None): the 25%-of-RAM term is skipped, the other two bind."""
+    assert budget.default_host_budget_bytes(100 * GIB, None) == 40 * GIB
+    assert budget.default_host_budget_bytes(1000 * GIB, None) == 64 * GIB
 
 
 def test_no_memory_means_no_tier():
@@ -74,47 +124,188 @@ def test_no_memory_means_no_tier():
     assert budget.default_host_budget_bytes(-1, 128 * GIB) == 0  # guarded, never negative
 
 
-# ---------------------------------------------------------------- capacity: adaptive rule
-
-def test_target_124gib_machine_gets_the_adaptive_budget():
-    """The task's target shape: 124 GiB RAM, ~115 GiB free once the model is loaded."""
-    total, avail = 124 * GIB, 115 * GIB
-    legacy = min(avail // 10, 32 * GIB)                    # 11.5 GiB
-    adaptive = min(avail * 2 // 5, total // 4, 64 * GIB)   # min(46, 31, 64) = 31 GiB
-    assert legacy == (115 * GIB) // 10
-    assert adaptive == 31 * GIB
-    got = budget.default_host_budget_bytes(avail, total)
-    assert got == adaptive and got > legacy
-
-
-def test_adaptive_gate_boundary_at_64gib():
-    at_gate = budget.default_host_budget_bytes(60 * GIB, 64 * GIB)
-    assert at_gate == 6 * GIB  # exactly 64 GiB: legacy rule
-    over_gate = budget.default_host_budget_bytes(60 * GIB, 64 * GIB + 1)
-    # One byte more RAM: min(40% of 60, 25% of 64+, 64) = 16 GiB, above the 6 GiB legacy.
-    assert over_gate == min(60 * GIB * 2 // 5, (64 * GIB + 1) // 4, 64 * GIB) == 16 * GIB
-
-
-def test_total_share_bounds_the_budget():
-    """200 GiB total, 190 free: 40% of free would be 76 GiB, a quarter of RAM is 50."""
-    got = budget.default_host_budget_bytes(190 * GIB, 200 * GIB)
-    assert got == 50 * GIB
-
-
-def test_absolute_cap_is_64gib():
-    assert budget.default_host_budget_bytes(1000 * GIB, 1024 * GIB) == 64 * GIB
-
-
-def test_never_below_legacy_and_monotone_in_free_memory():
-    for total_gib in (16, 32, 64, 65, 96, 124, 256, 512, 1024):
+def test_monotone_in_free_memory():
+    for total_gib in (8, 32, 64, 124, 256, 1024):
         total, last = total_gib * GIB, 0
         for free_gib in range(0, 300, 7):
-            avail = free_gib * GIB
-            got = budget.default_host_budget_bytes(avail, total)
-            legacy = min(avail // 10, 32 * GIB)
-            assert got >= legacy, (total_gib, free_gib, got, legacy)
+            got = budget.default_host_budget_bytes(free_gib * GIB, total)
             assert got >= last, (total_gib, free_gib, got, last)  # more free => never less
             last = got
+
+
+# ---------------------------------------------------------------- capacity: per-worker split
+
+def test_host_budget_is_divided_by_the_worker_count():
+    """Host memory is shared: the review's example -- 20 GiB host-wide over 4 TP workers
+    is 5 GiB per worker."""
+    host = budget.default_host_budget_bytes(50 * GIB, 128 * GIB)
+    assert host == 20 * GIB
+    assert budget.default_host_budget_bytes(50 * GIB, 128 * GIB, workers=4) == 5 * GIB
+    assert budget.default_host_budget_bytes(50 * GIB, 128 * GIB, workers=1) == 20 * GIB
+
+
+def test_worker_split_floors_at_byte_granularity():
+    # The split is integer division of the host-wide bytes: 20 GiB over 3 workers is
+    # floor(20 GiB / 3) bytes each -- under the host budget, never over.
+    host = budget.default_host_budget_bytes(50 * GIB, 128 * GIB)
+    per = budget.default_host_budget_bytes(50 * GIB, 128 * GIB, workers=3)
+    assert per == host // 3 and per * 3 <= host
+    # A tiny host budget shrinks each worker's share but never goes negative.
+    assert budget.default_host_budget_bytes(2 * GIB, 2 * GIB, workers=8) == (GIB // 2) // 8
+    assert budget.default_host_budget_bytes(0, 128 * GIB, workers=4) == 0
+
+
+# ---------------------------------------------------------------- the wrapper: split + MIN reduction
+
+class _FakeTensor:
+    def __init__(self, value):
+        self.value = value
+
+    def item(self):
+        return self.value
+
+
+def _budget_wrapper_ns(other_ranks=()):
+    """Exec the real prefix_store.host_budget_bytes against a fake torch: all_reduce
+    takes the MIN of this rank's value and ``other_ranks``."""
+    rel = "python/bigrabbit/kvcache/prefix_store.py"
+
+    def all_reduce(tensor, op=None, group=None):
+        assert op is not None and group is not None
+        tensor.value = min([tensor.value, *other_ranks])
+
+    ns = {
+        "torch": SimpleNamespace(tensor=lambda values: _FakeTensor(values[0]),
+                                 distributed=SimpleNamespace(
+                                     all_reduce=all_reduce,
+                                     ReduceOp=SimpleNamespace(MIN="min"))),
+        "default_host_budget_bytes": budget.default_host_budget_bytes,
+        "explicit_host_budget_bytes": budget.explicit_host_budget_bytes,
+        "mem_available": lambda: ns["__avail__"],
+        "mem_total": lambda: ns["__total__"],
+    }
+    ns["__avail__"], ns["__total__"] = 0, 0
+    ns["host_budget_bytes"] = _run_function(_function_node(rel, None, "host_budget_bytes"), rel, ns)
+    return ns
+
+
+def _wrap_config(gib, tp_size):
+    return SimpleNamespace(prefix_cache_host_gib=gib,
+                           tp_info=SimpleNamespace(size=tp_size))
+
+
+def test_wrapper_divides_the_auto_budget_by_tp_workers():
+    ns = _budget_wrapper_ns()
+    ns["__avail__"], ns["__total__"] = 50 * GIB, 128 * GIB
+    got = ns["host_budget_bytes"](_wrap_config(None, 4), group=None)
+    assert got == 5 * GIB  # (min(20, 32, 64) host) / 4 workers
+
+
+def test_wrapper_keeps_the_min_reduction_across_ranks():
+    """Every rank keeps the same data: the smallest resolved budget wins."""
+    ns = _budget_wrapper_ns(other_ranks=(4 * GIB, 6 * GIB))  # two poorer ranks
+    ns["__avail__"], ns["__total__"] = 50 * GIB, 128 * GIB
+    got = ns["host_budget_bytes"](_wrap_config(None, 4), group="tp-cpu")
+    assert got == 4 * GIB  # min(5 GiB local, 4, 6)
+    # Same figures with no poorer rank: the MIN changes nothing.
+    ns2 = _budget_wrapper_ns(other_ranks=(5 * GIB, 5 * GIB))
+    ns2["__avail__"], ns2["__total__"] = 50 * GIB, 128 * GIB
+    assert ns2["host_budget_bytes"](_wrap_config(None, 4), group="tp-cpu") == 5 * GIB
+
+
+def test_wrapper_uses_an_explicit_value_as_given_per_worker():
+    """An explicit --prefix-cache-host-gib is per worker: never divided, never clamped."""
+    ns = _budget_wrapper_ns(other_ranks=(999 * GIB,))
+    got = ns["host_budget_bytes"](_wrap_config(8, 4), group="tp-cpu")
+    assert got == 8 * GIB  # the fake other ranks must not drag it down: no reduction path
+    ns2 = _budget_wrapper_ns()
+    ns2["__avail__"], ns2["__total__"] = 50 * GIB, 128 * GIB
+    assert ns2["host_budget_bytes"](_wrap_config(512, 4), group=None) == 512 * GIB
+
+
+# ---------------------------------------------------------------- eviction accounting (F1)
+
+def _accounting_mocks():
+    """Bind the real CacheManager._make_host_room/_evict_host (extracted, torch-free
+    bodies) to mocks of the store, tree, residency and release steps."""
+    rel = "python/bigrabbit/engine/cache.py"
+    ns = {}
+    make_host_room = _run_function(
+        _function_node(rel, "CacheManager", "_make_host_room"), rel, ns)
+    cache_evict_host = _run_function(
+        _function_node(rel, "CacheManager", "_evict_host"), rel, ns)
+
+    store = SimpleNamespace(budget=2000, used=2000)
+
+    def fits(rows, units):
+        return store.budget - store.used >= sum(rows) * units
+
+    store.fits = fits
+    deferred = []          # what _release defers (page frees flush at the next retire)
+    immediate = [640]      # what eviction itself frees synchronously (refs at unlink)
+
+    class _Evicted:
+        kv = SimpleNamespace(numel=lambda: 454)
+
+    tree = SimpleNamespace(
+        evict_payload=immediate[0],
+        released=_Evicted(),
+    )
+
+    def tree_evict_host(enough, reach, tiered, restore_targets, active_entries):
+        store.used -= tree.evict_payload          # refs dropped during the unlink
+        tree.evict_calls = (reach, tiered, restore_targets, active_entries)
+
+    def take_released():
+        return tree.released
+
+    tree.evict_host = tree_evict_host
+    tree.take_released = take_released
+
+    def release(ev):
+        deferred.append(454)                      # the KV payload: refs go at the retire
+
+    def retire_host_pages():
+        for size in deferred:
+            store.used -= size
+        deferred.clear()
+
+    mock = SimpleNamespace(
+        host=SimpleNamespace(store=store),
+        tree=tree,
+        residency=object(),                       # non-None: the cycle retires pages
+        stats={"host_evicted_bytes": 0},
+        _protect_history=False,
+        _residents={},
+        _host_restore_targets=lambda: None,
+        _release=release,
+        _retire_host_pages=retire_host_pages,
+    )
+    mock._evict_host = types.MethodType(cache_evict_host, mock)
+    mock._make_host_room = types.MethodType(make_host_room, mock)
+    return mock, store
+
+
+def test_eviction_counter_includes_the_deferred_release():
+    """PR #32 repro shape, scaled: the store is full; eviction unlinks entries whose
+    host payload (454) is still referenced by the unlinked nodes and lands only at the
+    release/retire step (640 is freed during the unlink itself). The counter must show
+    the whole reclaim -- sampling inside _evict_host alone would report 640 and miss
+    the 454, exactly the review's 109.8 vs 64.4 / missing-45.4 gap."""
+    mock, store = _accounting_mocks()
+    mock._make_host_room([100], 1, 2)             # the caller needs 100 bytes of room
+    assert mock.stats["host_evicted_bytes"] == 640 + 454
+    assert store.used == 2000 - 640 - 454
+    reach, tiered, _, _ = mock.tree.evict_calls
+    assert reach == 2 and tiered is True          # eviction behavior itself unchanged
+
+
+def test_eviction_counter_zero_when_no_eviction_happened():
+    mock, store = _accounting_mocks()
+    store.used = 0                                # room already fits: loop never runs
+    mock._make_host_room([100], 1, 2)
+    assert mock.stats["host_evicted_bytes"] == 0
+    assert store.used == 0
 
 
 # ---------------------------------------------------------------- capacity: explicit values

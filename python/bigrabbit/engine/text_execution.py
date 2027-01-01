@@ -28,7 +28,7 @@ from bigrabbit.engine.table import TableManager
 from bigrabbit.dmi import DMI
 from bigrabbit.engine.observations import build as build_observer
 from bigrabbit.kvcache.prefix_store import host_budget_bytes
-from bigrabbit.utils import init_logger, load_tokenizer
+from bigrabbit.utils import init_logger, load_tokenizer, mem_GB
 
 if TYPE_CHECKING:
     from bigrabbit.worker.worker import Worker
@@ -122,6 +122,21 @@ class TextExecution:
             page_units=engine.page_units,
             require_prefix_data=self.observer is not None and self.observer.full_prompt,
         )
+        # The effective host budget is logged once the host cache is actually built:
+        # this covers an explicit --prefix-cache-host-gib and every KV placement (the
+        # old auto-only startup log skipped both). All ranks agree on the budget, so
+        # rank 0's per-worker figure times the worker count is the host total.
+        host = self.cache.host
+        if host is not None:
+            per_worker = host.store.budget
+            workers = config.tp_info.size
+            if workers > 1:
+                logger.info_rank0(f"Host KV tier: {mem_GB(per_worker)} per worker, "
+                                  f"{mem_GB(per_worker * workers)} total across {workers} "
+                                  f"workers (host cache initialized)")
+            else:
+                logger.info_rank0(f"Host KV tier: {mem_GB(per_worker)} "
+                                  f"(host cache initialized)")
 
     @property
     def wave_active(self) -> bool:

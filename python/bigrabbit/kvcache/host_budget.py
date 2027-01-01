@@ -8,47 +8,36 @@ from __future__ import annotations
 
 GIB = 1 << 30
 
-# The historical auto rule, kept as the floor every machine gets: 10% of the host
-# memory available once the model, expert banks and host tables are loaded, at most
-# 32 GiB. Machines at or below ADAPTIVE_MIN_TOTAL_BYTES keep exactly this rule.
-LEGACY_SHARE_PERCENT = 10
-LEGACY_CAP_BYTES = 32 * GIB
-
-# Above this total RAM the auto budget may rise, concept for concept like a serving
-# stack that parks whole conversations in RAM: a share of the memory that is free
-# after the model is loaded, bounded by a share of the machine's RAM (co-located
-# services keep their quarter) and by an absolute ceiling (the tier is one pinned
-# allocation at startup). The rule only ever raises: whatever it cannot show above
-# the historical rule is left to it, so small machines, RAM-filled machines,
-# unreadable figures and every explicit --prefix-cache-host-gib behave as before.
-ADAPTIVE_MIN_TOTAL_BYTES = 64 * GIB
+# One rule for every machine, applied to the host as a whole and then shared by the
+# TP workers on it: a share of the memory that is free after the model is loaded,
+# bounded by a share of the machine's RAM (co-located services keep their quarter)
+# and by an absolute ceiling (the tier is one pinned allocation per worker at
+# startup). The maintainer review of PR #32 asked to drop the old 64 GiB gate and
+# the raise-only-vs-legacy floor: the formula below applies everywhere, small
+# machines included.
 ADAPTIVE_SHARE_OF_FREE_NUM = 2  # 40% of the memory free after loading
 ADAPTIVE_SHARE_OF_FREE_DEN = 5
 ADAPTIVE_SHARE_OF_TOTAL_DEN = 4  # never more than a quarter of the machine's RAM
 ADAPTIVE_CAP_BYTES = 64 * GIB
 
 
-def legacy_host_budget_bytes(available: int) -> int:
-    """The historical auto rule: 10% of ``available`` bytes, at most 32 GiB."""
-    return min(max(available, 0) // LEGACY_SHARE_PERCENT, LEGACY_CAP_BYTES)
-
-
-def default_host_budget_bytes(available: int, total: int | None = None) -> int:
+def default_host_budget_bytes(available: int, total: int | None = None, workers: int = 1) -> int:
     """The auto host-tier budget for one worker, from the host's memory figures.
 
-    ``available``: bytes the kernel reports free once the model is loaded
-    (MemAvailable, reclaimable cache included). ``total``: bytes of RAM the machine
-    has (MemTotal); ``None`` (unreadable) keeps the historical rule. On machines
-    above ``ADAPTIVE_MIN_TOTAL_BYTES`` the budget rises up to 40% of ``available``
-    and 25% of ``total``, at most ``ADAPTIVE_CAP_BYTES``; it never falls below the
-    historical rule.
+    The host-wide budget is ``min(40% of available, 25% of total, ADAPTIVE_CAP_BYTES)``
+    -- ``total is None`` (MemTotal unreadable) drops the 25% term -- and host memory is
+    shared by every TP worker on this host, so each worker gets ``host // workers``
+    (integer division; a host budget below the worker count disables the tier per
+    worker). ``workers`` defaults to 1; ``prefix_store`` passes the engine's TP size.
+    An explicit ``--prefix-cache-host-gib`` never goes through here: it is used as
+    given, per worker, and is not divided.
     """
-    legacy = legacy_host_budget_bytes(available)
-    if total is None or total <= ADAPTIVE_MIN_TOTAL_BYTES:
-        return legacy
-    adaptive = min((max(available, 0) * ADAPTIVE_SHARE_OF_FREE_NUM) // ADAPTIVE_SHARE_OF_FREE_DEN,
-                   total // ADAPTIVE_SHARE_OF_TOTAL_DEN, ADAPTIVE_CAP_BYTES)
-    return max(legacy, adaptive)
+    free_share = (max(available, 0) * ADAPTIVE_SHARE_OF_FREE_NUM) // ADAPTIVE_SHARE_OF_FREE_DEN
+    terms = [free_share, ADAPTIVE_CAP_BYTES]
+    if total is not None:
+        terms.append(max(total, 0) // ADAPTIVE_SHARE_OF_TOTAL_DEN)
+    host_budget = min(terms)
+    return host_budget // max(workers, 1)
 
 
 def explicit_host_budget_bytes(gib: float) -> int:

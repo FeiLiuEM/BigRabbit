@@ -29,13 +29,16 @@ STAGING_BYTES = 8 << 20  # per copy direction; a starting point, not a tuned val
 
 
 def host_budget_bytes(config, group=None) -> int:
-    """--prefix-cache-host-gib, or omitted: the RAM-aware auto rule of host_budget.py --
-    10% of the host memory available now -- after the weights, expert banks and host
-    tables -- at most 32 GiB, raised on machines with more than 64 GiB of RAM. The
-    smallest over TP ranks, so every rank keeps the same data."""
+    """--prefix-cache-host-gib, or omitted: the auto rule of host_budget.py applied to
+    the host as a whole -- min(40% of the memory available after the weights, expert
+    banks and host tables are loaded, 25% of the machine's RAM, 64 GiB) -- divided by
+    the TP workers sharing this host, so the workers together stay inside the host's
+    budget. An explicit value is per worker and used as given, never divided or
+    clamped. The smallest over TP ranks, so every rank keeps the same data."""
     if config.prefix_cache_host_gib is not None:
         return explicit_host_budget_bytes(config.prefix_cache_host_gib)
-    budget = torch.tensor([default_host_budget_bytes(mem_available() or 0, mem_total())])
+    budget = torch.tensor([default_host_budget_bytes(mem_available() or 0, mem_total(),
+                                                     max(config.tp_info.size, 1))])
     if group is not None:
         torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=group)
     return int(budget.item())
