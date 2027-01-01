@@ -49,6 +49,9 @@ def _load(name: str, rel: str):
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load {rel}")
     module = importlib.util.module_from_spec(spec)
+    # Register before exec: on py3.14+ the dataclasses decorator resolves
+    # cls.__module__ through sys.modules, and an unregistered module breaks it.
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
