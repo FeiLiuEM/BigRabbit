@@ -25,20 +25,24 @@ The contract, in one place:
 - Key comparison is constant-time, and every configured key is compared
   whatever the outcome, so neither validity nor which key matched is
   recoverable from response timing.
+
+The configuration-input helpers (``API_KEY_ENV``, ``normalize_keys``,
+``keys_from_env``) live in the shared, torch-free ``bigrabbit.connection``
+module — the same names every client resolves its credential from — and are
+re-exported here so the server side and the clients read one definition.
 """
 
 from __future__ import annotations
 
 import hmac
 import ipaddress
-import os
 from typing import Iterable, Mapping, NamedTuple
 
-# The environment variable the server reads its key from AND every co-located
-# client (``br launch``, ``br ctl``, ``br shell``, the daemon) sends its key
-# from: one name, one meaning — "the API key of this BigRabbit server
-# instance". Two ends of the same credential, never two different secrets.
-API_KEY_ENV = "BIGRABBIT_API_KEY"
+# The shared connection module owns the credential convention (env name +
+# config input parsing); see its module doc for the client side. Importing it
+# is torch-free — the daemon and the CLI clients import the same names.
+# keys_from_env is re-exported for the server side (args.py); the rest are used here.
+from bigrabbit.connection import API_KEY_ENV, keys_from_env, normalize_keys  # noqa: F401
 
 # Open even when keys are configured: ``/health`` is the lifecycle probe every
 # client waits on; ``/v1/stats``, ``/v1/telemetry`` and ``/v1/requests`` are
@@ -50,35 +54,6 @@ PUBLIC_PATHS = frozenset({"/health", "/v1/stats", "/v1/telemetry", "/v1/requests
 # is not a literal loopback address (0.0.0.0, "::", a LAN IP, a hostname) is
 # treated as exposed: better one warning too many than none.
 _LOOPBACK_HOSTNAMES = frozenset({"localhost"})
-
-
-def normalize_keys(values: object) -> tuple[str, ...]:
-    """Configuration input -> the keys to accept.
-
-    Accepts ``None``, one string or any iterable of strings; each value may
-    hold several comma-separated keys (llama.cpp's ``--api-key`` form).
-    Whitespace around a key is dropped, empty entries removed, duplicates
-    collapsed (first occurrence wins). Order is preserved so the first key is
-    the one a client that must pick one (the launcher) hands out."""
-    if values is None:
-        return ()
-    if isinstance(values, str):
-        values = (values,)
-    keys: list[str] = []
-    for value in values:
-        for part in str(value).split(","):
-            part = part.strip()
-            if part and part not in keys:
-                keys.append(part)
-    return tuple(keys)
-
-
-def keys_from_env(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    """The keys an environment mapping carries under :data:`API_KEY_ENV`
-    (default: ``os.environ``). Comma-separated like the flag."""
-    source = os.environ if env is None else env
-    return normalize_keys([source.get(API_KEY_ENV, "")])
-
 
 class AuthDecision(NamedTuple):
     """One request's auth outcome. ``code`` is machine-readable

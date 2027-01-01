@@ -2,12 +2,15 @@
 """Mirror test for G02: server API key auth (bigrabbit.server.auth).
 
 Runs under a bare ``python3`` — stdlib only, no pytest, no torch, no fastapi.
-It loads ``python/bigrabbit/server/auth.py`` directly from its file path (the
-package ``__init__`` chain is heavy by design), so this test exercises exactly
-the dependency-free decision logic the server's middleware wires in. The
-middleware itself (api_server.ApiKeyAuthMiddleware) needs fastapi and is NOT
-imported here; the tests simulate its header decode + decision call step for
-step, so a change to either side that breaks the contract fails here.
+auth.py's configuration-input helpers (API_KEY_ENV / normalize_keys /
+keys_from_env) now live in the shared torch-free ``bigrabbit.connection``
+module and are re-exported here, so the test puts ``python/`` on the path and
+asserts that loading auth pulls in NO heavy module and only the sanctioned
+lightweight bigrabbit ones. It exercises exactly the dependency-free decision
+logic the server's middleware wires in. The middleware itself
+(api_server.ApiKeyAuthMiddleware) needs fastapi and is NOT imported here; the
+tests simulate its header decode + decision call step for step, so a change to
+either side that breaks the contract fails here.
 
 Usage:  python3 tests/mirror/test_g02_auth_mirror.py   (exit 0 = all pass)
 """
@@ -21,6 +24,15 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 AUTH_PATH = REPO_ROOT / "python" / "bigrabbit" / "server" / "auth.py"
+# auth.py imports the shared connection convention (bigrabbit.connection —
+# torch-free by design); the package path must resolve for the file-path load.
+if str(REPO_ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "python"))
+
+# The only bigrabbit modules loading auth.py may touch: the package marker,
+# its version, and the shared connection convention. Anything heavier is a
+# contract violation (the daemon and the CLI clients must stay torch-free).
+ALLOWED_BIGRABBIT = {"bigrabbit", "bigrabbit.version", "bigrabbit.connection"}
 
 
 def _load_auth():
@@ -35,8 +47,9 @@ def _load_auth():
     imported = set(sys.modules) - before
     heavy = {"torch", "fastapi", "starlette", "uvicorn", "pydantic"}
     assert not (imported & heavy), f"auth.py dragged in heavy imports: {imported & heavy}"
-    assert not any(name.split(".")[0] == "bigrabbit" for name in imported), \
-        "auth.py must not import the bigrabbit package"
+    bigrabbit_loaded = {name for name in imported if name.split(".")[0] == "bigrabbit"}
+    assert bigrabbit_loaded <= ALLOWED_BIGRABBIT, \
+        f"auth.py imported non-lightweight bigrabbit modules: {bigrabbit_loaded - ALLOWED_BIGRABBIT}"
     return module
 
 

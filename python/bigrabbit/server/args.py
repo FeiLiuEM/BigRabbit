@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Tuple
 
 import torch
@@ -28,7 +28,10 @@ class ServerArgs(SchedulerConfig):
     # Empty = auth disabled: every request passes unchanged, and a non-loopback
     # bind logs one startup warning ("warn, never refuse"). Configured with
     # --api-key (repeatable, comma-separated values allowed) or API_KEY_ENV.
-    api_keys: tuple[str, ...] = ()
+    # repr=False: this dataclass is logged in full at INFO right after parsing
+    # (parse_args), and a key must never reach the log — the field stays out of
+    # every repr()/traceback rendering of ServerArgs.
+    api_keys: tuple[str, ...] = field(default=(), repr=False)
     num_tokenizer: int = 0
     silent_output: bool = False
     # The terminal shell is attached to this server (br shell --model / br serve --shell-mode).

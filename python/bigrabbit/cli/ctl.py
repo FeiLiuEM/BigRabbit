@@ -15,17 +15,18 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
+from bigrabbit.connection import resolve_api_key
+
 
 DEFAULT_BASE_URL = "http://127.0.0.1:1919"
 
 
 def _server_api_key() -> str | None:
-    """The server's key convention (see bigrabbit/server/auth.py): ``br ctl``
-    sends the key the user's environment carries under ``BIGRABBIT_API_KEY``,
-    so it keeps working against a server started with ``--api-key``. Unset ->
-    no header is sent, exactly as before."""
-    parts = (part.strip() for part in os.environ.get("BIGRABBIT_API_KEY", "").split(","))
-    return next((part for part in parts if part), None)
+    """``br ctl`` has no credential flag of its own, so it resolves the env
+    tier of the shared connection convention (see bigrabbit.connection):
+    ``BIGRABBIT_API_KEY``, the same name the server reads its key from.
+    Unset -> no header is sent, exactly as before."""
+    return resolve_api_key()
 
 
 class ControlCliError(Exception):

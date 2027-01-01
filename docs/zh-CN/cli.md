@@ -118,6 +118,8 @@ br serve --model RadixArk/Qwen3.8-Flash-Next-NVFP4 --safety-config ./plan.json
 
 以密钥启动的服务器，需要让同环境的客户端也携带它：`br launch` 读取 `BIGRABBIT_API_KEY`，把同一个密钥交给它配置的智能体（并用于模型发现）；`br ctl`、`br shell` 和守护进程也会发送。任何地方都未配置密钥时，行为与之前完全一致——且无密钥服务器监听非回环 `--host` 时，启动会打一条警告（只警告，不拒绝）。
 
+上述客户端都通过同一个共享连接模块（`bigrabbit/connection.py`）解析凭证，因此新增客户端自身无需任何鉴权代码。守护进程把凭证绑定到它管理的每个服务器实例：serve 启动时的密钥（自身的 `--api-key`，否则当时的环境变量）随实例一起记录，停止/重启/切换模型以及守护进程重新认领时一直使用该实例自己的密钥——之后守护进程环境的变化不会把它改指向别的凭证。DSH 的 Safety 与 Metrics 插件拿到与 chat provider 一致的连接设置（base URL、实例绑定与凭证，凭证经环境变量引用）。`br launch --dry-run` 会遮蔽所有凭证——包括序列化智能体配置中内嵌的密钥——输出可安全分享以排查问题。
+
 #### 选择 GPU
 
 ```console

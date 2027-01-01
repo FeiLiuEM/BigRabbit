@@ -175,6 +175,18 @@ daemon send it too. With no key configured anywhere, everything behaves
 exactly as before — and a keyless server binding a non-loopback `--host`
 logs one startup warning (warn, never refuse).
 
+All of those clients resolve the credential through one shared connection
+module (`bigrabbit/connection.py`), so a new client needs no auth code of its
+own. The daemon binds the credential to each server instance it manages: the
+key a serve starts with (its own `--api-key`, else the environment at that
+moment) is captured with the instance, and stop/restart/switch and daemon
+re-adoption keep using that instance's key — a later change to the daemon's
+environment cannot retarget it. DSH's Safety and Metrics plugins get the same
+connection settings as the chat provider (base URL, instance binding and
+credential, by environment reference). `br launch --dry-run` masks every
+credential — including keys embedded in serialized agent config — so its
+output is safe to share for troubleshooting.
+
 #### Choosing a GPU
 
 ```console
