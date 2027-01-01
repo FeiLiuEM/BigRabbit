@@ -95,19 +95,23 @@ def evaluate(version: str, specifier: str) -> tuple[bool, tuple[str, ...]]:
     """Does ``version`` satisfy a PEP 440-style ``specifier``?
 
     Returns ``(satisfied, unparsed_clauses)``. ``packaging`` (exact) is used
-    when importable; an ``InvalidSpecifier`` falls through to the stdlib
-    checker instead of crashing -- doctor must not traceback on a malformed
-    clause. Clauses neither backend can parse impose NO constraint: the check
+    when importable; an ``InvalidSpecifier``/``InvalidVersion`` falls through
+    to the stdlib checker instead of crashing -- doctor must not traceback on
+    a malformed clause. Clauses neither backend can parse impose NO constraint: the check
     is skipped (treated as satisfied) and the unparsed text is returned so
     the report can say so. A false FAIL caused by doctor's own parsing limits
     is worse than a skipped check."""
     try:
         from packaging.specifiers import InvalidSpecifier, SpecifierSet
+        from packaging.version import InvalidVersion
 
         try:
             return SpecifierSet(specifier).contains(version), ()
-        except InvalidSpecifier:
-            pass  # malformed clause -> let the stdlib checker try
+        except (InvalidSpecifier, InvalidVersion):
+            # Malformed clause (InvalidSpecifier) or malformed version inside
+            # an otherwise-valid clause (InvalidVersion, e.g. '==='): let the
+            # stdlib checker try instead of crashing doctor.
+            pass
     except ImportError:
         pass
     return _fallback_evaluate(version, specifier)
